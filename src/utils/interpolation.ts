@@ -1,5 +1,6 @@
 import type {
   InterpolationEngine,
+  InterpolationStepProgress,
   JobStatus,
   OutputCodec,
   PipelineStage,
@@ -126,6 +127,112 @@ export function getStatusLabel(status: JobStatus): string {
     error: 'Falha',
   };
   return labels[status];
+}
+
+function clampPercent(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+export function calculateInterpolationSteps(input: {
+  hasUploadedSource: boolean;
+  uploading?: boolean;
+  uploadPercent?: number;
+  queuedForWorker?: boolean;
+  status: JobStatus;
+  stage: PipelineStage;
+  progressPercent: number;
+}): InterpolationStepProgress[] {
+  const pct = Math.max(0, Math.min(100, Number.isFinite(input.progressPercent) ? input.progressPercent : 0));
+  const isCompleted = input.status === 'completed' || input.stage === 'completed';
+
+  // Step 1: Upload do vídeo
+  const step1Percent = isCompleted
+    ? 100
+    : input.uploading
+      ? clampPercent(input.uploadPercent ?? 0)
+      : input.hasUploadedSource
+        ? 100
+        : 0;
+  const step1State: InterpolationStepProgress['state'] =
+    step1Percent >= 100 ? 'completed' : input.uploading ? 'active' : 'pending';
+
+  if (isCompleted) {
+    return [
+      { stepNumber: 1, label: 'Upload do vídeo', percent: 100, state: 'completed' },
+      { stepNumber: 2, label: 'Preparo no Colab', percent: 100, state: 'completed' },
+      { stepNumber: 3, label: 'Interpolação GPU', percent: 100, state: 'completed' },
+      { stepNumber: 4, label: 'Saída final', percent: 100, state: 'completed' },
+    ];
+  }
+
+  let step2Percent = 0;
+  let step3Percent = 0;
+  let step4Percent = 0;
+
+  const isPrepStage =
+    input.stage === 'connecting_gpu' ||
+    input.stage === 'downloading_source' ||
+    input.stage === 'installing_rife' ||
+    input.stage === 'extracting_frames';
+
+  if (input.stage === 'encoding_video' || input.stage === 'uploading_result') {
+    step2Percent = 100;
+    step3Percent = 100;
+    step4Percent = clampPercent(((pct - 86) / 14) * 100);
+  } else if (input.stage === 'interpolating') {
+    step2Percent = 100;
+    step3Percent = clampPercent(((pct - 28) / 58) * 100);
+    step4Percent = 0;
+  } else if (isPrepStage || (input.status === 'running' && pct < 28)) {
+    step2Percent = clampPercent((pct / 28) * 100);
+  } else if (pct >= 86) {
+    step2Percent = 100;
+    step3Percent = 100;
+    step4Percent = clampPercent(((pct - 86) / 14) * 100);
+  } else if (pct >= 28) {
+    step2Percent = 100;
+    step3Percent = clampPercent(((pct - 28) / 58) * 100);
+  } else if (pct > 0) {
+    step2Percent = clampPercent((pct / 28) * 100);
+  }
+
+  let step2State: InterpolationStepProgress['state'] = 'pending';
+  let step3State: InterpolationStepProgress['state'] = 'pending';
+  let step4State: InterpolationStepProgress['state'] = 'pending';
+
+  if (input.status === 'error') {
+    if (pct >= 86) {
+      step2State = 'completed';
+      step3State = 'completed';
+      step4State = 'error';
+    } else if (pct >= 28) {
+      step2State = 'completed';
+      step3State = 'error';
+    } else {
+      step2State = 'error';
+    }
+  } else if (input.status === 'running') {
+    if (input.stage === 'encoding_video' || input.stage === 'uploading_result' || pct >= 86) {
+      step2State = 'completed';
+      step3State = 'completed';
+      step4State = 'active';
+    } else if (input.stage === 'interpolating' || pct >= 28) {
+      step2State = 'completed';
+      step3State = 'active';
+    } else {
+      step2State = 'active';
+    }
+  } else if (input.queuedForWorker && input.hasUploadedSource) {
+    step2State = 'active';
+  }
+
+  return [
+    { stepNumber: 1, label: 'Upload do vídeo', percent: step1Percent, state: step1State },
+    { stepNumber: 2, label: 'Preparo no Colab', percent: step2Percent, state: step2State },
+    { stepNumber: 3, label: 'Interpolação GPU', percent: step3Percent, state: step3State },
+    { stepNumber: 4, label: 'Saída final', percent: step4Percent, state: step4State },
+  ];
 }
 
 export function getEngineLabel(engine: InterpolationEngine): string {

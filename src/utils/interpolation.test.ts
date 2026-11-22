@@ -8,6 +8,7 @@ import {
   buildColabWorkerNotebook,
   buildColabWorkerSnippet,
   calculateChunkPlan,
+  calculateInterpolationSteps,
   calculateTargetSpecs,
   computeVideoSyncAction,
   describeFormatConversion,
@@ -489,4 +490,99 @@ test('Colab snippets support remote cancellation (JobCanceledError) and handle 4
     assert.match(py, /except JobCanceledError\b/);
   }
   assert.match(workerPy, /if res\.status_code == 401:/);
+});
+
+test('calculateInterpolationSteps computes numbered 1-4 stages and individual 0-100% progress', () => {
+  const uploading = calculateInterpolationSteps({
+    hasUploadedSource: false,
+    uploading: true,
+    uploadPercent: 64,
+    status: 'waiting_colab',
+    stage: 'idle',
+    progressPercent: 0,
+  });
+  assert.deepEqual(
+    uploading.map((s) => [s.stepNumber, s.percent, s.state]),
+    [
+      [1, 64, 'active'],
+      [2, 0, 'pending'],
+      [3, 0, 'pending'],
+      [4, 0, 'pending'],
+    ]
+  );
+
+  const prep = calculateInterpolationSteps({
+    hasUploadedSource: true,
+    status: 'running',
+    stage: 'downloading_source',
+    progressPercent: 14,
+  });
+  assert.deepEqual(
+    prep.map((s) => [s.stepNumber, s.percent, s.state]),
+    [
+      [1, 100, 'completed'],
+      [2, 50, 'active'],
+      [3, 0, 'pending'],
+      [4, 0, 'pending'],
+    ]
+  );
+
+  const interpolating = calculateInterpolationSteps({
+    hasUploadedSource: true,
+    status: 'running',
+    stage: 'interpolating',
+    progressPercent: 57,
+  });
+  assert.deepEqual(
+    interpolating.map((s) => [s.stepNumber, s.percent, s.state]),
+    [
+      [1, 100, 'completed'],
+      [2, 100, 'completed'],
+      [3, 50, 'active'],
+      [4, 0, 'pending'],
+    ]
+  );
+
+  const encoding = calculateInterpolationSteps({
+    hasUploadedSource: true,
+    status: 'running',
+    stage: 'uploading_result',
+    progressPercent: 93,
+  });
+  assert.deepEqual(
+    encoding.map((s) => [s.stepNumber, s.percent, s.state]),
+    [
+      [1, 100, 'completed'],
+      [2, 100, 'completed'],
+      [3, 100, 'completed'],
+      [4, 50, 'active'],
+    ]
+  );
+
+  const done = calculateInterpolationSteps({
+    hasUploadedSource: true,
+    status: 'completed',
+    stage: 'completed',
+    progressPercent: 100,
+  });
+  assert.deepEqual(
+    done.map((s) => [s.stepNumber, s.percent, s.state]),
+    [
+      [1, 100, 'completed'],
+      [2, 100, 'completed'],
+      [3, 100, 'completed'],
+      [4, 100, 'completed'],
+    ]
+  );
+
+  const errored = calculateInterpolationSteps({
+    hasUploadedSource: true,
+    status: 'error',
+    stage: 'error',
+    progressPercent: 42,
+  });
+  assert.equal(errored[0].state, 'completed');
+  assert.equal(errored[1].state, 'completed');
+  assert.equal(errored[2].state, 'error');
+  assert.equal(errored[3].state, 'pending');
 });

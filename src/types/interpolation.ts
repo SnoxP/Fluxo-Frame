@@ -18,6 +18,13 @@ export type PipelineStage =
   | 'completed'
   | 'error';
 
+export interface InterpolationStepProgress {
+  stepNumber: 1 | 2 | 3 | 4;
+  label: string;
+  percent: number;
+  state: 'pending' | 'active' | 'completed' | 'error';
+}
+
 export interface LogEntry {
   id: string;
   timestamp: string;

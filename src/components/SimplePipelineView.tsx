@@ -9,6 +9,8 @@ import {
   FileVideo,
   Film,
   Layers,
+  Maximize2,
+  Minimize2,
   MonitorPlay,
   Pause,
   Pencil,
@@ -31,6 +33,7 @@ import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
   calculateChunkPlan,
+  calculateInterpolationSteps,
   computeVideoSyncAction,
   describeFormatConversion,
   formatBytes,
@@ -117,6 +120,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const logsRef = useRef<HTMLDivElement>(null);
   const origVideoRef = useRef<HTMLVideoElement>(null);
   const interpVideoRef = useRef<HTMLVideoElement>(null);
+  const compareContainerRef = useRef<HTMLDivElement>(null);
   const compareBoxRef = useRef<HTMLDivElement>(null);
   const draggingSplitRef = useRef(false);
   const uploadingRef = useRef(false);
@@ -134,12 +138,65 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [compareMode, setCompareMode] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isOverlayFullscreen, setIsOverlayFullscreen] = useState(false);
   const [splitPct, setSplitPct] = useState(50);
   const [playing, setPlaying] = useState(true);
   const [compareTime, setCompareTime] = useState(0);
   const [compareDuration, setCompareDuration] = useState(job.durationSec);
   const [isBuffering, setIsBuffering] = useState(false);
   const [syncDriftMs, setSyncDriftMs] = useState(0);
+
+  const isCompareFullscreen = isNativeFullscreen || isOverlayFullscreen;
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsNativeFullscreen(
+        Boolean(compareContainerRef.current && document.fullscreenElement === compareContainerRef.current)
+      );
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOverlayFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!compareMode) {
+      setIsOverlayFullscreen(false);
+      if (document.fullscreenElement && document.fullscreenElement === compareContainerRef.current) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    }
+  }, [compareMode, job.id]);
+
+  const toggleCompareFullscreen = async () => {
+    const el = compareContainerRef.current;
+    if (!el) return;
+    if (isCompareFullscreen) {
+      setIsOverlayFullscreen(false);
+      if (document.fullscreenElement === el) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    try {
+      if (typeof el.requestFullscreen === 'function') {
+        await el.requestFullscreen();
+        return;
+      }
+    } catch {
+      // Fallback to full-viewport overlay when native fullscreen is restricted (e.g., iframe)
+    }
+    setIsOverlayFullscreen(true);
+  };
 
   useEffect(() => {
     setTitleDraft(job.title);
@@ -438,7 +495,15 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     }
   };
 
-  const stageStep = job.status === 'completed' ? 3 : job.status === 'running' || job.queuedForWorker ? 2 : job.hasUploadedSource ? 1 : 0;
+  const pipelineSteps = calculateInterpolationSteps({
+    hasUploadedSource: job.hasUploadedSource,
+    uploading,
+    uploadPercent: uploadPct,
+    queuedForWorker: job.queuedForWorker,
+    status: job.status,
+    stage: job.stage,
+    progressPercent: job.progressPercent,
+  });
 
   return (
     <div className="grid grid-cols-1 gap-6 xl:grid-cols-12 items-start">
@@ -863,29 +928,73 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             </div>
           </div>
 
-          {/* 3-stage pipeline step track */}
-          <div className="mt-5 grid grid-cols-3 gap-2.5 text-[11px]">
-            {[
-              { idx: 1, label: 'Upload do vídeo' },
-              { idx: 2, label: 'GPU Google Colab' },
-              { idx: 3, label: 'Saída final' },
-            ].map((step) => {
-              const done = stageStep >= step.idx;
-              const current = stageStep === step.idx - 1 && !isDraft;
+          {/* Numbered 4-stage pipeline step track with per-step percentage */}
+          <div className="mt-5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-[11px]">
+            {pipelineSteps.map((step) => {
+              const badgeCls =
+                step.state === 'completed'
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/45 shadow-[0_0_12px_-3px_rgba(16,185,129,0.55)]'
+                  : step.state === 'active'
+                    ? 'bg-gradient-to-br from-violet-500 to-indigo-600 text-white border-white/20 shadow-[0_0_14px_rgba(99,102,241,0.55)]'
+                    : step.state === 'error'
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-400/45'
+                      : 'bg-[#090F24] text-slate-400 border-indigo-300/[0.15]';
+
+              const barCls =
+                step.state === 'completed'
+                  ? 'bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_10px_rgba(16,185,129,0.4)]'
+                  : step.state === 'error'
+                    ? 'bg-rose-500'
+                    : 'bg-gradient-to-r from-indigo-500 via-sky-400 to-cyan-300 shadow-[0_0_10px_rgba(56,189,248,0.4)]';
+
+              const pctTextCls =
+                step.state === 'completed'
+                  ? 'text-emerald-400'
+                  : step.state === 'active'
+                    ? 'text-sky-300'
+                    : step.state === 'error'
+                      ? 'text-rose-400'
+                      : 'text-slate-500';
+
               return (
-                <div key={step.idx} className="space-y-1.5">
+                <div
+                  key={step.stepNumber}
+                  data-testid={`pipeline-step-${step.stepNumber}`}
+                  className="space-y-2 rounded-xl border border-indigo-300/[0.08] bg-[#070B1A]/75 px-3 py-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        aria-hidden="true"
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-bold tabular-nums ${badgeCls}`}
+                      >
+                        {step.stepNumber}
+                      </span>
+                      <span
+                        className={`truncate font-medium ${
+                          step.state === 'pending' ? 'text-slate-400' : 'text-slate-100'
+                        }`}
+                      >
+                        {step.label}
+                      </span>
+                    </div>
+                    <span className={`font-mono text-[11px] font-semibold tabular-nums shrink-0 ${pctTextCls}`}>
+                      {step.percent}%
+                    </span>
+                  </div>
                   <div
-                    className={`h-1.5 rounded-full transition-colors ${
-                      done
-                        ? 'bg-gradient-to-r from-indigo-500 to-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.45)]'
-                        : current
-                          ? 'bg-sky-400/35'
-                          : 'bg-indigo-300/[0.1]'
-                    }`}
-                  />
-                  <p className={`truncate font-medium ${done ? 'text-slate-100' : 'text-slate-500'}`}>
-                    {step.label}
-                  </p>
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-[#040712] ring-1 ring-indigo-300/[0.1]"
+                    role="progressbar"
+                    aria-label={`Etapa ${step.stepNumber}: ${step.label}`}
+                    aria-valuenow={step.percent}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className={`h-full transition-all duration-300 ${barCls}`}
+                      style={{ width: `${step.percent}%` }}
+                    />
+                  </div>
                 </div>
               );
             })}
@@ -1050,7 +1159,15 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         <div className="mt-5 overflow-hidden rounded-xl border border-indigo-300/[0.16] bg-[#050814]">
           {hasRealResult && securedResultUrl ? (
             compareMode && canCompareVideos && securedSourceUrl ? (
-              <div>
+              <div
+                ref={compareContainerRef}
+                data-testid="video-compare-container"
+                className={
+                  isCompareFullscreen
+                    ? 'fixed inset-0 z-50 flex h-screen w-screen flex-col bg-[#040712]'
+                    : 'flex flex-col'
+                }
+              >
                 <div
                   ref={compareBoxRef}
                   onPointerDown={(e) => {
@@ -1066,7 +1183,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   onPointerLeave={() => {
                     draggingSplitRef.current = false;
                   }}
-                  className="relative aspect-video w-full overflow-hidden select-none cursor-ew-resize bg-black"
+                  className={`relative w-full overflow-hidden select-none cursor-ew-resize bg-black ${
+                    isCompareFullscreen ? 'flex-1 min-h-0' : 'aspect-video'
+                  }`}
                 >
                   <video
                     ref={interpVideoRef}
@@ -1113,7 +1232,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 </div>
 
                 {/* Synchronized Timeline Scrubber */}
-                <div className="flex items-center gap-3 border-t border-white/[0.06] bg-[#0A0F1A] px-4 py-2.5">
+                <div className="flex items-center gap-3 border-t border-white/[0.06] bg-[#0A0F1A] px-4 py-2.5 shrink-0">
                   <span className="font-mono text-[11px] text-slate-300 tabular-nums shrink-0">
                     {formatVideoClock(compareTime)}
                   </span>
@@ -1132,8 +1251,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   </span>
                 </div>
 
-                {/* Play/Pause & Split Controls */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2.5">
+                {/* Play/Pause, Split & Fullscreen Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2.5 shrink-0">
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
@@ -1169,9 +1288,29 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     />
                   </div>
 
-                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                    {isBuffering ? 'Sincronizando...' : `Sync Δ ${syncDriftMs} ms`}
-                  </span>
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                      {isBuffering ? 'Sincronizando...' : `Sync Δ ${syncDriftMs} ms`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void toggleCompareFullscreen()}
+                      aria-label={isCompareFullscreen ? 'Sair da tela cheia' : 'Abrir comparação em tela cheia'}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-indigo-300/[0.18] bg-[#141B29] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white whitespace-nowrap"
+                    >
+                      {isCompareFullscreen ? (
+                        <>
+                          <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
+                          Sair da tela cheia
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="h-3.5 w-3.5 text-sky-400" />
+                          Tela cheia
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : resultIsGif ? (
