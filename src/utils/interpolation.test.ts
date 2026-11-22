@@ -1,0 +1,492 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CODEC_DESCRIPTIONS,
+  ENGINE_DESCRIPTIONS,
+  buildColabNotebook,
+  buildColabSnippet,
+  buildColabWorkerNotebook,
+  buildColabWorkerSnippet,
+  calculateChunkPlan,
+  calculateTargetSpecs,
+  computeVideoSyncAction,
+  describeFormatConversion,
+  detectMp4FpsFromBuffer,
+  formatBytes,
+  formatDuration,
+  formatEta,
+  getCodecLabel,
+  getDefaultCodecForFileName,
+  getOutputExtensionForCodec,
+  getQualityAssuranceRecommendation,
+  getStageLabel,
+  inspectGifFromBuffer,
+  isGifFileName,
+  normalizeWorkerBaseUrls,
+} from './interpolation';
+import type { VideoJob } from '../types/interpolation';
+
+const sampleJob: VideoJob = {
+  id: 'job_test_1',
+  token: 'tok_secret_123',
+  title: 'Teste Drone Serra',
+  fileName: 'drone_serra.mp4',
+  fileSizeBytes: 24_500_000,
+  hasUploadedSource: true,
+  hasUploadedResult: false,
+  width: 1920,
+  height: 1080,
+  durationSec: 40,
+  sourceFps: 30,
+  multiplier: 4,
+  targetFps: 120,
+  engine: 'rife-v4.25',
+  uhdMode: false,
+  sceneDetection: true,
+  sceneThreshold: 0.3,
+  codec: 'h264',
+  crf: 16,
+  audioMode: 'copy',
+  chunkDurationSec: 15,
+  status: 'waiting_colab',
+  stage: 'idle',
+  progressPercent: 0,
+  currentFrame: 0,
+  totalTargetFrames: 4800,
+  processingFps: 0,
+  etaSeconds: null,
+  gpuName: null,
+  vramUsedMb: null,
+  vramTotalMb: null,
+  logs: [],
+  createdAt: '2026-11-18T19:00:00.000Z',
+  updatedAt: '2026-11-18T19:00:00.000Z',
+};
+
+function makeBox(type: string, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + body.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, out.length, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(body, 8);
+  return out;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+test('calculateTargetSpecs computes frames, fps, and T4 time accurately', () => {
+  const specs = calculateTargetSpecs({
+    sourceFps: 24,
+    multiplier: 2,
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    engine: 'rife-v4.25',
+    codec: 'h264',
+    crf: 16,
+  });
+
+  assert.equal(specs.targetFps, 48);
+  assert.equal(specs.inputFrames, 240);
+  assert.equal(specs.outputFrames, 480);
+  assert.ok(specs.estimatedT4Seconds >= 15);
+  assert.ok(specs.estimatedOutputBytes > 1_000_000);
+});
+
+test('calculateTargetSpecs scales duration estimate for FILM vs RIFE and 4K vs 1080p', () => {
+  const rife1080 = calculateTargetSpecs({
+    sourceFps: 30,
+    multiplier: 4,
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    engine: 'rife-v4.25',
+    codec: 'h264',
+    crf: 18,
+  });
+
+  const film4k = calculateTargetSpecs({
+    sourceFps: 30,
+    multiplier: 4,
+    durationSec: 10,
+    width: 3840,
+    height: 2160,
+    engine: 'film-net',
+    codec: 'hevc',
+    crf: 18,
+  });
+
+  assert.ok(film4k.estimatedT4Seconds > rife1080.estimatedT4Seconds * 3);
+  assert.ok(film4k.estimatedOutputBytes > rife1080.estimatedOutputBytes);
+});
+
+test('calculateChunkPlan splits duration into segment parts and 15MB upload chunks', () => {
+  const plan = calculateChunkPlan(40, 15, 45 * 1024 * 1024);
+  assert.equal(plan.totalParts, 3);
+  assert.equal(plan.uploadChunks, 3);
+
+  const whole = calculateChunkPlan(40, 0, 10 * 1024 * 1024);
+  assert.equal(whole.totalParts, 1);
+  assert.equal(whole.uploadChunks, 1);
+});
+
+test('formatters format durations, ETAs, and byte sizes cleanly', () => {
+  assert.equal(formatDuration(45), '45s');
+  assert.equal(formatDuration(125), '2m 05s');
+  assert.equal(formatEta(null), '—');
+  assert.equal(formatEta(0), '0s');
+  assert.equal(formatBytes(1024 * 1024 * 12.5), '12,5 MB');
+  assert.equal(getStageLabel('interpolating'), 'Interpolando quadros na GPU');
+});
+
+test('detectMp4FpsFromBuffer extracts exact FPS and frame count from MP4 video track atoms', () => {
+  // hdlr body with 'vide' at offset +8
+  const hdlrBody = new Uint8Array(16);
+  hdlrBody[8] = 'v'.charCodeAt(0);
+  hdlrBody[9] = 'i'.charCodeAt(0);
+  hdlrBody[10] = 'd'.charCodeAt(0);
+  hdlrBody[11] = 'e'.charCodeAt(0);
+
+  // mdhd v0 body with timescale=60000 at offset +12
+  const mdhdBody = new Uint8Array(20);
+  new DataView(mdhdBody.buffer).setUint32(12, 60000, false);
+
+  // stts body: 1 entry, 480 frames, delta=1000 => 60000 / 1000 = 60 fps
+  const sttsBody = new Uint8Array(16);
+  const sttsView = new DataView(sttsBody.buffer);
+  sttsView.setUint32(4, 1, false);
+  sttsView.setUint32(8, 480, false);
+  sttsView.setUint32(12, 1000, false);
+
+  const stbl = makeBox('stbl', makeBox('stts', sttsBody));
+  const minf = makeBox('minf', stbl);
+  const mdia = makeBox('mdia', concatBytes([makeBox('hdlr', hdlrBody), makeBox('mdhd', mdhdBody), minf]));
+  const trak = makeBox('trak', mdia);
+  const moov = makeBox('moov', trak);
+
+  const detected = detectMp4FpsFromBuffer(moov.slice().buffer);
+  assert.equal(detected.fps, 60);
+  assert.equal(detected.totalFrames, 480);
+});
+
+test('computeVideoSyncAction returns none, nudge, and seek thresholds accurately', () => {
+  assert.deepEqual(computeVideoSyncAction(4.0, 4.01), { action: 'none', playbackRate: 1 });
+  assert.deepEqual(computeVideoSyncAction(4.0, 4.06), { action: 'nudge', playbackRate: 0.95 });
+  assert.deepEqual(computeVideoSyncAction(4.0, 3.94), { action: 'nudge', playbackRate: 1.05 });
+  assert.deepEqual(computeVideoSyncAction(4.0, 4.25), {
+    action: 'seek',
+    targetTime: 4.0,
+    playbackRate: 1,
+  });
+});
+
+test('ENGINE_DESCRIPTIONS and CODEC_DESCRIPTIONS cover all options', () => {
+  assert.ok(ENGINE_DESCRIPTIONS['rife-v4.25'].length > 15);
+  assert.ok(ENGINE_DESCRIPTIONS['rife-v4.6'].length > 15);
+  assert.ok(ENGINE_DESCRIPTIONS['film-net'].length > 15);
+  assert.ok(CODEC_DESCRIPTIONS.h264.length > 15);
+  assert.ok(CODEC_DESCRIPTIONS.hevc.length > 15);
+  assert.ok(CODEC_DESCRIPTIONS.mov.length > 15);
+  assert.ok(CODEC_DESCRIPTIONS.prores.length > 15);
+  assert.ok(CODEC_DESCRIPTIONS.gif.length > 15);
+  assert.match(getCodecLabel('gif'), /GIF/i);
+  assert.match(getCodecLabel('mov'), /MOV/i);
+});
+
+test('buildColabSnippet embeds job credentials, linked title, visual UI dashboard, and chunked upload', () => {
+  const script = buildColabSnippet(sampleJob, 'https://example.run.app/');
+  assert.match(script, /API_BASE = "https:\/\/example\.run\.app"/);
+  assert.match(script, /JOB_ID = "job_test_1"/);
+  assert.match(script, /JOB_TOKEN = "tok_secret_123"/);
+  assert.match(script, /JOB_TITLE = "Teste Drone Serra"/);
+  assert.match(script, /ORIG_FILENAME = "drone_serra\.mp4"/);
+  assert.match(script, /def render_colab_ui/);
+  assert.match(script, /clear_output\(wait=True\)/);
+  assert.match(script, /EXP_FACTOR = 2/);
+  assert.match(script, /CHUNK_SECONDS = 15/);
+  assert.match(script, /scikit-video/);
+  assert.match(script, /moviepy<2\.0/);
+  assert.match(script, /--model=\{abs_model_dir\}/);
+  assert.match(script, /cwd="Practical-RIFE"/);
+  assert.match(script, /RIFE_v4\.25\.zip/);
+  assert.match(script, /"-f", "segment"/);
+  assert.match(script, /"-f", "concat"/);
+  assert.match(script, /\/result\/chunk\?token=/);
+  assert.match(script, /api\/jobs\/\{JOB_ID\}\/source\?token=\{JOB_TOKEN\}/);
+});
+
+test('buildColabNotebook produces valid nbformat 4 JSON with GPU accelerator', () => {
+  const raw = buildColabNotebook(sampleJob, 'https://example.run.app');
+  const parsed = JSON.parse(raw) as {
+    nbformat: number;
+    metadata: { accelerator: string; colab: { gpuType: string } };
+    cells: Array<{ cell_type: string; source: string[] }>;
+  };
+
+  assert.equal(parsed.nbformat, 4);
+  assert.equal(parsed.metadata.accelerator, 'GPU');
+  assert.equal(parsed.metadata.colab.gpuType, 'T4');
+  assert.equal(parsed.cells.length, 3);
+  assert.equal(parsed.cells[0].cell_type, 'markdown');
+  assert.ok(parsed.cells[2].source.join('').includes('job_test_1'));
+});
+
+test('buildColabWorkerSnippet and buildColabWorkerNotebook create valid continuous worker with WORKER_TOKEN and visual UI', () => {
+  const workerPy = buildColabWorkerSnippet('https://example.run.app/', 'w_tok_abc');
+  assert.match(workerPy, /API_BASE = "https:\/\/example\.run\.app"/);
+  assert.match(workerPy, /WORKER_TOKEN = "w_tok_abc"/);
+  assert.match(workerPy, /def render_colab_ui/);
+  assert.match(workerPy, /clear_output\(wait=True\)/);
+  assert.match(workerPy, /\/api\/worker\/claim/);
+  assert.match(workerPy, /scikit-video/);
+  assert.match(workerPy, /cwd="Practical-RIFE"/);
+  assert.match(workerPy, /def probe_media/);
+  assert.match(workerPy, /def build_audio_args/);
+  assert.match(workerPy, /scale=trunc\(iw\/2\)\*2:trunc\(ih\/2\)\*2,format=yuv420p/);
+  assert.match(workerPy, /"-vsync", "cfr"/);
+  assert.match(workerPy, /error_message=str\(e\)/);
+
+  const nbRaw = buildColabWorkerNotebook('https://example.run.app', 'w_tok_abc');
+  const parsed = JSON.parse(nbRaw) as {
+    nbformat: number;
+    metadata: { accelerator: string };
+    cells: Array<{ cell_type: string; source: string[] }>;
+  };
+  assert.equal(parsed.nbformat, 4);
+  assert.equal(parsed.metadata.accelerator, 'GPU');
+  assert.ok(parsed.cells[1].source.join('').includes('/api/worker/claim'));
+  assert.ok(parsed.cells[1].source.join('').includes('w_tok_abc'));
+});
+
+test('Colab snippets preserve .mov extension, use AUDIO_COPY cleanly, merge <4-frame chunks, and fallback on audio errors', () => {
+  const movJob: VideoJob = {
+    ...sampleJob,
+    fileName: 'iphone_clip.MOV',
+    codec: 'hevc',
+  };
+  const snippet = buildColabSnippet(movJob, 'https://example.run.app/');
+  assert.doesNotMatch(snippet, /\bif audio_copy\b/);
+  assert.match(snippet, /AUDIO_COPY = True/);
+  assert.match(snippet, /def probe_media/);
+  assert.match(snippet, /def build_audio_args/);
+  assert.match(snippet, /"-c:a", "aac"/);
+  assert.match(snippet, /"-tag:v", "hvc1"/);
+  assert.match(snippet, /if fc < 4 and len\(parts\) > 0:/);
+  assert.match(snippet, /error_message=str\(e\)/);
+});
+
+test('normalizeWorkerBaseUrls, buildColabSnippet, and buildColabWorkerSnippet exclude Google AI Studio URLs and keep Render/custom URLs', () => {
+  const urls = normalizeWorkerBaseUrls('https://ais-dev-abc.us-west1.run.app/', [
+    'https://ais-pre-abc.us-west1.run.app/',
+    'https://fluxo-frame.onrender.com/',
+  ]);
+  assert.deepEqual(urls, ['https://fluxo-frame.onrender.com']);
+
+  const withCustom = normalizeWorkerBaseUrls('https://ais-dev-abc.us-west1.run.app/', [
+    'https://meu-dominio.example.com/',
+    'https://fluxo-frame.onrender.com/',
+  ]);
+  assert.deepEqual(withCustom, [
+    'https://meu-dominio.example.com',
+    'https://fluxo-frame.onrender.com',
+  ]);
+
+  const workerPy = buildColabWorkerSnippet('https://ais-dev-abc.us-west1.run.app/', 'w_tok', [
+    'https://ais-pre-abc.us-west1.run.app',
+    'https://fluxo-frame.onrender.com',
+  ]);
+  assert.doesNotMatch(workerPy, /ais-dev-/);
+  assert.doesNotMatch(workerPy, /ais-pre-/);
+  assert.match(workerPy, /API_BASE = "https:\/\/fluxo-frame\.onrender\.com"/);
+  assert.match(workerPy, /https:\/\/fluxo-frame\.onrender\.com/);
+  assert.match(workerPy, /allow_redirects=False/);
+
+  const singlePy = buildColabSnippet(sampleJob, 'https://ais-dev-abc.us-west1.run.app/');
+  assert.doesNotMatch(singlePy, /ais-dev-/);
+  assert.match(singlePy, /API_BASE = "https:\/\/fluxo-frame\.onrender\.com"/);
+});
+
+test('Colab snippets use --UHD (detect_uhd_flag), -nostdin, live FFmpeg progress, and NVENC-with-fallback', () => {
+  const uhdJob: VideoJob = { ...sampleJob, uhdMode: true, fileName: 'clip.mov' };
+  const singlePy = buildColabSnippet(uhdJob, 'https://example.run.app');
+  const workerPy = buildColabWorkerSnippet('https://example.run.app', 'w_tok');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /def detect_uhd_flag/);
+    assert.match(py, /"--UHD"/);
+    assert.match(py, /def run_ffmpeg_with_progress/);
+    assert.match(py, /"-nostdin", "-progress", "pipe:1", "-nostats"/);
+    assert.match(py, /h264_nvenc/);
+    assert.match(py, /libx264/);
+    assert.doesNotMatch(py, /UHD_FLAG\s*=\s*"--uhd"/);
+    assert.doesNotMatch(py, /uhd_flag\s*=\s*"--uhd"/);
+  }
+  assert.doesNotMatch(workerPy, /ORIG_FILENAME/);
+});
+
+test('Colab snippets allow .mov fast_copy_ok remux and use NVENC/fast final encoding instead of CPU slow preset', () => {
+  const movHevcJob: VideoJob = { ...sampleJob, fileName: 'iphone.mov', codec: 'hevc' };
+  const singlePy = buildColabSnippet(movHevcJob, 'https://example.run.app');
+  const workerPy = buildColabWorkerSnippet('https://example.run.app', 'w_tok');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /\("\.mp4",\s*"\.m4v",\s*"\.mov"\)/);
+    assert.match(py, /def build_final_video_candidates/);
+    assert.match(py, /hevc_nvenc/);
+    assert.match(py, /"-preset",\s*"fast"/);
+    assert.doesNotMatch(py, /"-preset",\s*"slow"/);
+  }
+});
+
+test('getQualityAssuranceRecommendation computes codec, bitrate Mbps, and WhatsApp HD guidance dynamically', () => {
+  const hd60 = getQualityAssuranceRecommendation({
+    width: 1920,
+    height: 1080,
+    targetFps: 60,
+    codec: 'h264',
+    crf: 16,
+    hasUploadedResult: false,
+  });
+  assert.equal(hd60.label, 'Quality Assurance');
+  assert.match(hd60.recommendedCodec, /H\.264 \/ MP4/);
+  assert.equal(hd60.idealBitrateRange, '14–22 Mbps');
+  assert.match(hd60.downloadAdvice, /14–22 Mbps/);
+  assert.match(hd60.sharingNote, /WhatsApp/i);
+
+  const uhd120Hevc = getQualityAssuranceRecommendation({
+    width: 3840,
+    height: 2160,
+    targetFps: 120,
+    codec: 'hevc',
+    crf: 16,
+    hasUploadedResult: true,
+  });
+  assert.equal(uhd120Hevc.statusLabel, 'Pronto para download verificado');
+  assert.match(uhd120Hevc.recommendedCodec, /H\.265 \/ HEVC/);
+  assert.equal(uhd120Hevc.idealBitrateRange, '80–128 Mbps');
+  assert.match(uhd120Hevc.downloadAdvice, /Ao baixar \(3840×2160 @ 120 fps\)/);
+
+  const prores = getQualityAssuranceRecommendation({
+    width: 1920,
+    height: 1080,
+    targetFps: 60,
+    codec: 'prores',
+    crf: 16,
+    hasUploadedResult: true,
+  });
+  assert.match(prores.recommendedCodec, /ProRes 422/);
+  assert.equal(prores.idealBitrateRange, '120–165 Mbps');
+
+  const gifQa = getQualityAssuranceRecommendation({
+    width: 640,
+    height: 480,
+    targetFps: 60,
+    codec: 'gif',
+    crf: 16,
+    hasUploadedResult: true,
+  });
+  assert.match(gifQa.recommendedCodec, /GIF Animado/i);
+  assert.match(gifQa.crfGuidance, /50 fps/);
+  assert.match(gifQa.downloadAdvice, /paleta adaptativa/i);
+});
+
+test('inspectGifFromBuffer and isGifFileName accurately parse GIF89a dimensions, frames, duration, and FPS', () => {
+  assert.equal(isGifFileName('meme.GIF'), true);
+  assert.equal(isGifFileName('video.mov'), false);
+
+  // Minimal valid 2-frame GIF89a (320x240, no GCT, 2 frames with 5cs=50ms delay => 20 fps)
+  const gifBytes = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+    0x40, 0x01, 0xf0, 0x00, 0x00, 0x00, 0x00, // 320x240, packed=0
+    // Frame 1 GCE (delay=5cs)
+    0x21, 0xf9, 0x04, 0x04, 0x05, 0x00, 0x00, 0x00,
+    // Frame 1 Image Descriptor (0x2C) + LZW min + 1 subblock + terminator
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0xf0, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00,
+    // Frame 2 GCE (delay=5cs)
+    0x21, 0xf9, 0x04, 0x04, 0x05, 0x00, 0x00, 0x00,
+    // Frame 2 Image Descriptor
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0xf0, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00,
+    0x3b, // Trailer
+  ]);
+  const info = inspectGifFromBuffer(gifBytes.buffer);
+  assert.ok(info);
+  assert.equal(info.width, 320);
+  assert.equal(info.height, 240);
+  assert.equal(info.totalFrames, 2);
+  assert.equal(info.durationSec, 0.1);
+  assert.equal(info.fps, 20);
+});
+
+test('Colab snippets support .gif input normalization and .gif palettegen/paletteuse output', () => {
+  const gifJob: VideoJob = {
+    ...sampleJob,
+    fileName: 'animacao.gif',
+    codec: 'gif',
+    sourceFps: 15,
+    multiplier: 4,
+    targetFps: 60,
+  };
+  const singlePy = buildColabSnippet(gifJob, 'https://example.run.app');
+  const workerPy = buildColabWorkerSnippet('https://example.run.app', 'w_tok');
+
+  assert.match(singlePy, /OUTPUT_EXT = "gif"/);
+  assert.match(singlePy, /ORIG_FILENAME = "animacao\.gif"/);
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /palettegen=stats_mode=diff/);
+    assert.match(py, /paletteuse=dither=bayer:bayer_scale=3/);
+    assert.match(py, /if out_ext == "gif" or not use_audio or not a_codec:/);
+    assert.match(py, /r_fps_safe/);
+    assert.match(py, /max_attempts = 3 if status in \("completed", "error"\) else 1/);
+  }
+});
+
+test('getDefaultCodecForFileName, getOutputExtensionForCodec, and describeFormatConversion handle same-format vs conversion', () => {
+  assert.equal(getDefaultCodecForFileName('anim.gif'), 'gif');
+  assert.equal(getDefaultCodecForFileName('iphone.MOV'), 'mov');
+  assert.equal(getDefaultCodecForFileName('clip.mp4'), 'h264');
+
+  assert.equal(getOutputExtensionForCodec('gif'), 'gif');
+  assert.equal(getOutputExtensionForCodec('mov'), 'mov');
+  assert.equal(getOutputExtensionForCodec('prores'), 'mov');
+  assert.equal(getOutputExtensionForCodec('h264'), 'mp4');
+  assert.equal(getOutputExtensionForCodec('hevc'), 'mp4');
+
+  const gifKeep = describeFormatConversion('meme.gif', 'gif');
+  assert.equal(gifKeep.isSameFormat, true);
+  assert.equal(gifKeep.inputExt, 'GIF');
+  assert.equal(gifKeep.outputExt, 'GIF');
+  assert.match(gifKeep.summary, /sem conversão/i);
+
+  const gifToMp4 = describeFormatConversion('meme.gif', 'h264');
+  assert.equal(gifToMp4.isSameFormat, false);
+  assert.match(gifToMp4.summary, /\.GIF → \.MP4/);
+
+  const movKeep = describeFormatConversion('iphone.mov', 'mov');
+  assert.equal(movKeep.isSameFormat, true);
+  assert.match(movKeep.summary, /sem conversão/i);
+
+  const movPy = buildColabSnippet({ ...sampleJob, fileName: 'iphone.mov', codec: 'mov' }, 'https://example.run.app');
+  assert.match(movPy, /OUTPUT_EXT = "mov"/);
+  assert.match(movPy, /OUTPUT_CODEC = "mov"/);
+});
+
+test('Colab snippets support remote cancellation (JobCanceledError) and handle 401 worker token errors', () => {
+  const singlePy = buildColabSnippet(sampleJob, 'https://example.run.app');
+  const workerPy = buildColabWorkerSnippet('https://example.run.app', 'w_tok');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /class JobCanceledError\(Exception\):/);
+    assert.match(py, /r\.json\(\)\.get\("canceled"\)/);
+    assert.match(py, /except JobCanceledError\b/);
+  }
+  assert.match(workerPy, /if res\.status_code == 401:/);
+});

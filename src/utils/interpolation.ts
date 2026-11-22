@@ -1,0 +1,2124 @@
+import type {
+  InterpolationEngine,
+  JobStatus,
+  OutputCodec,
+  PipelineStage,
+  VideoJob,
+} from '../types/interpolation';
+
+export interface TargetSpecs {
+  targetFps: number;
+  inputFrames: number;
+  outputFrames: number;
+  estimatedT4Seconds: number;
+  estimatedOutputBytes: number;
+}
+
+export function calculateTargetSpecs(params: {
+  sourceFps: number;
+  multiplier: 2 | 4 | 8;
+  durationSec: number;
+  width: number;
+  height: number;
+  engine: InterpolationEngine;
+  codec: OutputCodec;
+  crf: number;
+}): TargetSpecs {
+  const safeFps = Math.max(1, params.sourceFps);
+  const safeDuration = Math.max(0.5, params.durationSec);
+  const targetFps = Math.round(safeFps * params.multiplier * 100) / 100;
+  const inputFrames = Math.max(1, Math.round(safeFps * safeDuration));
+  const outputFrames = Math.max(1, Math.round(targetFps * safeDuration));
+
+  // Pixel factor normalized to 1080p (1920x1080 = 2,073,600)
+  const pixels = Math.max(1, params.width * params.height);
+  const resFactor = pixels / (1920 * 1080);
+
+  // Typical Tesla T4 throughput in interpolated output frames per second at 1080p
+  const baseT4Fps: Record<InterpolationEngine, number> = {
+    'rife-v4.25': 36,
+    'rife-v4.6': 29,
+    'film-net': 11,
+  };
+
+  const throughput = Math.max(2, baseT4Fps[params.engine] / Math.max(0.35, resFactor));
+  // Add ~14s overhead for ffmpeg extract/encode/upload
+  const estimatedT4Seconds = Math.max(5, Math.round(outputFrames / throughput + 14));
+
+  // Bitrate estimation in bytes/sec
+  const crfFactor = Math.pow(2, (18 - params.crf) / 6);
+  const codecFactor: Record<OutputCodec, number> = {
+    h264: 1.0,
+    hevc: 0.72,
+    mov: 1.0,
+    prores: 6.5,
+    gif: 1.4,
+  };
+  const baseBytesPerSec = 1_650_000 * resFactor * (targetFps / 60);
+  const estimatedOutputBytes = Math.round(
+    safeDuration * baseBytesPerSec * crfFactor * codecFactor[params.codec]
+  );
+
+  return {
+    targetFps,
+    inputFrames,
+    outputFrames,
+    estimatedT4Seconds,
+    estimatedOutputBytes,
+  };
+}
+
+export function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0s';
+  const rounded = Math.round(seconds);
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  if (mins < 60) {
+    return `${mins}m ${secs.toString().padStart(2, '0')}s`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h ${remMins}m`;
+}
+
+export function formatEta(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return '—';
+  }
+  if (seconds === 0) return '0s';
+  return formatDuration(seconds);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(idx === 0 ? 0 : 1).replace('.', ',')} ${units[idx]}`;
+}
+
+export function getStageLabel(stage: PipelineStage): string {
+  const labels: Record<PipelineStage, string> = {
+    idle: 'Aguardando Google Colab',
+    connecting_gpu: 'Verificando GPU NVIDIA no Colab',
+    downloading_source: 'Baixando vídeo de entrada',
+    installing_rife: 'Preparando modelo de IA',
+    extracting_frames: 'Extraindo quadros originais',
+    interpolating: 'Interpolando quadros na GPU',
+    encoding_video: 'Codificando vídeo final (FFmpeg)',
+    uploading_result: 'Enviando vídeo processado ao site',
+    completed: 'Concluído e pronto para download',
+    error: 'Erro durante o processamento',
+  };
+  return labels[stage];
+}
+
+export function getStatusLabel(status: JobStatus): string {
+  const labels: Record<JobStatus, string> = {
+    waiting_colab: 'Aguardando Colab',
+    running: 'Processando',
+    completed: 'Concluído',
+    error: 'Falha',
+  };
+  return labels[status];
+}
+
+export function getEngineLabel(engine: InterpolationEngine): string {
+  const labels: Record<InterpolationEngine, string> = {
+    'rife-v4.25': 'RIFE v4.25 (Rápido e Nítido)',
+    'rife-v4.6': 'RIFE v4.6 (Equilibrado)',
+    'film-net': 'FILM Net (Grandes Movimentos)',
+  };
+  return labels[engine];
+}
+
+export function getCodecLabel(codec: OutputCodec): string {
+  const labels: Record<OutputCodec, string> = {
+    h264: 'H.264 / MP4 (Universal)',
+    hevc: 'H.265 / HEVC (Compacto)',
+    mov: 'H.264 / MOV (QuickTime)',
+    prores: 'Apple ProRes 422 (Edição)',
+    gif: 'GIF Animado (.GIF)',
+  };
+  return labels[codec];
+}
+
+export const ENGINE_DESCRIPTIONS: Record<InterpolationEngine, string> = {
+  'rife-v4.25':
+    'Mais rápido e nítido. Recomendado para gameplays, câmeras e vídeos no geral.',
+  'rife-v4.6':
+    'Mais estável em desenhos, anime e 3D, evitando distorções em traços finos.',
+  'film-net':
+    'Focado em câmera lenta extrema e movimentos amplos (processamento mais lento).',
+};
+
+export const CODEC_DESCRIPTIONS: Record<OutputCodec, string> = {
+  h264: 'MP4 universal: funciona em celulares, WhatsApp, YouTube e navegadores.',
+  hevc: 'MP4 HEVC até ~30% menor mantendo nitidez, ideal para economizar espaço.',
+  mov: 'Container .MOV (QuickTime) leve em H.264, mantendo o formato original do iPhone/Mac.',
+  prores: 'Arquivo grande (.MOV) sem perda visual para edição no Premiere ou DaVinci.',
+  gif: 'Loop animado (.GIF) compatível com navegadores e redes sociais (sem áudio).',
+};
+
+export interface QualityAssuranceRecommendation {
+  label: string;
+  statusLabel: string;
+  recommendedCodec: string;
+  idealBitrateRange: string;
+  crfGuidance: string;
+  downloadAdvice: string;
+  sharingNote: string;
+}
+
+export function getQualityAssuranceRecommendation(params: {
+  width: number;
+  height: number;
+  targetFps: number;
+  codec: OutputCodec;
+  crf: number;
+  hasUploadedResult: boolean;
+}): QualityAssuranceRecommendation {
+  const width = Math.max(2, Math.round(params.width || 1920));
+  const height = Math.max(2, Math.round(params.height || 1080));
+  const targetFps = Math.max(1, Math.round((params.targetFps || 60) * 100) / 100);
+  const pixels = width * height;
+  const resFactor = pixels / (1920 * 1080);
+  const fpsFactor = Math.max(0.45, targetFps / 60);
+
+  let minMbps: number;
+  let maxMbps: number;
+  let recommendedCodec: string;
+  let crfGuidance: string;
+
+  if (params.codec === 'hevc') {
+    minMbps = Math.max(4, Math.round(10 * resFactor * fpsFactor));
+    maxMbps = Math.max(minMbps + 3, Math.round(16 * resFactor * fpsFactor));
+    recommendedCodec = 'H.265 / HEVC (MP4 hvc1 · yuv420p)';
+    crfGuidance = `CRF ${Math.max(14, Math.min(22, params.crf || 16))}–${Math.max(18, Math.min(24, (params.crf || 16) + 2))}`;
+  } else if (params.codec === 'prores') {
+    minMbps = Math.max(45, Math.round(120 * resFactor * fpsFactor));
+    maxMbps = Math.max(minMbps + 25, Math.round(165 * resFactor * fpsFactor));
+    recommendedCodec = 'Apple ProRes 422 (.MOV · Profile 2)';
+    crfGuidance = 'Profile 2 (Standard)';
+  } else if (params.codec === 'mov') {
+    minMbps = Math.max(6, Math.round(14 * resFactor * fpsFactor));
+    maxMbps = Math.max(minMbps + 4, Math.round(22 * resFactor * fpsFactor));
+    recommendedCodec = 'H.264 / MOV (QuickTime · yuv420p)';
+    crfGuidance = `CRF ${Math.max(14, Math.min(20, params.crf || 16))}–${Math.max(17, Math.min(22, (params.crf || 16) + 2))}`;
+  } else if (params.codec === 'gif') {
+    minMbps = Math.max(4, Math.round(18 * resFactor * Math.min(1, fpsFactor)));
+    maxMbps = Math.max(minMbps + 4, Math.round(30 * resFactor * Math.min(1, fpsFactor)));
+    recommendedCodec = 'GIF Animado (.GIF · Paleta 256 cores)';
+    crfGuidance = targetFps > 50 ? 'Cap 50 fps (padrão GIF)' : 'PaletteGen + Dither';
+  } else {
+    minMbps = Math.max(6, Math.round(14 * resFactor * fpsFactor));
+    maxMbps = Math.max(minMbps + 4, Math.round(22 * resFactor * fpsFactor));
+    recommendedCodec = 'H.264 / MP4 (High Profile · yuv420p)';
+    crfGuidance = `CRF ${Math.max(14, Math.min(20, params.crf || 16))}–${Math.max(17, Math.min(22, (params.crf || 16) + 2))}`;
+  }
+
+  const idealBitrateRange = `${minMbps}–${maxMbps} Mbps`;
+  const resText = `${width}×${height}`;
+
+  const downloadAdvice =
+    params.codec === 'gif'
+      ? `Para ${resText} @ ${Math.min(50, targetFps)} fps em GIF, recomenda-se paleta adaptativa de 256 cores (${idealBitrateRange} equivalentes); para 60+ fps com máxima nitidez, prefira H.264 / MP4.`
+      : params.hasUploadedResult
+        ? `Ao baixar (${resText} @ ${targetFps} fps), utilize ${recommendedCodec} com bitrate ideal de ${idealBitrateRange} (${crfGuidance}) para preservar fluidez de movimento e nitidez sem artefatos.`
+        : `Padrão recomendado para ${resText} @ ${targetFps} fps: ${recommendedCodec} com bitrate ideal de ${idealBitrateRange} (${crfGuidance}) ao baixar o vídeo final.`;
+
+  return {
+    label: 'Quality Assurance',
+    statusLabel: params.hasUploadedResult
+      ? 'Pronto para download verificado'
+      : 'Alvo de integridade visual',
+    recommendedCodec,
+    idealBitrateRange,
+    crfGuidance,
+    downloadAdvice,
+    sharingNote:
+      'Ao compartilhar no WhatsApp ou mensageiros, marque a opção HD ou envie como Documento para evitar recompressão que reduz FPS e nitidez.',
+  };
+}
+
+export const UPLOAD_CHUNK_BYTES = 15 * 1024 * 1024; // 15 MB per HTTP chunk
+
+export interface ChunkPlan {
+  totalParts: number;
+  chunkDurationSec: number;
+  uploadChunks: number;
+}
+
+export function calculateChunkPlan(
+  durationSec: number,
+  chunkDurationSec: number,
+  fileSizeBytes = 0
+): ChunkPlan {
+  const safeDuration = Math.max(1, durationSec);
+  const safeChunk = chunkDurationSec > 0 ? Math.max(5, chunkDurationSec) : 0;
+  const totalParts = safeChunk > 0 ? Math.max(1, Math.ceil(safeDuration / safeChunk)) : 1;
+  const uploadChunks =
+    fileSizeBytes > 0 ? Math.max(1, Math.ceil(fileSizeBytes / UPLOAD_CHUNK_BYTES)) : 1;
+
+  return {
+    totalParts,
+    chunkDurationSec: safeChunk,
+    uploadChunks,
+  };
+}
+
+export interface VideoSyncAction {
+  action: 'none' | 'seek' | 'nudge';
+  targetTime?: number;
+  playbackRate: number;
+}
+
+export function computeVideoSyncAction(masterTime: number, slaveTime: number): VideoSyncAction {
+  if (!Number.isFinite(masterTime) || !Number.isFinite(slaveTime)) {
+    return { action: 'none', playbackRate: 1 };
+  }
+  const diff = slaveTime - masterTime;
+  const absDiff = Math.abs(diff);
+  if (absDiff > 0.12) {
+    return { action: 'seek', targetTime: masterTime, playbackRate: 1 };
+  }
+  if (absDiff > 0.025) {
+    return { action: 'nudge', playbackRate: diff > 0 ? 0.95 : 1.05 };
+  }
+  return { action: 'none', playbackRate: 1 };
+}
+
+function readAscii(view: DataView, offset: number, len: number): string {
+  let out = '';
+  for (let i = 0; i < len && offset + i < view.byteLength; i++) {
+    out += String.fromCharCode(view.getUint8(offset + i));
+  }
+  return out;
+}
+
+/**
+ * Lê os boxes ISO BMFF (moov -> trak -> mdia -> hdlr/mdhd/minf/stbl/stts)
+ * para identificar FPS real e total de quadros diretamente de arquivos MP4/MOV.
+ */
+export function detectMp4FpsFromBuffer(buffer: ArrayBuffer): {
+  fps: number | null;
+  totalFrames: number | null;
+} {
+  const view = new DataView(buffer);
+  const len = view.byteLength;
+  if (len < 16) return { fps: null, totalFrames: null };
+
+  interface TrackState {
+    isVideoTrack: boolean;
+    timescale: number;
+    totalSamples: number;
+    totalDuration: number;
+  }
+
+  const computeResult = (track: TrackState): { fps: number | null; totalFrames: number | null } => {
+    if (track.isVideoTrack && track.timescale > 0 && track.totalSamples > 0 && track.totalDuration > 0) {
+      const rawFps = (track.totalSamples * track.timescale) / track.totalDuration;
+      if (rawFps >= 1 && rawFps <= 240) {
+        return {
+          fps: Math.round(rawFps * 100) / 100,
+          totalFrames: track.totalSamples,
+        };
+      }
+    }
+    return { fps: null, totalFrames: null };
+  };
+
+  const scanBoxes = (
+    start: number,
+    end: number,
+    track?: TrackState
+  ): { fps: number | null; totalFrames: number | null } => {
+    let pos = start;
+
+    while (pos + 8 <= end) {
+      let size = view.getUint32(pos, false);
+      const type = readAscii(view, pos + 4, 4);
+      let headerSize = 8;
+
+      if (size === 1 && pos + 16 <= end) {
+        const hi = view.getUint32(pos + 8, false);
+        const lo = view.getUint32(pos + 12, false);
+        size = hi * 4294967296 + lo;
+        headerSize = 16;
+      } else if (size === 0) {
+        size = end - pos;
+      }
+
+      if (size < headerSize || pos + size > end + 4) {
+        break;
+      }
+
+      const bodyStart = pos + headerSize;
+      const bodyEnd = Math.min(end, pos + size);
+
+      if (type === 'trak') {
+        const trakState: TrackState = {
+          isVideoTrack: false,
+          timescale: 0,
+          totalSamples: 0,
+          totalDuration: 0,
+        };
+        const inner = scanBoxes(bodyStart, bodyEnd, trakState);
+        if (inner.fps !== null) return inner;
+        const trakRes = computeResult(trakState);
+        if (trakRes.fps !== null) return trakRes;
+      } else if (type === 'moov' || type === 'mdia' || type === 'minf' || type === 'stbl') {
+        const inner = scanBoxes(bodyStart, bodyEnd, track);
+        if (inner.fps !== null) return inner;
+      } else if (track && type === 'hdlr' && bodyStart + 12 <= bodyEnd) {
+        const handlerType = readAscii(view, bodyStart + 8, 4);
+        if (handlerType === 'vide') {
+          track.isVideoTrack = true;
+        }
+      } else if (track && type === 'mdhd' && bodyStart + 4 <= bodyEnd) {
+        const version = view.getUint8(bodyStart);
+        const tsOffset = version === 1 ? bodyStart + 20 : bodyStart + 12;
+        if (tsOffset + 4 <= bodyEnd) {
+          track.timescale = view.getUint32(tsOffset, false);
+        }
+      } else if (track && type === 'stts' && bodyStart + 8 <= bodyEnd) {
+        const entryCount = view.getUint32(bodyStart + 4, false);
+        let entryPos = bodyStart + 8;
+        const maxEntries = Math.min(entryCount, Math.floor((bodyEnd - entryPos) / 8));
+        for (let i = 0; i < maxEntries; i++) {
+          const sampleCount = view.getUint32(entryPos, false);
+          const sampleDelta = view.getUint32(entryPos + 4, false);
+          track.totalSamples += sampleCount;
+          track.totalDuration += sampleCount * sampleDelta;
+          entryPos += 8;
+        }
+      }
+
+      if (track) {
+        const res = computeResult(track);
+        if (res.fps !== null) return res;
+      }
+
+      pos += size;
+    }
+
+    return track ? computeResult(track) : { fps: null, totalFrames: null };
+  };
+
+  // Tenta varredura padrão de boxes MP4 do início
+  const direct = scanBoxes(0, len);
+  if (direct.fps !== null) return direct;
+
+  // Caso seja uma fatia do final do arquivo contendo 'moov' deslocado (sem faststart)
+  for (let i = 0; i + 8 <= len; i++) {
+    if (
+      view.getUint8(i + 4) === 0x6d && // m
+      view.getUint8(i + 5) === 0x6f && // o
+      view.getUint8(i + 6) === 0x6f && // o
+      view.getUint8(i + 7) === 0x76    // v
+    ) {
+      const size = view.getUint32(i, false);
+      if (size >= 16 && i + size <= len) {
+        const found = scanBoxes(i, i + size);
+        if (found.fps !== null) return found;
+      }
+    }
+  }
+
+  return { fps: null, totalFrames: null };
+}
+
+export function getFileExtension(fileName: string): string {
+  const clean = fileName.trim().toLowerCase();
+  const dot = clean.lastIndexOf('.');
+  if (dot <= 0 || dot === clean.length - 1) return '';
+  return clean.slice(dot + 1).replace(/[^a-z0-9]/g, '');
+}
+
+export function isGifFileName(fileName: string): boolean {
+  return getFileExtension(fileName) === 'gif';
+}
+
+export function getDefaultCodecForFileName(fileName: string): OutputCodec {
+  const ext = getFileExtension(fileName);
+  if (ext === 'gif') return 'gif';
+  if (ext === 'mov') return 'mov';
+  return 'h264';
+}
+
+export function getOutputExtensionForCodec(codec: OutputCodec): 'mp4' | 'mov' | 'gif' {
+  if (codec === 'gif') return 'gif';
+  if (codec === 'mov' || codec === 'prores') return 'mov';
+  return 'mp4';
+}
+
+export interface FormatConversionInfo {
+  isSameFormat: boolean;
+  inputExt: string;
+  outputExt: string;
+  summary: string;
+}
+
+export function describeFormatConversion(fileName: string, codec: OutputCodec): FormatConversionInfo {
+  const rawExt = getFileExtension(fileName);
+  const normalizedIn = rawExt === 'm4v' ? 'mp4' : rawExt;
+  const outputExtLower = getOutputExtensionForCodec(codec);
+  const isSameFormat = Boolean(normalizedIn) && normalizedIn === outputExtLower;
+  const inputExt = (rawExt || 'mp4').toUpperCase();
+  const outputExt = outputExtLower.toUpperCase();
+
+  const summary = isSameFormat
+    ? `Mesmo tipo da entrada (.${inputExt}) — sem conversão de formato.`
+    : `Conversão selecionada: .${inputExt} → .${outputExt} (${getCodecLabel(codec)}).`;
+
+  return {
+    isSameFormat,
+    inputExt,
+    outputExt,
+    summary,
+  };
+}
+
+export interface GifInspectionResult {
+  width: number;
+  height: number;
+  durationSec: number;
+  fps: number | null;
+  totalFrames: number;
+}
+
+/**
+ * Lê cabeçalho GIF87a/GIF89a, extensões Graphic Control (0x21 0xF9) e descritores de imagem (0x2C)
+ * para extrair resolução, duração real, total de quadros e FPS médio de arquivos .gif.
+ */
+export function inspectGifFromBuffer(buffer: ArrayBuffer): GifInspectionResult | null {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.length < 14) return null;
+  const header = String.fromCharCode(...bytes.slice(0, 6));
+  if (header !== 'GIF87a' && header !== 'GIF89a') return null;
+
+  const view = new DataView(buffer);
+  const width = view.getUint16(6, true);
+  const height = view.getUint16(8, true);
+  if (width <= 0 || height <= 0) return null;
+
+  let pos = 13;
+  const gctPacked = bytes[10];
+  if ((gctPacked & 0x80) !== 0) {
+    const gctSize = 3 * (1 << ((gctPacked & 0x07) + 1));
+    pos += gctSize;
+  }
+
+  let totalFrames = 0;
+  let totalDelayCs = 0;
+  let pendingDelayCs = 10;
+
+  const skipSubBlocks = (startPos: number): number => {
+    let p = startPos;
+    while (p < bytes.length) {
+      const subLen = bytes[p++];
+      if (subLen === 0) break;
+      p += subLen;
+    }
+    return p;
+  };
+
+  while (pos < bytes.length) {
+    const marker = bytes[pos++];
+    if (marker === 0x3b) {
+      break;
+    } else if (marker === 0x21) {
+      if (pos >= bytes.length) break;
+      const label = bytes[pos++];
+      if (label === 0xf9 && pos + 5 <= bytes.length && bytes[pos] === 4) {
+        const delayCs = view.getUint16(pos + 2, true);
+        pendingDelayCs = delayCs > 0 ? delayCs : 10;
+        pos += 1 + 4;
+        if (pos < bytes.length && bytes[pos] === 0) pos += 1;
+      } else {
+        pos = skipSubBlocks(pos);
+      }
+    } else if (marker === 0x2c) {
+      if (pos + 9 > bytes.length) break;
+      const imgPacked = bytes[pos + 8];
+      pos += 9;
+      if ((imgPacked & 0x80) !== 0) {
+        pos += 3 * (1 << ((imgPacked & 0x07) + 1));
+      }
+      if (pos >= bytes.length) break;
+      pos += 1; // LZW minimum code size
+      pos = skipSubBlocks(pos);
+      totalFrames += 1;
+      totalDelayCs += pendingDelayCs;
+      pendingDelayCs = 10;
+    } else {
+      break;
+    }
+  }
+
+  if (totalFrames <= 0) {
+    return { width, height, durationSec: 1, fps: null, totalFrames: 1 };
+  }
+
+  const durationSec = Math.max(0.1, totalDelayCs / 100);
+  const rawFps = totalFrames / durationSec;
+  const fps =
+    Number.isFinite(rawFps) && rawFps >= 1 && rawFps <= 100
+      ? Math.round(rawFps * 100) / 100
+      : null;
+
+  return { width, height, durationSec, fps, totalFrames };
+}
+
+export interface VideoInspectionResult {
+  width: number;
+  height: number;
+  durationSec: number;
+  sourceFps: number | null;
+  totalFrames: number | null;
+}
+
+export async function inspectVideoFile(
+  file: File,
+  fallback: { width: number; height: number; durationSec: number }
+): Promise<VideoInspectionResult> {
+  if (isGifFileName(file.name) || file.type === 'image/gif') {
+    try {
+      const buf = await file.arrayBuffer();
+      const gifInfo = inspectGifFromBuffer(buf);
+      if (gifInfo) {
+        return {
+          width: gifInfo.width,
+          height: gifInfo.height,
+          durationSec: Math.max(1, Math.round(gifInfo.durationSec)),
+          sourceFps: gifInfo.fps,
+          totalFrames: gifInfo.totalFrames,
+        };
+      }
+    } catch {
+      // Fallback caso o arquivo não possa ser lido como GIF
+    }
+  }
+
+  const videoMetaPromise = new Promise<{ width: number; height: number; durationSec: number }>(
+    (resolve) => {
+      const url = URL.createObjectURL(file);
+      const v = document.createElement('video');
+      v.preload = 'metadata';
+      v.onloadedmetadata = () => {
+        const width = v.videoWidth > 0 ? v.videoWidth : fallback.width;
+        const height = v.videoHeight > 0 ? v.videoHeight : fallback.height;
+        const durationSec =
+          Number.isFinite(v.duration) && v.duration > 0
+            ? Math.round(v.duration)
+            : fallback.durationSec;
+        URL.revokeObjectURL(url);
+        resolve({ width, height, durationSec });
+      };
+      v.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(fallback);
+      };
+      v.src = url;
+    }
+  );
+
+  const fpsPromise = (async () => {
+    try {
+      const headSlice = await file.slice(0, Math.min(file.size, 1024 * 1024)).arrayBuffer();
+      const headRes = detectMp4FpsFromBuffer(headSlice);
+      if (headRes.fps !== null) return headRes;
+
+      if (file.size > 1024 * 1024) {
+        const tailStart = Math.max(0, file.size - 2 * 1024 * 1024);
+        const tailSlice = await file.slice(tailStart, file.size).arrayBuffer();
+        return detectMp4FpsFromBuffer(tailSlice);
+      }
+    } catch {
+      // Ignora erro de leitura
+    }
+    return { fps: null, totalFrames: null };
+  })();
+
+  const [meta, mp4Info] = await Promise.all([videoMetaPromise, fpsPromise]);
+  return {
+    width: meta.width,
+    height: meta.height,
+    durationSec: meta.durationSec,
+    sourceFps: mp4Info.fps,
+    totalFrames: mp4Info.totalFrames,
+  };
+}
+
+export const DEFAULT_PRODUCTION_URL = 'https://fluxo-frame.onrender.com';
+
+export function isAiStudioUrl(url: string): boolean {
+  return /^https?:\/\/ais-(?:dev|pre)-[^/]+/i.test(url.trim());
+}
+
+export function buildColabSnippet(job: VideoJob, appBaseUrl: string): string {
+  const rawBase = appBaseUrl.trim().replace(/\/+$/, '');
+  const cleanBase = !rawBase || isAiStudioUrl(rawBase) ? DEFAULT_PRODUCTION_URL : rawBase;
+  const exp = job.multiplier === 2 ? 1 : job.multiplier === 4 ? 2 : 3;
+  const chunkSec = job.chunkDurationSec > 0 ? job.chunkDurationSec : 0;
+  const outputExt = getOutputExtensionForCodec(job.codec);
+  const targetCodec = job.codec;
+  const targetCrf = job.crf;
+
+  const escapedTitle = job.title.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escapedFileName = job.fileName.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+  const sourceStep = job.hasUploadedSource
+    ? `SOURCE_URL = f"{API_BASE}/api/jobs/{JOB_ID}/source?token={JOB_TOKEN}"
+report("downloading_source", 12, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Baixando vídeo em partes (Range HTTP) do servidor...")
+head = requests.head(SOURCE_URL, timeout=30)
+total_size = int(head.headers.get("Content-Length", "0"))
+if total_size > 0:
+    range_size = 15 * 1024 * 1024
+    with open(RAW_INPUT, "wb") as f:
+        for start in range(0, total_size, range_size):
+            end = min(total_size - 1, start + range_size - 1)
+            r = requests.get(SOURCE_URL, headers={"Range": f"bytes={start}-{end}"}, timeout=120)
+            r.raise_for_status()
+            f.write(r.content)
+else:
+    with requests.get(SOURCE_URL, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        with open(RAW_INPUT, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)`
+    : `from google.colab import files
+report("downloading_source", 10, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aguardando upload do vídeo no Colab...")
+uploaded = files.upload()
+local_name = next(iter(uploaded.keys()))
+os.replace(local_name, RAW_INPUT)`;
+
+  return `# ==============================================================================
+# FluxoFrame Worker — Google Colab GPU Runner (Processamento em Partes)
+# Tarefa: ${job.title} (${job.sourceFps} fps -> ${job.targetFps} fps · ${job.multiplier}x)
+# ==============================================================================
+import glob, importlib.util, json, math, os, re, shutil, subprocess, sys, time, zipfile, urllib.request, requests
+try:
+    from IPython.display import clear_output
+except Exception:
+    clear_output = None
+
+API_BASE = "${cleanBase}"
+JOB_ID = "${job.id}"
+JOB_TOKEN = "${job.token}"
+JOB_TITLE = "${escapedTitle}"
+ORIG_FILENAME = "${escapedFileName}"
+FALLBACK_FPS = ${job.sourceFps}
+TARGET_FPS = ${job.targetFps}
+EXP_FACTOR = ${exp}  # 2^${exp} = ${job.multiplier}x
+CHUNK_SECONDS = ${chunkSec}  # 0 = vídeo inteiro; >0 = divide em partes de N segundos
+UPLOAD_CHUNK_BYTES = ${UPLOAD_CHUNK_BYTES}  # 15 MB por envio para respeitar limite de RAM/proxy
+UHD_ENABLED = ${job.uhdMode ? 'True' : 'False'}
+UHD_FLAG = ""
+AUDIO_COPY = ${job.audioMode === 'copy' ? 'True' : 'False'}
+ORIG_EXT = os.path.splitext(ORIG_FILENAME)[1].lower()
+if not ORIG_EXT.startswith(".") or len(ORIG_EXT) > 8:
+    ORIG_EXT = ".mp4"
+RAW_INPUT = f"raw_input{ORIG_EXT}"
+OUTPUT_EXT = "${outputExt}"
+OUTPUT_CODEC = "${targetCodec}"
+TARGET_CRF = ${targetCrf}
+OUTPUT_VIDEO = f"output_interpolated.{OUTPUT_EXT}"
+_last_ui_draw = 0.0
+
+def has_nvidia_gpu():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            text=True,
+            timeout=5
+        ).strip()
+        return bool(out)
+    except Exception:
+        return False
+
+def detect_uhd_flag():
+    try:
+        help_out = subprocess.check_output(
+            ["python3", "inference_video.py", "--help"],
+            cwd="Practical-RIFE",
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=20
+        )
+        if "--UHD" in help_out:
+            return "--UHD"
+        if "--uhd" in help_out:
+            return "--uhd"
+        if "--scale" in help_out:
+            return "--scale=0.5"
+    except Exception:
+        pass
+    return "--UHD"
+
+def get_gpu_stats():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            text=True
+        ).strip().splitlines()[0]
+        name, used, total = [p.strip() for p in out.split(",")]
+        return name, int(used), int(total)
+    except Exception:
+        return "CPU Fallback (Ative GPU em Ambiente de Execução)", 0, 0
+
+def parse_rate(rate_str):
+    if not rate_str:
+        return None
+    txt = str(rate_str).strip()
+    if "/" not in txt:
+        try:
+            v = float(txt)
+            return v if 1.0 <= v <= 240.0 else None
+        except Exception:
+            return None
+    num, den = txt.split("/", 1)
+    try:
+        d = float(den)
+        if d <= 0:
+            return None
+        v = float(num) / d
+        return v if 1.0 <= v <= 240.0 else None
+    except Exception:
+        return None
+
+def probe_media(path):
+    raw = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
+        text=True
+    )
+    info = json.loads(raw)
+    streams = info.get("streams", [])
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), {})
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    v_codec = (v_stream.get("codec_name") or "").lower()
+    pix_fmt = (v_stream.get("pix_fmt") or "").lower()
+    w = int(v_stream.get("width") or 0)
+    h = int(v_stream.get("height") or 0)
+    r_fps = parse_rate(v_stream.get("r_frame_rate"))
+    avg_fps = parse_rate(v_stream.get("avg_frame_rate"))
+    has_rotation = False
+    tags = v_stream.get("tags") or {}
+    if tags.get("rotate") not in (None, "", "0", 0):
+        has_rotation = True
+    for sd in (v_stream.get("side_data_list") or []):
+        if sd.get("rotation") not in (None, 0, "0"):
+            has_rotation = True
+    audio_codec = (a_stream.get("codec_name") or "").lower() if a_stream else None
+    dur_raw = v_stream.get("duration") or (info.get("format") or {}).get("duration")
+    try:
+        duration = float(dur_raw)
+        if not math.isfinite(duration) or duration <= 0:
+            duration = 0.0
+    except Exception:
+        duration = 0.0
+    return {
+        "v_codec": v_codec,
+        "pix_fmt": pix_fmt,
+        "width": w,
+        "height": h,
+        "r_fps": r_fps,
+        "avg_fps": avg_fps,
+        "has_rotation": has_rotation,
+        "audio_codec": audio_codec,
+        "duration": duration,
+    }
+
+def count_video_frames(path):
+    for key in ("nb_read_packets", "nb_read_frames"):
+        try:
+            out = subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-count_packets", "-show_entries", f"stream={key}",
+                "-of", "csv=p=0", path
+            ], text=True).strip()
+            if out.isdigit() and int(out) > 0:
+                return int(out)
+        except Exception:
+            pass
+    return 0
+
+def run_ffmpeg(cmd, label):
+    safe_cmd = [cmd[0], "-nostdin"] + cmd[1:] if len(cmd) > 1 and "-nostdin" not in cmd else cmd
+    res = subprocess.run(safe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+        detail = " | ".join(err_lines[-4:])[:280] if err_lines else f"exit code {res.returncode}"
+        raise RuntimeError(f"FFmpeg falhou em {label}: {detail}")
+
+def run_ffmpeg_with_progress(cmd, label, total_dur_sec=0.0, progress_cb=None):
+    full_cmd = [cmd[0], "-nostdin", "-progress", "pipe:1", "-nostats"] + cmd[1:]
+    proc = subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    progress_keys = {
+        "frame", "fps", "stream_0_0_q", "bitrate", "total_size",
+        "out_time_us", "out_time_ms", "out_time", "dup_frames",
+        "drop_frames", "speed", "progress"
+    }
+    tail_lines = []
+    cur_frame = 0
+    cur_out_us = 0
+    cur_fps = 0.0
+    last_cb = 0.0
+    for raw_line in proc.stdout:
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        if "=" in ln and not ln.startswith("["):
+            k, v = ln.split("=", 1)
+            k_clean = k.strip()
+            v_clean = v.strip()
+            if k_clean in progress_keys:
+                if k_clean == "frame" and v_clean.isdigit():
+                    cur_frame = int(v_clean)
+                elif k_clean == "fps":
+                    try:
+                        cur_fps = float(v_clean)
+                    except Exception:
+                        pass
+                elif k_clean in ("out_time_us", "out_time_ms") and v_clean.lstrip("-").isdigit():
+                    cur_out_us = max(0, int(v_clean))
+                elif k_clean == "progress":
+                    now = time.time()
+                    if progress_cb and (now - last_cb >= 1.2 or v_clean == "end"):
+                        last_cb = now
+                        frac = 0.0
+                        if total_dur_sec > 0 and cur_out_us > 0:
+                            frac = max(0.0, min(1.0, (cur_out_us / 1_000_000.0) / total_dur_sec))
+                        progress_cb(frac, cur_frame, cur_fps)
+                continue
+        tail_lines.append(ln)
+        if len(tail_lines) > 25:
+            tail_lines.pop(0)
+    proc.wait()
+    if proc.returncode != 0:
+        detail = " | ".join(tail_lines[-4:])[:280] if tail_lines else f"exit code {proc.returncode}"
+        raise RuntimeError(f"FFmpeg falhou em {label}: {detail}")
+
+def build_audio_args(raw_in, a_codec, out_ext, use_audio, codec="h264"):
+    if out_ext == "gif" or not use_audio or not a_codec:
+        return ["-an"]
+    if out_ext == "mp4" or codec != "prores":
+        if a_codec in ("aac", "mp3", "ac3", "eac3") or (out_ext == "mov" and a_codec in ("pcm_s16le", "pcm_s24le")):
+            return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+        return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    if a_codec in ("pcm_s16le", "pcm_s24le", "aac"):
+        return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+    return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "pcm_s16le", "-ac", "2"]
+
+def build_final_video_candidates(codec, crf, target_fps=60):
+    if codec == "gif":
+        fps_prefix = "fps=50," if float(target_fps) > 50 else ""
+        return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
+    if codec == "prores":
+        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2"])]
+    candidates = []
+    if codec == "hevc":
+        if has_nvidia_gpu():
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        return candidates
+    if has_nvidia_gpu():
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p"]))
+    return candidates
+
+def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
+    global _last_ui_draw
+    now = time.time()
+    if not force and (now - _last_ui_draw) < 0.75:
+        return
+    _last_ui_draw = now
+    if clear_output is not None:
+        clear_output(wait=True)
+    filled = int(max(0, min(30, round((pct / 100.0) * 30))))
+    bar = "█" * filled + "░" * (30 - filled)
+    part_txt = f" | Parte {cur_part}/{tot_parts}" if (tot_parts and tot_parts > 1) else ""
+    eta_txt = f"{eta}s" if eta is not None else "—"
+    vram_txt = f"{vram_used}/{vram_total} MB" if vram_total > 0 else "N/A"
+    print("=" * 72)
+    print(f"  FluxoFrame GPU  |  Vídeo: {JOB_TITLE} ({ORIG_FILENAME})")
+    print(f"  GPU: {gpu_name}  |  VRAM: {vram_txt}")
+    print("-" * 72)
+    print(f"  Etapa : {stage_label}{part_txt}")
+    print(f"  [{bar}] {pct:5.1f}%")
+    print(f"  Quadros: {cur_frame:,} / {tot_frames:,}  |  Velocidade: {fps_now:.1f} fps  |  ETA: {eta_txt}")
+    print("=" * 72)
+
+class JobCanceledError(Exception):
+    pass
+
+def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
+    gpu_name, vram_used, vram_total = get_gpu_stats()
+    stage_names = {
+        "connecting_gpu": "Conectando GPU",
+        "downloading_source": "Baixando vídeo",
+        "installing_rife": "Preparando IA",
+        "extracting_frames": "Normalizando e segmentando vídeo",
+        "interpolating": "Interpolando quadros na GPU",
+        "encoding_video": "Unindo partes e codificando",
+        "uploading_result": "Enviando vídeo pronto ao site",
+        "completed": "Concluído!",
+        "error": "Erro no processamento",
+    }
+    render_colab_ui(
+        stage_names.get(stage, stage), pct, current_frame, total_frames, proc_fps, eta,
+        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(log)
+    )
+    payload = {
+        "token": JOB_TOKEN,
+        "status": status,
+        "stage": stage,
+        "progressPercent": round(float(pct), 1),
+        "currentFrame": int(current_frame),
+        "totalTargetFrames": int(total_frames),
+        "processingFps": round(float(proc_fps), 1),
+        "etaSeconds": eta,
+        "gpuName": gpu_name,
+        "vramUsedMb": vram_used,
+        "vramTotalMb": vram_total,
+    }
+    if source_fps is not None:
+        payload["sourceFps"] = round(float(source_fps), 2)
+    if cur_part is not None:
+        payload["currentPart"] = int(cur_part)
+    if tot_parts is not None:
+        payload["totalParts"] = int(tot_parts)
+    if error_message:
+        payload["errorMessage"] = str(error_message)[:400]
+    if log:
+        payload["logMessage"] = log
+        payload["logLevel"] = level
+    max_attempts = 3 if status in ("completed", "error") else 1
+    req_timeout = 20 if status in ("completed", "error") else 10
+    for attempt_idx in range(max_attempts):
+        try:
+            r = requests.post(f"{API_BASE}/api/jobs/{JOB_ID}/progress", json=payload, timeout=req_timeout)
+            r.raise_for_status()
+            try:
+                if status == "running" and r.json().get("canceled"):
+                    raise JobCanceledError("Interpolação cancelada pelo usuário no site.")
+            except ValueError:
+                pass
+            break
+        except JobCanceledError:
+            raise
+        except Exception as exc:
+            if attempt_idx + 1 >= max_attempts:
+                print("Aviso ao enviar progresso:", exc)
+            else:
+                time.sleep(1.5)
+
+try:
+    report("connecting_gpu", 5, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Conectado ao Google Colab. Iniciando pipeline...", force_ui=True)
+    ${sourceStep.split('\n').join('\n    ')}
+
+    report("installing_rife", 18, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Preparando Practical-RIFE, scikit-video e pesos (${job.engine})...", force_ui=True)
+    if not os.path.exists("Practical-RIFE"):
+        subprocess.run(["git", "clone", "-q", "https://github.com/hzwer/Practical-RIFE.git"], check=True)
+    subprocess.run([
+        sys.executable, "-m", "pip", "install", "-q",
+        "scikit-video", "tqdm", "ffmpeg-python", "moviepy<2.0", "opencv-python"
+    ], check=True)
+
+    sk_spec = importlib.util.find_spec("skvideo")
+    if sk_spec and sk_spec.submodule_search_locations:
+        for sk_root, _, sk_files in os.walk(sk_spec.submodule_search_locations[0]):
+            for sk_file in sk_files:
+                if sk_file.endswith(".py"):
+                    fp = os.path.join(sk_root, sk_file)
+                    with open(fp, "r", encoding="utf-8", errors="ignore") as f_in:
+                        src_txt = f_in.read()
+                    fixed_txt = re.sub(r"\\bnp\\.float\\b", "float", src_txt)
+                    fixed_txt = re.sub(r"\\bnp\\.int\\b", "int", fixed_txt)
+                    fixed_txt = re.sub(r"\\bnp\\.bool\\b", "bool", fixed_txt)
+                    if fixed_txt != src_txt:
+                        with open(fp, "w", encoding="utf-8") as f_out:
+                            f_out.write(fixed_txt)
+
+    train_log_dir = os.path.join("Practical-RIFE", "train_log")
+    if not os.path.exists(os.path.join(train_log_dir, "flownet.pkl")):
+        os.makedirs(train_log_dir, exist_ok=True)
+        model_url = "https://huggingface.co/Bash2X/RIFE-Models/resolve/main/RIFE_v4.25.zip"
+        urllib.request.urlretrieve(model_url, "rife_weights.zip")
+        with zipfile.ZipFile("rife_weights.zip", "r") as zf:
+            for member in zf.infolist():
+                if not member.is_dir():
+                    fname = os.path.basename(member.filename)
+                    if fname:
+                        with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
+                            dst.write(src.read())
+
+    if UHD_ENABLED:
+        UHD_FLAG = detect_uhd_flag()
+
+    meta = probe_media(RAW_INPUT)
+    r_fps_safe = None if (ORIG_EXT == ".gif" and not meta["avg_fps"] and meta["r_fps"] and meta["r_fps"] >= 99.0) else meta["r_fps"]
+    base_fps = meta["avg_fps"] or r_fps_safe or float(FALLBACK_FPS)
+    detected_fps = round(base_fps, 2)
+    fps_str = f"{base_fps:.3f}".rstrip("0").rstrip(".")
+    is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
+    norm_dur = meta["duration"] if meta["duration"] > 0 else float(${job.durationSec})
+    est_norm_frames = max(1, int(round(norm_dur * base_fps)))
+    est_out_frames = max(1, est_norm_frames * (2 ** EXP_FACTOR))
+
+    if not UHD_FLAG and (meta["width"] * meta["height"] >= int(3840 * 2160 * 0.85)):
+        UHD_FLAG = detect_uhd_flag()
+        report("extracting_frames", 21, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Vídeo 4K detectado ({meta['width']}x{meta['height']}) — ativando {UHD_FLAG} automaticamente para proteger a VRAM.", source_fps=detected_fps, force_ui=True)
+
+    shutil.rmtree("parts_in", ignore_errors=True)
+    shutil.rmtree("parts_out", ignore_errors=True)
+    os.makedirs("parts_in", exist_ok=True)
+    os.makedirs("parts_out", exist_ok=True)
+
+    fast_copy_ok = (
+        ORIG_EXT in (".mp4", ".m4v", ".mov")
+        and meta["v_codec"] == "h264"
+        and meta["pix_fmt"] == "yuv420p"
+        and meta["width"] > 0 and meta["height"] > 0
+        and meta["width"] % 2 == 0 and meta["height"] % 2 == 0
+        and is_cfr
+        and not meta["has_rotation"]
+    )
+
+    if fast_copy_ok:
+        report("extracting_frames", 23, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Segmentando {ORIG_EXT.upper()} sem recodificar ({meta['width']}x{meta['height']} @ {detected_fps} fps)...", source_fps=detected_fps, force_ui=True)
+        if CHUNK_SECONDS > 0:
+            run_ffmpeg([
+                "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0",
+                "-c:v", "copy", "-an", "-f", "segment",
+                "-segment_time", str(CHUNK_SECONDS), "-reset_timestamps", "1",
+                "parts_in/part_%04d.mp4"
+            ], "segmentar MP4")
+        else:
+            run_ffmpeg([
+                "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0",
+                "-c:v", "copy", "-an", "parts_in/part_0000.mp4"
+            ], "preparar MP4")
+    else:
+        report("extracting_frames", 22, 0, est_norm_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando {ORIG_EXT.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
+        gop = max(2, int(round(base_fps * 2)))
+        norm_tail = ["-f", "segment", "-segment_time", str(CHUNK_SECONDS), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if CHUNK_SECONDS > 0 else ["parts_in/part_0000.mp4"]
+        norm_base = [
+            "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0", "-an",
+            "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "-vsync", "cfr", "-r", fps_str,
+        ]
+        norm_start_ts = time.time()
+        def _on_norm_progress(frac, f_cur, f_fps):
+            pct_now = 22.0 + frac * 5.0
+            shown_frames = min(est_norm_frames, max(f_cur, int(round(frac * est_norm_frames))))
+            elapsed_n = max(0.1, time.time() - norm_start_ts)
+            eff_fps = f_fps if f_fps > 0 else (shown_frames / elapsed_n)
+            eta_n = int(max(0, (est_norm_frames - shown_frames) / max(0.5, eff_fps))) if eff_fps > 0.2 else None
+            report("extracting_frames", pct_now, shown_frames, est_norm_frames, eff_fps, eta_n, source_fps=detected_fps)
+
+        norm_done = False
+        if has_nvidia_gpu():
+            nvenc_cmd = norm_base + [
+                "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "14", "-b:v", "0",
+                "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop)
+            ] + norm_tail
+            try:
+                run_ffmpeg_with_progress(nvenc_cmd, "normalizar via GPU NVENC", norm_dur, _on_norm_progress)
+                norm_done = True
+            except Exception as nv_err:
+                for leftover in glob.glob("parts_in/part_*.mp4"):
+                    os.remove(leftover)
+                report("extracting_frames", 22, 0, est_norm_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
+        if not norm_done:
+            cpu_cmd = norm_base + [
+                "-c:v", "libx264", "-preset", "superfast", "-crf", "12",
+                "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0"
+            ] + norm_tail
+            run_ffmpeg_with_progress(cpu_cmd, "normalizar e segmentar vídeo", norm_dur, _on_norm_progress)
+
+    raw_parts = sorted(glob.glob("parts_in/part_*.mp4"))
+    parts = []
+    for p in raw_parts:
+        fc = count_video_frames(p)
+        if fc <= 0:
+            os.remove(p)
+            continue
+        if fc < 4 and len(parts) > 0:
+            prev_p = parts[-1]
+            merged_tmp = prev_p + ".merged.mp4"
+            with open("merge_pair.txt", "w") as mf:
+                mf.write(f"file '{os.path.abspath(prev_p)}'\\n")
+                mf.write(f"file '{os.path.abspath(p)}'\\n")
+            run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_pair.txt", "-c", "copy", merged_tmp], "unir trecho curto")
+            os.replace(merged_tmp, prev_p)
+            os.remove(p)
+        else:
+            parts.append(p)
+    if os.path.exists("merge_pair.txt"):
+        os.remove("merge_pair.txt")
+    if not parts:
+        raise RuntimeError("Nenhum quadro de vídeo válido encontrado no arquivo enviado.")
+
+    part_frame_counts = [max(1, count_video_frames(p)) for p in parts]
+    total_in_frames = sum(part_frame_counts)
+    total_out_frames = total_in_frames * (2 ** EXP_FACTOR)
+    total_parts = max(1, len(parts))
+    frames_done_before = 0
+    start_ts = time.time()
+
+    for idx, part_path in enumerate(parts, start=1):
+        part_out = f"parts_out/interp_{idx:04d}.mp4"
+        part_in_frames = part_frame_counts[idx - 1]
+        part_out_frames = part_in_frames * (2 ** EXP_FACTOR)
+
+        if part_in_frames < 2:
+            shutil.copy(part_path, part_out)
+            frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
+            continue
+
+        base_pct = 28 + ((idx - 1) / total_parts) * 56
+        report(
+            "interpolating", base_pct, frames_done_before, total_out_frames,
+            log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Interpolando parte {idx}/{total_parts} ({part_in_frames} -> {part_out_frames} quadros)...",
+            cur_part=idx, tot_parts=total_parts, force_ui=True
+        )
+
+        abs_part_in = os.path.abspath(part_path)
+        abs_part_out = os.path.abspath(part_out)
+        abs_model_dir = os.path.abspath(train_log_dir)
+
+        for attempt in range(2):
+            cmd = [
+                "python3", "inference_video.py",
+                f"--exp={EXP_FACTOR}",
+                f"--model={abs_model_dir}",
+                f"--video={abs_part_in}",
+                f"--output={abs_part_out}",
+            ]
+            if UHD_FLAG:
+                cmd.append(UHD_FLAG)
+
+            proc = subprocess.Popen(cmd, cwd="Practical-RIFE", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            tail_lines = []
+            for line in proc.stdout:
+                tail_lines.append(line.rstrip())
+                if len(tail_lines) > 20:
+                    tail_lines.pop(0)
+                m = re.search(r"(\\d+)/(\\d+)", line)
+                if m:
+                    done_in = int(m.group(1))
+                    tot_in = max(1, int(m.group(2)))
+                    cur_out = min(total_out_frames, frames_done_before + done_in * (2 ** EXP_FACTOR))
+                    elapsed = max(0.1, time.time() - start_ts)
+                    fps_now = cur_out / elapsed
+                    eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
+                    part_frac = (idx - 1 + (done_in / tot_in)) / total_parts
+                    pct = 28 + part_frac * 56
+                    report("interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
+            proc.wait()
+
+            out_ok = proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
+            if out_ok:
+                break
+
+            joined_tail = "\\n".join(tail_lines)
+            if attempt == 0 and not UHD_FLAG and ("out of memory" in joined_tail.lower() or "cuda error" in joined_tail.lower()):
+                UHD_FLAG = detect_uhd_flag()
+                report("interpolating", base_pct, frames_done_before, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {UHD_FLAG}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                continue
+
+            print(joined_tail)
+            err_detail = " | ".join([ln.strip() for ln in tail_lines if ln.strip()][-3:])[:260]
+            raise RuntimeError(f"Falha ao interpolar parte {idx}/{total_parts}" + (f": {err_detail}" if err_detail else ""))
+
+        frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
+
+    report("encoding_video", 86, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Unindo partes e codificando vídeo final...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+    interp_parts = [ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0]
+    if not interp_parts:
+        raise RuntimeError("Nenhuma parte interpolada válida foi gerada para união final.")
+    with open("concat_list.txt", "w") as cf:
+        for ip in interp_parts:
+            cf.write(f"file '{os.path.abspath(ip)}'\\n")
+
+    audio_args = build_audio_args(RAW_INPUT, meta["audio_codec"], OUTPUT_EXT, AUDIO_COPY, OUTPUT_CODEC)
+    faststart_args = ["-movflags", "+faststart"] if OUTPUT_EXT in ("mp4", "mov") else []
+    def _on_enc_progress(frac, f_cur, f_fps):
+        pct_now = 86.0 + frac * 5.0
+        shown_f = min(total_out_frames, max(f_cur, int(round(frac * total_out_frames))))
+        report("encoding_video", pct_now, shown_f, total_out_frames, f_fps, None, cur_part=total_parts, tot_parts=total_parts)
+    audio_attempts = [audio_args, ["-an"]] if audio_args != ["-an"] else [audio_args]
+    enc_done = False
+    last_enc_err = None
+    for a_idx, cur_audio in enumerate(audio_attempts):
+        if a_idx > 0:
+            report("encoding_video", 88, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso ao copiar/converter faixa de áudio ({last_enc_err}). Finalizando vídeo sem áudio...", level="warn", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        for enc_name, c_args in build_final_video_candidates(OUTPUT_CODEC, TARGET_CRF, TARGET_FPS):
+            ff_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt"] + cur_audio + c_args + faststart_args + [OUTPUT_VIDEO]
+            try:
+                run_ffmpeg_with_progress(ff_cmd, f"codificar vídeo final ({enc_name})", norm_dur, _on_enc_progress)
+                enc_done = True
+                break
+            except Exception as enc_err:
+                last_enc_err = enc_err
+                if os.path.exists(OUTPUT_VIDEO):
+                    os.remove(OUTPUT_VIDEO)
+        if enc_done:
+            break
+    if not enc_done:
+        raise last_enc_err or RuntimeError("Falha ao codificar vídeo final.")
+
+    file_size = os.path.getsize(OUTPUT_VIDEO)
+    upload_chunks = max(1, math.ceil(file_size / UPLOAD_CHUNK_BYTES))
+    report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Enviando vídeo pronto em {upload_chunks} parte(s)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+
+    with open(OUTPUT_VIDEO, "rb") as f:
+        for chunk_idx in range(upload_chunks):
+            chunk_data = f.read(UPLOAD_CHUNK_BYTES)
+            up = requests.post(
+                f"{API_BASE}/api/jobs/{JOB_ID}/result/chunk?token={JOB_TOKEN}&index={chunk_idx}&total={upload_chunks}",
+                data=chunk_data,
+                headers={"Content-Type": "application/octet-stream", "X-Filename": OUTPUT_VIDEO},
+                timeout=120
+            )
+            up.raise_for_status()
+            up_pct = 92 + ((chunk_idx + 1) / upload_chunks) * 7
+            report("uploading_result", up_pct, total_out_frames, total_out_frames, cur_part=chunk_idx + 1, tot_parts=upload_chunks)
+
+    report("completed", 100, total_out_frames, total_out_frames, 0, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Concluído! Disponível no site para baixar.", level="success", status="completed", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+except JobCanceledError as c_err:
+    print(f"\\n[{JOB_TITLE}] {c_err}")
+except Exception as e:
+    report("error", 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Erro no Colab: {e}", level="error", status="error", error_message=str(e), force_ui=True)
+    raise
+`;
+}
+
+export function buildColabNotebook(job: VideoJob, appBaseUrl: string): string {
+  const script = buildColabSnippet(job, appBaseUrl);
+  const lines = script.split('\n').map((line, i, arr) => (i < arr.length - 1 ? `${line}\n` : line));
+
+  const notebook = {
+    nbformat: 4,
+    nbformat_minor: 0,
+    metadata: {
+      colab: {
+        provenance: [],
+        gpuType: 'T4',
+      },
+      kernelspec: {
+        name: 'python3',
+        display_name: 'Python 3',
+      },
+      language_info: {
+        name: 'python',
+      },
+      accelerator: 'GPU',
+    },
+    cells: [
+      {
+        cell_type: 'markdown',
+        metadata: {},
+        source: [
+          `# FluxoFrame — Pipeline de Interpolação (${job.title})\n`,
+          '\n',
+          `Este notebook conecta a GPU do seu **Google Colab** diretamente ao painel **FluxoFrame** para:\n`,
+          `1. Verificar sua GPU NVIDIA (T4 / L4 / A100)\n`,
+          `2. Baixar o vídeo configurado (**${job.sourceFps} fps → ${job.targetFps} fps**, **${job.multiplier}x** via **${job.engine}**)\n`,
+          `3. Enviar progresso frame a frame ao vivo para o site\n`,
+          `4. Devolver o vídeo final pronto para comparação e download\n`,
+          '\n',
+          '> **Importante:** No menu superior do Colab, confirme em *Ambiente de execução → Alterar tipo de ambiente de execução* que **GPU T4** está selecionada.',
+        ],
+      },
+      {
+        cell_type: 'code',
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: [
+          '# Passo 1: Confirmar GPU alocada pelo Google Colab\n',
+          '!nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader\n',
+        ],
+      },
+      {
+        cell_type: 'code',
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: lines,
+      },
+    ],
+  };
+
+  return JSON.stringify(notebook, null, 2);
+}
+
+export function normalizeWorkerBaseUrls(primaryBaseUrl: string, extraBaseUrls: string[] = []): string[] {
+  const candidates = [primaryBaseUrl, ...extraBaseUrls];
+  const filtered: string[] = [];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\/[^\s"']+$/i.test(clean)) continue;
+    if (isAiStudioUrl(clean)) continue;
+    filtered.push(clean);
+  }
+  const unique = Array.from(new Set(filtered));
+  return unique.length > 0 ? unique : [DEFAULT_PRODUCTION_URL];
+}
+
+export function buildColabWorkerSnippet(
+  appBaseUrl: string,
+  workerToken = '',
+  extraBaseUrls: string[] = []
+): string {
+  const apiBases = normalizeWorkerBaseUrls(appBaseUrl, extraBaseUrls);
+  const primaryBase = apiBases[0] || DEFAULT_PRODUCTION_URL;
+  const apiBasesPython = apiBases
+    .map((u) => `    "${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}",`)
+    .join('\n');
+  const escapedToken = workerToken.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+  return `# ==============================================================================
+# FluxoFrame Worker Contínuo — Inicia 1x no Google Colab e faz o resto pelo site
+# ==============================================================================
+import glob, importlib.util, json, math, os, re, shutil, subprocess, sys, time, zipfile, urllib.request, requests
+try:
+    from IPython.display import clear_output
+except Exception:
+    clear_output = None
+
+API_BASE = "${primaryBase.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"
+API_BASES = [
+${apiBasesPython}
+]
+WORKER_TOKEN = "${escapedToken}"
+UPLOAD_CHUNK_BYTES = ${UPLOAD_CHUNK_BYTES}
+_last_ui_draw = 0.0
+
+def has_nvidia_gpu():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            text=True,
+            timeout=5
+        ).strip()
+        return bool(out)
+    except Exception:
+        return False
+
+def detect_uhd_flag():
+    try:
+        help_out = subprocess.check_output(
+            ["python3", "inference_video.py", "--help"],
+            cwd="Practical-RIFE",
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=20
+        )
+        if "--UHD" in help_out:
+            return "--UHD"
+        if "--uhd" in help_out:
+            return "--uhd"
+        if "--scale" in help_out:
+            return "--scale=0.5"
+    except Exception:
+        pass
+    return "--UHD"
+
+def get_gpu_stats():
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            text=True
+        ).strip().splitlines()[0]
+        name, used, total = [p.strip() for p in out.split(",")]
+        return name, int(used), int(total)
+    except Exception:
+        return "CPU Fallback (Ative T4 GPU no Colab)", 0, 0
+
+def parse_rate(rate_str):
+    if not rate_str:
+        return None
+    txt = str(rate_str).strip()
+    if "/" not in txt:
+        try:
+            v = float(txt)
+            return v if 1.0 <= v <= 240.0 else None
+        except Exception:
+            return None
+    num, den = txt.split("/", 1)
+    try:
+        d = float(den)
+        if d <= 0:
+            return None
+        v = float(num) / d
+        return v if 1.0 <= v <= 240.0 else None
+    except Exception:
+        return None
+
+def probe_media(path):
+    raw = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
+        text=True
+    )
+    info = json.loads(raw)
+    streams = info.get("streams", [])
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), {})
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    v_codec = (v_stream.get("codec_name") or "").lower()
+    pix_fmt = (v_stream.get("pix_fmt") or "").lower()
+    w = int(v_stream.get("width") or 0)
+    h = int(v_stream.get("height") or 0)
+    r_fps = parse_rate(v_stream.get("r_frame_rate"))
+    avg_fps = parse_rate(v_stream.get("avg_frame_rate"))
+    has_rotation = False
+    tags = v_stream.get("tags") or {}
+    if tags.get("rotate") not in (None, "", "0", 0):
+        has_rotation = True
+    for sd in (v_stream.get("side_data_list") or []):
+        if sd.get("rotation") not in (None, 0, "0"):
+            has_rotation = True
+    audio_codec = (a_stream.get("codec_name") or "").lower() if a_stream else None
+    dur_raw = v_stream.get("duration") or (info.get("format") or {}).get("duration")
+    try:
+        duration = float(dur_raw)
+        if not math.isfinite(duration) or duration <= 0:
+            duration = 0.0
+    except Exception:
+        duration = 0.0
+    return {
+        "v_codec": v_codec,
+        "pix_fmt": pix_fmt,
+        "width": w,
+        "height": h,
+        "r_fps": r_fps,
+        "avg_fps": avg_fps,
+        "has_rotation": has_rotation,
+        "audio_codec": audio_codec,
+        "duration": duration,
+    }
+
+def count_video_frames(path):
+    for key in ("nb_read_packets", "nb_read_frames"):
+        try:
+            out = subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-count_packets", "-show_entries", f"stream={key}",
+                "-of", "csv=p=0", path
+            ], text=True).strip()
+            if out.isdigit() and int(out) > 0:
+                return int(out)
+        except Exception:
+            pass
+    return 0
+
+def run_ffmpeg(cmd, label):
+    safe_cmd = [cmd[0], "-nostdin"] + cmd[1:] if len(cmd) > 1 and "-nostdin" not in cmd else cmd
+    res = subprocess.run(safe_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if res.returncode != 0:
+        err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+        detail = " | ".join(err_lines[-4:])[:280] if err_lines else f"exit code {res.returncode}"
+        raise RuntimeError(f"FFmpeg falhou em {label}: {detail}")
+
+def run_ffmpeg_with_progress(cmd, label, total_dur_sec=0.0, progress_cb=None):
+    full_cmd = [cmd[0], "-nostdin", "-progress", "pipe:1", "-nostats"] + cmd[1:]
+    proc = subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    progress_keys = {
+        "frame", "fps", "stream_0_0_q", "bitrate", "total_size",
+        "out_time_us", "out_time_ms", "out_time", "dup_frames",
+        "drop_frames", "speed", "progress"
+    }
+    tail_lines = []
+    cur_frame = 0
+    cur_out_us = 0
+    cur_fps = 0.0
+    last_cb = 0.0
+    for raw_line in proc.stdout:
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        if "=" in ln and not ln.startswith("["):
+            k, v = ln.split("=", 1)
+            k_clean = k.strip()
+            v_clean = v.strip()
+            if k_clean in progress_keys:
+                if k_clean == "frame" and v_clean.isdigit():
+                    cur_frame = int(v_clean)
+                elif k_clean == "fps":
+                    try:
+                        cur_fps = float(v_clean)
+                    except Exception:
+                        pass
+                elif k_clean in ("out_time_us", "out_time_ms") and v_clean.lstrip("-").isdigit():
+                    cur_out_us = max(0, int(v_clean))
+                elif k_clean == "progress":
+                    now = time.time()
+                    if progress_cb and (now - last_cb >= 1.2 or v_clean == "end"):
+                        last_cb = now
+                        frac = 0.0
+                        if total_dur_sec > 0 and cur_out_us > 0:
+                            frac = max(0.0, min(1.0, (cur_out_us / 1_000_000.0) / total_dur_sec))
+                        progress_cb(frac, cur_frame, cur_fps)
+                continue
+        tail_lines.append(ln)
+        if len(tail_lines) > 25:
+            tail_lines.pop(0)
+    proc.wait()
+    if proc.returncode != 0:
+        detail = " | ".join(tail_lines[-4:])[:280] if tail_lines else f"exit code {proc.returncode}"
+        raise RuntimeError(f"FFmpeg falhou em {label}: {detail}")
+
+def build_audio_args(raw_in, a_codec, out_ext, use_audio, codec="h264"):
+    if out_ext == "gif" or not use_audio or not a_codec:
+        return ["-an"]
+    if out_ext == "mp4" or codec != "prores":
+        if a_codec in ("aac", "mp3", "ac3", "eac3") or (out_ext == "mov" and a_codec in ("pcm_s16le", "pcm_s24le")):
+            return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+        return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    if a_codec in ("pcm_s16le", "pcm_s24le", "aac"):
+        return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
+    return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "pcm_s16le", "-ac", "2"]
+
+def build_final_video_candidates(codec, crf, target_fps=60):
+    if codec == "gif":
+        fps_prefix = "fps=50," if float(target_fps) > 50 else ""
+        return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
+    if codec == "prores":
+        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2"])]
+    candidates = []
+    if codec == "hevc":
+        if has_nvidia_gpu():
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        return candidates
+    if has_nvidia_gpu():
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p"]))
+    return candidates
+
+def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
+    global _last_ui_draw
+    now = time.time()
+    if not force and (now - _last_ui_draw) < 0.75:
+        return
+    _last_ui_draw = now
+    if clear_output is not None:
+        clear_output(wait=True)
+    filled = int(max(0, min(30, round((pct / 100.0) * 30))))
+    bar = "█" * filled + "░" * (30 - filled)
+    part_txt = f" | Parte {cur_part}/{tot_parts}" if (tot_parts and tot_parts > 1) else ""
+    eta_txt = f"{eta}s" if eta is not None else "—"
+    vram_txt = f"{vram_used}/{vram_total} MB" if vram_total > 0 else "N/A"
+    print("=" * 72)
+    print(f"  FluxoFrame Worker  |  Vídeo: {video_title} ({orig_name})")
+    print(f"  GPU: {gpu_name}  |  VRAM: {vram_txt}")
+    print("-" * 72)
+    print(f"  Etapa : {stage_label}{part_txt}")
+    print(f"  [{bar}] {pct:5.1f}%")
+    print(f"  Quadros: {cur_frame:,} / {tot_frames:,}  |  Velocidade: {fps_now:.1f} fps  |  ETA: {eta_txt}")
+    print("=" * 72)
+
+print("1/3 Preparando Practical-RIFE, scikit-video e pesos do modelo...")
+if not os.path.exists("Practical-RIFE"):
+    subprocess.run(["git", "clone", "-q", "https://github.com/hzwer/Practical-RIFE.git"], check=True)
+
+subprocess.run([
+    sys.executable, "-m", "pip", "install", "-q",
+    "scikit-video", "tqdm", "ffmpeg-python", "moviepy<2.0", "opencv-python"
+], check=True)
+
+sk_spec = importlib.util.find_spec("skvideo")
+if sk_spec and sk_spec.submodule_search_locations:
+    for sk_root, _, sk_files in os.walk(sk_spec.submodule_search_locations[0]):
+        for sk_file in sk_files:
+            if sk_file.endswith(".py"):
+                fp = os.path.join(sk_root, sk_file)
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f_in:
+                    src_txt = f_in.read()
+                fixed_txt = re.sub(r"\\bnp\\.float\\b", "float", src_txt)
+                fixed_txt = re.sub(r"\\bnp\\.int\\b", "int", fixed_txt)
+                fixed_txt = re.sub(r"\\bnp\\.bool\\b", "bool", fixed_txt)
+                if fixed_txt != src_txt:
+                    with open(fp, "w", encoding="utf-8") as f_out:
+                        f_out.write(fixed_txt)
+
+train_log_dir = os.path.join("Practical-RIFE", "train_log")
+if not os.path.exists(os.path.join(train_log_dir, "flownet.pkl")):
+    os.makedirs(train_log_dir, exist_ok=True)
+    urllib.request.urlretrieve("https://huggingface.co/Bash2X/RIFE-Models/resolve/main/RIFE_v4.25.zip", "rife_weights.zip")
+    with zipfile.ZipFile("rife_weights.zip", "r") as zf:
+        for member in zf.infolist():
+            if not member.is_dir():
+                fname = os.path.basename(member.filename)
+                if fname:
+                    with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
+                        dst.write(src.read())
+
+class JobCanceledError(Exception):
+    pass
+
+def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_frame=0, total_frames=1, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
+    gpu_name, vram_used, vram_total = get_gpu_stats()
+    stage_names = {
+        "downloading_source": "Baixando vídeo do site",
+        "extracting_frames": "Normalizando e segmentando vídeo",
+        "interpolating": "Interpolando quadros na GPU",
+        "encoding_video": "Unindo partes e codificando",
+        "uploading_result": "Enviando vídeo pronto ao site",
+        "completed": "Concluído!",
+        "error": "Erro no processamento",
+    }
+    render_colab_ui(
+        video_title, orig_name, stage_names.get(stage, stage), pct, current_frame, total_frames, proc_fps, eta,
+        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(log)
+    )
+    payload = {
+        "token": token,
+        "status": status,
+        "stage": stage,
+        "progressPercent": round(float(pct), 1),
+        "currentFrame": int(current_frame),
+        "totalTargetFrames": int(total_frames),
+        "processingFps": round(float(proc_fps), 1),
+        "etaSeconds": eta,
+        "gpuName": gpu_name,
+        "vramUsedMb": vram_used,
+        "vramTotalMb": vram_total,
+    }
+    if source_fps is not None:
+        payload["sourceFps"] = round(float(source_fps), 2)
+    if cur_part is not None:
+        payload["currentPart"] = int(cur_part)
+    if tot_parts is not None:
+        payload["totalParts"] = int(tot_parts)
+    if error_message:
+        payload["errorMessage"] = str(error_message)[:400]
+    if log:
+        payload["logMessage"] = log
+        payload["logLevel"] = level
+    max_attempts = 3 if status in ("completed", "error") else 1
+    req_timeout = 20 if status in ("completed", "error") else 10
+    for attempt_idx in range(max_attempts):
+        try:
+            r = requests.post(f"{api_base}/api/jobs/{job_id}/progress", json=payload, timeout=req_timeout)
+            r.raise_for_status()
+            try:
+                if status == "running" and r.json().get("canceled"):
+                    raise JobCanceledError("Interpolação cancelada pelo usuário no site.")
+            except ValueError:
+                pass
+            break
+        except JobCanceledError:
+            raise
+        except Exception as exc:
+            if attempt_idx + 1 >= max_attempts:
+                print("Aviso ao enviar progresso:", exc)
+            else:
+                time.sleep(1.5)
+
+def process_job(job, api_base=API_BASE):
+    job_id = job["id"]
+    token = job["token"]
+    video_title = job.get("title", "Vídeo")
+    orig_name = job.get("fileName", "video.mp4")
+    mult = int(job.get("multiplier", 2))
+    exp = 1 if mult == 2 else 2 if mult == 4 else 3
+    chunk_sec = int(job.get("chunkDurationSec", 15))
+    codec = job.get("codec", "h264")
+    crf = int(job.get("crf", 16))
+    audio_copy = job.get("audioMode", "copy") == "copy"
+    uhd_flag = detect_uhd_flag() if job.get("uhdMode") else ""
+    fallback_fps = float(job.get("sourceFps") or 30)
+    output_ext = "gif" if codec == "gif" else ("mov" if codec in ("prores", "mov") else "mp4")
+    orig_ext = os.path.splitext(orig_name)[1].lower()
+    if not orig_ext.startswith(".") or len(orig_ext) > 8:
+        orig_ext = ".mp4"
+    raw_input = f"raw_input{orig_ext}"
+    output_video = f"output_interpolated.{output_ext}"
+
+    try:
+        total_out_est = max(1, int(job.get("totalTargetFrames", 240)))
+        report(api_base, job_id, token, video_title, orig_name, "downloading_source", 10, 0, total_out_est, log=f"[{video_title} · {orig_name}] Baixando vídeo do site em blocos de até 15 MB...", force_ui=True)
+        source_url = f"{api_base}/api/jobs/{job_id}/source?token={token}"
+        head = requests.head(source_url, timeout=30)
+        total_size = int(head.headers.get("Content-Length", "0"))
+        if total_size > 0:
+            with open(raw_input, "wb") as f:
+                for start in range(0, total_size, UPLOAD_CHUNK_BYTES):
+                    end = min(total_size - 1, start + UPLOAD_CHUNK_BYTES - 1)
+                    r = requests.get(source_url, headers={"Range": f"bytes={start}-{end}"}, timeout=120)
+                    r.raise_for_status()
+                    f.write(r.content)
+        else:
+            with requests.get(source_url, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(raw_input, "wb") as f:
+                    for ch in r.iter_content(chunk_size=1024 * 1024):
+                        if ch:
+                            f.write(ch)
+
+        meta = probe_media(raw_input)
+        r_fps_safe = None if (orig_ext == ".gif" and not meta["avg_fps"] and meta["r_fps"] and meta["r_fps"] >= 99.0) else meta["r_fps"]
+        base_fps = meta["avg_fps"] or r_fps_safe or fallback_fps
+        detected_fps = round(base_fps, 2)
+        fps_str = f"{base_fps:.3f}".rstrip("0").rstrip(".")
+        is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
+        norm_dur = meta["duration"] if meta["duration"] > 0 else float(job.get("durationSec") or 0)
+        est_norm_frames = max(1, int(round(norm_dur * base_fps))) if norm_dur > 0 else max(1, total_out_est // (2 ** exp))
+        if norm_dur > 0:
+            total_out_est = max(1, est_norm_frames * (2 ** exp))
+
+        if not uhd_flag and (meta["width"] * meta["height"] >= int(3840 * 2160 * 0.85)):
+            uhd_flag = detect_uhd_flag()
+            report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 20, 0, total_out_est, log=f"[{video_title} · {orig_name}] Vídeo 4K detectado ({meta['width']}x{meta['height']}) — ativando {uhd_flag} automaticamente.", source_fps=detected_fps, force_ui=True)
+
+        shutil.rmtree("parts_in", ignore_errors=True)
+        shutil.rmtree("parts_out", ignore_errors=True)
+        os.makedirs("parts_in", exist_ok=True)
+        os.makedirs("parts_out", exist_ok=True)
+
+        fast_copy_ok = (
+            orig_ext in (".mp4", ".m4v", ".mov")
+            and meta["v_codec"] == "h264"
+            and meta["pix_fmt"] == "yuv420p"
+            and meta["width"] > 0 and meta["height"] > 0
+            and meta["width"] % 2 == 0 and meta["height"] % 2 == 0
+            and is_cfr
+            and not meta["has_rotation"]
+        )
+
+        if fast_copy_ok:
+            report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, total_out_est, log=f"[{video_title} · {orig_name}] Segmentando {orig_ext.upper()} sem recodificar ({meta['width']}x{meta['height']} @ {detected_fps} fps)...", source_fps=detected_fps, force_ui=True)
+            if chunk_sec > 0:
+                run_ffmpeg([
+                    "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0",
+                    "-c:v", "copy", "-an", "-f", "segment",
+                    "-segment_time", str(chunk_sec), "-reset_timestamps", "1",
+                    "parts_in/part_%04d.mp4"
+                ], "segmentar MP4")
+            else:
+                run_ffmpeg([
+                    "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0",
+                    "-c:v", "copy", "-an", "parts_in/part_0000.mp4"
+                ], "preparar MP4")
+        else:
+            report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, est_norm_frames, log=f"[{video_title} · {orig_name}] Normalizando {orig_ext.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
+            gop = max(2, int(round(base_fps * 2)))
+            norm_tail = ["-f", "segment", "-segment_time", str(chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if chunk_sec > 0 else ["parts_in/part_0000.mp4"]
+            norm_base = [
+                "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0", "-an",
+                "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                "-vsync", "cfr", "-r", fps_str,
+            ]
+            norm_start_ts = time.time()
+            def _on_norm_progress(frac, f_cur, f_fps):
+                pct_now = 22.0 + frac * 5.0
+                shown_frames = min(est_norm_frames, max(f_cur, int(round(frac * est_norm_frames))))
+                elapsed_n = max(0.1, time.time() - norm_start_ts)
+                eff_fps = f_fps if f_fps > 0 else (shown_frames / elapsed_n)
+                eta_n = int(max(0, (est_norm_frames - shown_frames) / max(0.5, eff_fps))) if eff_fps > 0.2 else None
+                report(api_base, job_id, token, video_title, orig_name, "extracting_frames", pct_now, shown_frames, est_norm_frames, eff_fps, eta_n, source_fps=detected_fps)
+
+            norm_done = False
+            if has_nvidia_gpu():
+                nvenc_cmd = norm_base + [
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "14", "-b:v", "0",
+                    "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop)
+                ] + norm_tail
+                try:
+                    run_ffmpeg_with_progress(nvenc_cmd, "normalizar via GPU NVENC", norm_dur, _on_norm_progress)
+                    norm_done = True
+                except Exception as nv_err:
+                    for leftover in glob.glob("parts_in/part_*.mp4"):
+                        os.remove(leftover)
+                    report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, est_norm_frames, log=f"[{video_title} · {orig_name}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
+            if not norm_done:
+                cpu_cmd = norm_base + [
+                    "-c:v", "libx264", "-preset", "superfast", "-crf", "12",
+                    "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0"
+                ] + norm_tail
+                run_ffmpeg_with_progress(cpu_cmd, "normalizar e segmentar vídeo", norm_dur, _on_norm_progress)
+
+        raw_parts = sorted(glob.glob("parts_in/part_*.mp4"))
+        parts = []
+        for p in raw_parts:
+            fc = count_video_frames(p)
+            if fc <= 0:
+                os.remove(p)
+                continue
+            if fc < 4 and len(parts) > 0:
+                prev_p = parts[-1]
+                merged_tmp = prev_p + ".merged.mp4"
+                with open("merge_pair.txt", "w") as mf:
+                    mf.write(f"file '{os.path.abspath(prev_p)}'\\n")
+                    mf.write(f"file '{os.path.abspath(p)}'\\n")
+                run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_pair.txt", "-c", "copy", merged_tmp], "unir trecho curto")
+                os.replace(merged_tmp, prev_p)
+                os.remove(p)
+            else:
+                parts.append(p)
+        if os.path.exists("merge_pair.txt"):
+            os.remove("merge_pair.txt")
+        if not parts:
+            raise RuntimeError("Nenhum quadro de vídeo válido encontrado no arquivo enviado.")
+
+        part_frame_counts = [max(1, count_video_frames(p)) for p in parts]
+        total_in_frames = sum(part_frame_counts)
+        total_out_frames = total_in_frames * (2 ** exp)
+        total_parts = max(1, len(parts))
+        frames_done_before = 0
+        start_ts = time.time()
+        abs_model_dir = os.path.abspath(train_log_dir)
+
+        for idx, part_path in enumerate(parts, start=1):
+            part_out = f"parts_out/interp_{idx:04d}.mp4"
+            part_in_frames = part_frame_counts[idx - 1]
+            part_out_frames = part_in_frames * (2 ** exp)
+
+            if part_in_frames < 2:
+                shutil.copy(part_path, part_out)
+                frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
+                continue
+
+            base_pct = 28 + ((idx - 1) / total_parts) * 56
+            report(
+                api_base, job_id, token, video_title, orig_name, "interpolating", base_pct, frames_done_before, total_out_frames,
+                log=f"[{video_title} · {orig_name}] Interpolando parte {idx}/{total_parts} ({part_in_frames} -> {part_out_frames} quadros)...",
+                cur_part=idx, tot_parts=total_parts, force_ui=True
+            )
+
+            abs_part_in = os.path.abspath(part_path)
+            abs_part_out = os.path.abspath(part_out)
+
+            for attempt in range(2):
+                cmd = [
+                    "python3", "inference_video.py",
+                    f"--exp={exp}",
+                    f"--model={abs_model_dir}",
+                    f"--video={abs_part_in}",
+                    f"--output={abs_part_out}",
+                ]
+                if uhd_flag:
+                    cmd.append(uhd_flag)
+
+                proc = subprocess.Popen(cmd, cwd="Practical-RIFE", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                tail_lines = []
+                for line in proc.stdout:
+                    tail_lines.append(line.rstrip())
+                    if len(tail_lines) > 20:
+                        tail_lines.pop(0)
+                    m = re.search(r"(\\d+)/(\\d+)", line)
+                    if m:
+                        done_in = int(m.group(1))
+                        tot_in = max(1, int(m.group(2)))
+                        cur_out = min(total_out_frames, frames_done_before + done_in * (2 ** exp))
+                        elapsed = max(0.1, time.time() - start_ts)
+                        fps_now = cur_out / elapsed
+                        eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
+                        part_frac = (idx - 1 + (done_in / tot_in)) / total_parts
+                        pct = 28 + part_frac * 56
+                        report(api_base, job_id, token, video_title, orig_name, "interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
+                proc.wait()
+
+                out_ok = proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
+                if out_ok:
+                    break
+
+                joined_tail = "\\n".join(tail_lines)
+                if attempt == 0 and not uhd_flag and ("out of memory" in joined_tail.lower() or "cuda error" in joined_tail.lower()):
+                    uhd_flag = detect_uhd_flag()
+                    report(api_base, job_id, token, video_title, orig_name, "interpolating", base_pct, frames_done_before, total_out_frames, log=f"[{video_title} · {orig_name}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {uhd_flag}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                    continue
+
+                print(joined_tail)
+                err_detail = " | ".join([ln.strip() for ln in tail_lines if ln.strip()][-3:])[:260]
+                raise RuntimeError(f"Falha ao interpolar parte {idx}/{total_parts}" + (f": {err_detail}" if err_detail else ""))
+
+            frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
+
+        report(api_base, job_id, token, video_title, orig_name, "encoding_video", 86, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Unindo partes e codificando vídeo final...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        interp_parts = [ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0]
+        if not interp_parts:
+            raise RuntimeError("Nenhuma parte interpolada válida foi gerada para união final.")
+        with open("concat_list.txt", "w") as cf:
+            for ip in interp_parts:
+                cf.write(f"file '{os.path.abspath(ip)}'\\n")
+
+        audio_args = build_audio_args(raw_input, meta["audio_codec"], output_ext, audio_copy, codec)
+        faststart_args = ["-movflags", "+faststart"] if output_ext in ("mp4", "mov") else []
+        def _on_enc_progress(frac, f_cur, f_fps):
+            pct_now = 86.0 + frac * 5.0
+            shown_f = min(total_out_frames, max(f_cur, int(round(frac * total_out_frames))))
+            report(api_base, job_id, token, video_title, orig_name, "encoding_video", pct_now, shown_f, total_out_frames, f_fps, None, cur_part=total_parts, tot_parts=total_parts)
+        audio_attempts = [audio_args, ["-an"]] if audio_args != ["-an"] else [audio_args]
+        enc_done = False
+        last_enc_err = None
+        for a_idx, cur_audio in enumerate(audio_attempts):
+            if a_idx > 0:
+                report(api_base, job_id, token, video_title, orig_name, "encoding_video", 88, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Aviso ao copiar/converter faixa de áudio ({last_enc_err}). Finalizando vídeo sem áudio...", level="warn", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+            target_fps_val = float(job.get("targetFps") or (detected_fps * mult))
+            for enc_name, c_args in build_final_video_candidates(codec, crf, target_fps_val):
+                ff_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt"] + cur_audio + c_args + faststart_args + [output_video]
+                try:
+                    run_ffmpeg_with_progress(ff_cmd, f"codificar vídeo final ({enc_name})", norm_dur, _on_enc_progress)
+                    enc_done = True
+                    break
+                except Exception as enc_err:
+                    last_enc_err = enc_err
+                    if os.path.exists(output_video):
+                        os.remove(output_video)
+            if enc_done:
+                break
+        if not enc_done:
+            raise last_enc_err or RuntimeError("Falha ao codificar vídeo final.")
+
+        file_size = os.path.getsize(output_video)
+        upload_chunks = max(1, math.ceil(file_size / UPLOAD_CHUNK_BYTES))
+        report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Enviando vídeo pronto em {upload_chunks} parte(s)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+
+        with open(output_video, "rb") as f:
+            for chunk_idx in range(upload_chunks):
+                chunk_data = f.read(UPLOAD_CHUNK_BYTES)
+                up = requests.post(
+                    f"{api_base}/api/jobs/{job_id}/result/chunk?token={token}&index={chunk_idx}&total={upload_chunks}",
+                    data=chunk_data,
+                    headers={"Content-Type": "application/octet-stream", "X-Filename": output_video},
+                    timeout=120
+                )
+                up.raise_for_status()
+                up_pct = 92 + ((chunk_idx + 1) / upload_chunks) * 7
+                report(api_base, job_id, token, video_title, orig_name, "uploading_result", up_pct, total_out_frames, total_out_frames, cur_part=chunk_idx + 1, tot_parts=upload_chunks)
+
+        report(api_base, job_id, token, video_title, orig_name, "completed", 100, total_out_frames, total_out_frames, 0, 0, log=f"[{video_title} · {orig_name}] Concluído! Disponível no site para baixar.", level="success", status="completed", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        print(f"\\n[{video_title} · {orig_name}] Finalizado! Aguardando próximo vídeo do site...")
+    except JobCanceledError as c_err:
+        print(f"\\n[{video_title}] {c_err} Aguardando próximo vídeo...")
+    except Exception as e:
+        report(api_base, job_id, token, video_title, orig_name, "error", 0, log=f"[{video_title} · {orig_name}] Erro no Colab: {e}", level="error", status="error", error_message=str(e), force_ui=True)
+        print(f"[{video_title}] Erro: {e}")
+    finally:
+        for tmp_path in [raw_input, output_video, "concat_list.txt", "merge_pair.txt"]:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        shutil.rmtree("parts_in", ignore_errors=True)
+        shutil.rmtree("parts_out", ignore_errors=True)
+
+gpu_name, _, vram_total = get_gpu_stats()
+print(f"2/3 GPU detectada: {gpu_name} ({vram_total} MB)")
+print("3/3 Sites monitorados no FluxoFrame:")
+for u in API_BASES:
+    print(f"   • {u}")
+print("Agora pode enviar vídeos e acompanhar tudo direto pelo site.")
+
+blocked_bases = set()
+while True:
+    picked = False
+    for api_base in API_BASES:
+        try:
+            gpu_name, _, vram_total = get_gpu_stats()
+            res = requests.post(
+                f"{api_base}/api/worker/claim",
+                json={"gpuName": gpu_name, "vramTotalMb": vram_total, "workerToken": WORKER_TOKEN},
+                allow_redirects=False,
+                timeout=15
+            )
+            if 300 <= res.status_code < 400 or "text/html" in res.headers.get("content-type", "").lower():
+                if api_base not in blocked_bases:
+                    blocked_bases.add(api_base)
+                    print(f"[Aviso] {api_base} exigiu autenticação HTML ou redirecionou a conexão do Colab.")
+                continue
+            if res.status_code == 401:
+                if api_base not in blocked_bases:
+                    blocked_bases.add(api_base)
+                    print(f"[Aviso] {api_base}: token do Worker ausente/expirado. Copie ou baixe o script atualizado em 'Conectar Google Colab'.")
+                continue
+            if res.ok:
+                blocked_bases.discard(api_base)
+                data = res.json()
+                next_job = data.get("job")
+                if next_job:
+                    print(f"\\n>>> Nova tarefa ({api_base}): {next_job.get('title')} ({next_job.get('fileName')})")
+                    process_job(next_job, api_base)
+                    picked = True
+                    break
+        except Exception as exc:
+            print(f"Reconectando a {api_base}...", exc)
+    if not picked:
+        time.sleep(4)
+`;
+}
+
+export function buildColabWorkerNotebook(
+  appBaseUrl: string,
+  workerToken = '',
+  extraBaseUrls: string[] = []
+): string {
+  const script = buildColabWorkerSnippet(appBaseUrl, workerToken, extraBaseUrls);
+  const lines = script.split('\n').map((line, i, arr) => (i < arr.length - 1 ? `${line}\n` : line));
+
+  const notebook = {
+    nbformat: 4,
+    nbformat_minor: 0,
+    metadata: {
+      colab: {
+        provenance: [],
+        gpuType: 'T4',
+      },
+      kernelspec: {
+        name: 'python3',
+        display_name: 'Python 3',
+      },
+      language_info: {
+        name: 'python',
+      },
+      accelerator: 'GPU',
+    },
+    cells: [
+      {
+        cell_type: 'markdown',
+        metadata: {},
+        source: [
+          '# FluxoFrame — Worker Contínuo no Google Colab\n',
+          '\n',
+          'Dê **Play** uma única vez aqui no Colab (com **GPU T4** ativada em *Ambiente de execução → Alterar tipo*) e faça **todo o resto direto pelo site**:\n',
+          '- Envie vídeos pelo site\n',
+          '- Escolha o multiplicador e clique em **Interpolar no Colab**\n',
+          '- Acompanhe tudo ao vivo e baixe o vídeo pronto\n',
+        ],
+      },
+      {
+        cell_type: 'code',
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: lines,
+      },
+    ],
+  };
+
+  return JSON.stringify(notebook, null, 2);
+}
+

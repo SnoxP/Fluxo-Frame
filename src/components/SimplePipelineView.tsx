@@ -1,0 +1,1328 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  Download,
+  FileVideo,
+  Film,
+  Layers,
+  MonitorPlay,
+  Pause,
+  Pencil,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  AudioMode,
+  CreateJobPayload,
+  InterpolationEngine,
+  OutputCodec,
+  VideoJob,
+  WorkerStatus,
+} from '../types/interpolation';
+import {
+  CODEC_DESCRIPTIONS,
+  ENGINE_DESCRIPTIONS,
+  calculateChunkPlan,
+  computeVideoSyncAction,
+  describeFormatConversion,
+  formatBytes,
+  formatDuration,
+  formatEta,
+  getDefaultCodecForFileName,
+  getQualityAssuranceRecommendation,
+  getStageLabel,
+  inspectVideoFile,
+  isGifFileName,
+} from '../utils/interpolation';
+
+interface SimplePipelineViewProps {
+  job: VideoJob;
+  isDraft?: boolean;
+  workerStatus: WorkerStatus;
+  onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<void>;
+  onCreateAndUpload?: (
+    payload: CreateJobPayload,
+    file: File,
+    onProgress: (pct: number) => void
+  ) => Promise<void>;
+  onSaveConfig: (jobId: string, patch: Partial<CreateJobPayload>) => Promise<void>;
+  onQueueForWorker: (jobId: string) => Promise<void>;
+  onCancel: (jobId: string) => Promise<void>;
+  onSimulate: (jobId: string) => Promise<void>;
+  onReset: (jobId: string) => Promise<void>;
+  onOpenColabModal: () => void;
+}
+
+function formatVideoClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00.0';
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}:${rem < 10 ? '0' : ''}${rem.toFixed(1)}`;
+}
+
+function isGenericTitle(title: string, currentFileName: string): boolean {
+  const t = title.trim().toLowerCase();
+  const baseFile = currentFileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return (
+    !t ||
+    t === 'meu video' ||
+    t === 'meu vídeo' ||
+    t === 'meu_video' ||
+    t === 'novo vídeo' ||
+    t === 'novo video' ||
+    t === 'nova interpolação' ||
+    t === 'nova interpolacao' ||
+    t === 'video_entrada' ||
+    t === 'sem título' ||
+    (baseFile.length > 0 && t === baseFile)
+  );
+}
+
+const ENGINE_LABELS: Record<InterpolationEngine, string> = {
+  'rife-v4.25': 'RIFE v4.25',
+  'rife-v4.6': 'RIFE v4.6',
+  'film-net': 'FILM Net',
+};
+
+const CODEC_LABELS: Record<OutputCodec, string> = {
+  h264: 'H.264 / MP4',
+  hevc: 'H.265 / HEVC',
+  mov: 'H.264 / MOV',
+  prores: 'ProRes 422',
+  gif: 'GIF Animado',
+};
+
+export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
+  job,
+  isDraft = false,
+  workerStatus,
+  onUploadSource,
+  onCreateAndUpload,
+  onSaveConfig,
+  onQueueForWorker,
+  onCancel,
+  onSimulate,
+  onReset,
+  onOpenColabModal,
+}) => {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const logsRef = useRef<HTMLDivElement>(null);
+  const origVideoRef = useRef<HTMLVideoElement>(null);
+  const interpVideoRef = useRef<HTMLVideoElement>(null);
+  const compareBoxRef = useRef<HTMLDivElement>(null);
+  const draggingSplitRef = useRef(false);
+  const uploadingRef = useRef(false);
+
+  const [uploading, setUploading] = useState(false);
+  const [uploadPct, setUploadPct] = useState(0);
+  const [uploadErr, setUploadErr] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [canceling, setCanceling] = useState(false);
+  const [startErr, setStartErr] = useState<string | null>(null);
+  const [titleDraft, setTitleDraft] = useState(job.title);
+  const [fpsInspectNote, setFpsInspectNote] = useState<string | null>(null);
+
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
+  const [compareMode, setCompareMode] = useState(false);
+  const [splitPct, setSplitPct] = useState(50);
+  const [playing, setPlaying] = useState(true);
+  const [compareTime, setCompareTime] = useState(0);
+  const [compareDuration, setCompareDuration] = useState(job.durationSec);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [syncDriftMs, setSyncDriftMs] = useState(0);
+
+  useEffect(() => {
+    setTitleDraft(job.title);
+    if (!uploadingRef.current) {
+      setFpsInspectNote(null);
+    }
+  }, [job.id, job.title]);
+
+  useEffect(() => {
+    if (showLogs && logsRef.current) {
+      logsRef.current.scrollTop = logsRef.current.scrollHeight;
+    }
+  }, [showLogs, job.logs.length]);
+
+  const tokenQuery = `token=${encodeURIComponent(job.token)}&v=${encodeURIComponent(job.updatedAt)}`;
+  const securedResultUrl = job.resultUrl ? `${job.resultUrl}?${tokenQuery}` : undefined;
+  const securedSourceUrl = job.sourceUrl ? `${job.sourceUrl}?${tokenQuery}` : undefined;
+
+  const syncPlayState = useCallback(async (shouldPlay: boolean) => {
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    if (!v1 || !v2) return;
+
+    if (!shouldPlay) {
+      v1.pause();
+      v2.pause();
+      v1.playbackRate = 1;
+      v2.playbackRate = 1;
+      if (Number.isFinite(v2.currentTime)) {
+        v1.currentTime = v2.currentTime;
+        setCompareTime(v2.currentTime);
+        setSyncDriftMs(0);
+      }
+      return;
+    }
+
+    if (v1.readyState < 3 || v2.readyState < 3) {
+      setIsBuffering(true);
+      v1.pause();
+      v2.pause();
+      return;
+    }
+
+    setIsBuffering(false);
+    v1.playbackRate = 1;
+    v2.playbackRate = 1;
+    if (Math.abs(v1.currentTime - v2.currentTime) > 0.04) {
+      v1.currentTime = v2.currentTime;
+    }
+    try {
+      await Promise.all([v2.play(), v1.play()]);
+    } catch {
+      // Autoplay or transient seek interruption
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!compareMode) return;
+    setCompareTime(0);
+    setSyncDriftMs(0);
+    setIsBuffering(true);
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    if (v1 && v2) {
+      v1.currentTime = 0;
+      v2.currentTime = 0;
+      if (playing && v1.readyState >= 3 && v2.readyState >= 3) {
+        void syncPlayState(true);
+      }
+    }
+  }, [compareMode, job.id, securedResultUrl, playing, syncPlayState]);
+
+  useEffect(() => {
+    if (!compareMode || !playing) return;
+    let rafId = 0;
+    let lastUiUpdate = 0;
+
+    const tick = (ts: number) => {
+      const v1 = origVideoRef.current;
+      const v2 = interpVideoRef.current;
+      if (v1 && v2 && !v2.paused && !v1.paused && v1.readyState >= 2 && v2.readyState >= 2) {
+        const sync = computeVideoSyncAction(v2.currentTime, v1.currentTime);
+        if (sync.action === 'seek' && sync.targetTime !== undefined) {
+          v1.playbackRate = 1;
+          v1.currentTime = sync.targetTime;
+        } else if (v1.playbackRate !== sync.playbackRate) {
+          v1.playbackRate = sync.playbackRate;
+        }
+
+        if (ts - lastUiUpdate >= 60) {
+          lastUiUpdate = ts;
+          setCompareTime(v2.currentTime);
+          setSyncDriftMs(Math.round(Math.abs(v1.currentTime - v2.currentTime) * 1000));
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [compareMode, playing]);
+
+  const handleVideoCanPlay = () => {
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    if (!v1 || !v2) return;
+    if (Number.isFinite(v2.duration) && v2.duration > 0) {
+      setCompareDuration(v2.duration);
+    }
+    if (v1.readyState >= 3 && v2.readyState >= 3) {
+      setIsBuffering(false);
+      if (playing && (v1.paused || v2.paused)) {
+        void syncPlayState(true);
+      }
+    }
+  };
+
+  const handleVideoWaiting = () => {
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    setIsBuffering(true);
+    v1?.pause();
+    v2?.pause();
+  };
+
+  const handleMasterEnded = () => {
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    if (!v1 || !v2) return;
+    v1.playbackRate = 1;
+    v2.playbackRate = 1;
+    v1.currentTime = 0;
+    v2.currentTime = 0;
+    setCompareTime(0);
+    if (playing) {
+      void syncPlayState(true);
+    }
+  };
+
+  const handleScrub = (nextTime: number) => {
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    setCompareTime(nextTime);
+    setSyncDriftMs(0);
+    if (v2) v2.currentTime = nextTime;
+    if (v1) {
+      v1.playbackRate = 1;
+      v1.currentTime = nextTime;
+    }
+  };
+
+  const updateSplitFromPointer = (clientX: number) => {
+    const box = compareBoxRef.current;
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setSplitPct(Math.max(5, Math.min(95, Math.round(pct))));
+  };
+
+  const chunkPlan = calculateChunkPlan(job.durationSec, job.chunkDurationSec, job.fileSizeBytes);
+  const hasRealResult = Boolean(job.hasUploadedResult && securedResultUrl);
+  const sourceIsGif = isGifFileName(job.fileName);
+  const resultIsGif = job.codec === 'gif';
+  const canCompareVideos = Boolean(
+    hasRealResult && job.hasUploadedSource && securedSourceUrl && !sourceIsGif && !resultIsGif
+  );
+  const conversionInfo = describeFormatConversion(job.fileName, job.codec);
+  const qa = getQualityAssuranceRecommendation({
+    width: job.width,
+    height: job.height,
+    targetFps: job.targetFps,
+    codec: job.codec,
+    crf: job.crf,
+    hasUploadedResult: hasRealResult,
+  });
+  const estimatedInputFrames = Math.max(1, Math.round(job.sourceFps * job.durationSec));
+
+  const commitTitleChange = async () => {
+    const trimmed = titleDraft.trim();
+    if (!trimmed) {
+      setTitleDraft(job.title);
+      return;
+    }
+    if (trimmed !== job.title && job.status !== 'running') {
+      await onSaveConfig(job.id, { title: trimmed });
+    }
+  };
+
+  const handleFilePicked = async (file: File | null) => {
+    if (!file) return;
+    uploadingRef.current = true;
+    setUploading(true);
+    setUploadPct(0);
+    setUploadErr(null);
+    setStartErr(null);
+    setCompareMode(false);
+    setFpsInspectNote(null);
+
+    try {
+      const info = await inspectVideoFile(file, {
+        width: job.width,
+        height: job.height,
+        durationSec: job.durationSec,
+      });
+
+      const cleanBaseTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      const currentTitle = titleDraft.trim() || job.title;
+      const shouldUpdateTitle = isGenericTitle(currentTitle, job.fileName) && cleanBaseTitle.length > 0;
+      const nextTitle = shouldUpdateTitle ? cleanBaseTitle : currentTitle;
+
+      if (info.sourceFps !== null) {
+        setFpsInspectNote(
+          `Quadros detectados do arquivo: ${info.sourceFps} fps${
+            info.totalFrames ? ` (${info.totalFrames.toLocaleString('pt-BR')} quadros)` : ''
+          }`
+        );
+      } else {
+        setFpsInspectNote('FPS e quadros exatos serão conferidos automaticamente via ffprobe no Colab.');
+      }
+
+      const matchedCodec = getDefaultCodecForFileName(file.name);
+
+      if (isDraft && onCreateAndUpload) {
+        await onCreateAndUpload(
+          {
+            title: nextTitle,
+            fileName: file.name,
+            fileSizeBytes: file.size,
+            width: info.width,
+            height: info.height,
+            durationSec: info.durationSec,
+            sourceFps: info.sourceFps ?? job.sourceFps,
+            multiplier: job.multiplier,
+            engine: job.engine,
+            uhdMode: job.uhdMode || info.width >= 3840 || info.height >= 2160,
+            sceneDetection: job.sceneDetection,
+            sceneThreshold: job.sceneThreshold,
+            codec: matchedCodec,
+            crf: job.crf,
+            audioMode: job.audioMode,
+            chunkDurationSec: job.chunkDurationSec,
+          },
+          file,
+          setUploadPct
+        );
+      } else {
+        await onSaveConfig(job.id, {
+          ...(shouldUpdateTitle ? { title: cleanBaseTitle } : {}),
+          fileName: file.name,
+          fileSizeBytes: file.size,
+          width: info.width,
+          height: info.height,
+          durationSec: info.durationSec,
+          codec: matchedCodec,
+          ...(info.width >= 3840 || info.height >= 2160 ? { uhdMode: true } : {}),
+          ...(info.sourceFps !== null ? { sourceFps: info.sourceFps } : {}),
+        });
+
+        await onUploadSource(job.id, file, setUploadPct);
+      }
+    } catch (err) {
+      setUploadErr(err instanceof Error ? err.message : 'Falha ao enviar vídeo.');
+    } finally {
+      uploadingRef.current = false;
+      setUploading(false);
+    }
+  };
+
+  const handleMultiplierChange = async (mult: 2 | 4 | 8) => {
+    if (job.status === 'running' || job.multiplier === mult) return;
+    await onSaveConfig(job.id, { multiplier: mult });
+  };
+
+  const handleStartColab = async () => {
+    setStartErr(null);
+    setStarting(true);
+    try {
+      await onQueueForWorker(job.id);
+    } catch (err) {
+      setStartErr(err instanceof Error ? err.message : 'Erro ao iniciar tarefa.');
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const handleCancelColab = async () => {
+    setStartErr(null);
+    setCanceling(true);
+    try {
+      await onCancel(job.id);
+    } catch (err) {
+      setStartErr(err instanceof Error ? err.message : 'Erro ao cancelar tarefa.');
+    } finally {
+      setCanceling(false);
+    }
+  };
+
+  const stageStep = job.status === 'completed' ? 3 : job.status === 'running' || job.queuedForWorker ? 2 : job.hasUploadedSource ? 1 : 0;
+
+  return (
+    <div className="grid grid-cols-1 gap-6 xl:grid-cols-12 items-start">
+      {/* LEFT WORKFLOW COLUMN: Step 1 (Upload & Config) + Step 2 (Progress & Telemetry) */}
+      <div className="space-y-6 xl:col-span-7">
+        {/* 1. UPLOAD DO VÍDEO + FORMATO + NOME */}
+        <section className="studio-surface rounded-2xl p-6">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <span
+                aria-hidden="true"
+                className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-violet-500 to-indigo-600 text-xs font-bold text-white shadow-[0_0_16px_rgba(124,58,237,0.5)] ring-1 ring-white/20"
+              >
+                1
+              </span>
+              <div>
+                <h2 className="font-display text-base font-semibold tracking-tight text-white">
+                  Upload do Vídeo
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Envie o arquivo pelo navegador (blocos de 15 MB) e escolha o multiplicador de quadros.
+                </p>
+              </div>
+            </div>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".mov,.mp4,.m4v,.webm,.mkv,.gif,video/quicktime,video/mp4,video/webm,video/x-matroska,image/gif"
+              className="hidden"
+              onChange={(e) => {
+                const picked = e.target.files?.[0] ?? null;
+                e.target.value = '';
+                void handleFilePicked(picked);
+              }}
+            />
+
+            <button
+              type="button"
+              disabled={uploading || job.status === 'running'}
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-4 py-2 text-xs font-semibold text-white transition-all hover:border-sky-400/75 hover:bg-indigo-500/25 hover:shadow-[0_0_20px_-6px_rgba(56,189,248,0.6)] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Upload className="h-3.5 w-3.5 text-sky-400" />
+              {uploading
+                ? `Enviando... ${uploadPct}%`
+                : job.hasUploadedSource
+                  ? 'Trocar Vídeo'
+                  : 'Enviar Vídeo'}
+            </button>
+          </div>
+
+          {/* Drag-and-drop Upload / Selected File Surface */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!uploading && job.status !== 'running') setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              if (uploading || job.status === 'running') return;
+              const dropped = e.dataTransfer.files?.[0] ?? null;
+              if (dropped) void handleFilePicked(dropped);
+            }}
+            className={`mt-5 rounded-xl border-2 border-dashed transition-all ${
+              dragOver
+                ? 'border-sky-400 bg-sky-500/[0.1] shadow-[0_0_28px_-8px_rgba(56,189,248,0.45)]'
+                : job.hasUploadedSource
+                  ? 'border-emerald-400/35 bg-[#060917]/80'
+                  : 'border-sky-400/30 bg-[#060917]/75 hover:border-sky-400/65'
+            } px-5 py-6`}
+          >
+            <button
+              type="button"
+              disabled={uploading || job.status === 'running'}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex w-full flex-col items-center justify-center text-center disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-sky-500 rounded-lg"
+            >
+              <div
+                className={`flex h-11 w-11 items-center justify-center rounded-xl border ${
+                  job.hasUploadedSource
+                    ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_20px_-4px_rgba(16,185,129,0.5)]'
+                    : 'border-sky-400/30 bg-sky-500/12 text-sky-300 shadow-[0_0_20px_-4px_rgba(56,189,248,0.55)]'
+                }`}
+              >
+                {job.hasUploadedSource ? <Film className="h-5 w-5" /> : <Upload className="h-5 w-5" />}
+              </div>
+
+              <div className="mt-3 max-w-full">
+                <p className="truncate text-sm font-semibold text-white">
+                  {isDraft ? 'Nenhum arquivo selecionado' : job.fileName}
+                </p>
+                <p className="mt-1 text-xs text-slate-400 tabular-nums">
+                  {isDraft ? (
+                    'Arraste um vídeo MP4, MOV, WebM ou GIF aqui ou clique para selecionar do computador'
+                  ) : (
+                    <>
+                      {job.width}×{job.height} · {formatDuration(job.durationSec)}
+                      {job.fileSizeBytes > 0 ? ` · ${formatBytes(job.fileSizeBytes)}` : ''}
+                      {' · '}
+                      {job.sourceFps} → {job.targetFps} fps ({estimatedInputFrames.toLocaleString('pt-BR')} →{' '}
+                      {job.totalTargetFrames.toLocaleString('pt-BR')} quadros)
+                    </>
+                  )}
+                </p>
+                {fpsInspectNote && (
+                  <p className="mt-1.5 text-[11px] font-medium text-sky-300">{fpsInspectNote}</p>
+                )}
+                <p
+                  className={`mt-2 inline-block rounded-lg border px-3 py-1 text-[11px] font-medium ${
+                    job.hasUploadedSource
+                      ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
+                      : 'border-indigo-300/[0.12] bg-[#0B1022] text-slate-300'
+                  }`}
+                >
+                  {job.hasUploadedSource
+                    ? 'Arquivo pronto para o Colab processar'
+                    : 'Nenhum vídeo enviado ainda'}
+                </p>
+              </div>
+            </button>
+
+            {uploading && (
+              <div className="mt-4 border-t border-indigo-300/[0.1] pt-3">
+                <div className="mb-1 flex items-center justify-between text-[11px] text-slate-300 tabular-nums">
+                  <span>Enviando arquivo em partes...</span>
+                  <span className="font-mono text-sky-300">{uploadPct}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
+                  <div className="h-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-all" style={{ width: `${uploadPct}%` }} />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Multiplier + Primary Action Row */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div
+                role="group"
+                aria-label="Multiplicador de FPS"
+                className="flex items-center gap-1 rounded-xl border border-indigo-300/[0.12] bg-[#060917]/85 p-1"
+              >
+                {([2, 4, 8] as const).map((mult) => (
+                  <button
+                    key={mult}
+                    type="button"
+                    disabled={job.status === 'running'}
+                    onClick={() => handleMultiplierChange(mult)}
+                    className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold tabular-nums transition-all whitespace-nowrap disabled:opacity-50 ${
+                      job.multiplier === mult
+                        ? 'btn-cyan-glow text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {mult}x
+                  </button>
+                ))}
+              </div>
+              <span className="rounded-lg border border-indigo-300/[0.12] bg-[#0A1022]/90 px-3 py-1.5 font-mono text-xs text-slate-200 tabular-nums whitespace-nowrap">
+                {job.sourceFps} → {job.targetFps} fps
+              </span>
+            </div>
+
+            {job.queuedForWorker || job.status === 'running' ? (
+              <button
+                type="button"
+                disabled={canceling}
+                onClick={handleCancelColab}
+                className="btn-danger-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+                {canceling ? 'Cancelando...' : 'Cancelar'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!job.hasUploadedSource || starting}
+                onClick={handleStartColab}
+                className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"
+              >
+                <Play className="h-3.5 w-3.5" />
+                {starting ? 'Iniciando...' : 'Interpolar no Colab'}
+              </button>
+            )}
+          </div>
+
+          {/* 2. Output Format & Explicit Conversion Selector */}
+          <div className="mt-5 border-t border-indigo-300/[0.08] pt-5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-3">
+                <span
+                  aria-hidden="true"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-violet-500 to-indigo-600 text-xs font-bold text-white shadow-[0_0_16px_rgba(124,58,237,0.5)] ring-1 ring-white/20"
+                >
+                  2
+                </span>
+                <label htmlFor="adv-codec" className="font-display text-sm font-semibold text-white">
+                  Formato de saída / Conversão
+                </label>
+              </div>
+              <select
+                id="adv-codec"
+                disabled={job.status === 'running'}
+                value={job.codec}
+                onChange={(e) => onSaveConfig(job.id, { codec: e.target.value as OutputCodec })}
+                className="w-full sm:w-64 rounded-xl border border-indigo-300/[0.16] bg-[#070B1A] px-3.5 py-2 text-xs font-medium text-white transition-colors focus:border-indigo-400/70 focus:outline-none disabled:opacity-60"
+              >
+                <option value="h264">H.264 / MP4 (Universal)</option>
+                <option value="mov">H.264 / MOV (QuickTime)</option>
+                <option value="hevc">H.265 / HEVC (.MP4 compacto)</option>
+                <option value="prores">Apple ProRes 422 (.MOV edição)</option>
+                <option value="gif">GIF Animado (.GIF)</option>
+              </select>
+            </div>
+            <div className="mt-2.5 pl-10 flex flex-col gap-1">
+              {!isDraft ? (
+                <p
+                  data-testid="format-conversion-status"
+                  className={`text-[11px] font-medium ${
+                    conversionInfo.isSameFormat ? 'text-emerald-400' : 'text-sky-300'
+                  }`}
+                >
+                  {conversionInfo.summary}
+                </p>
+              ) : (
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  Ao enviar o arquivo, o mesmo formato da entrada é mantido automaticamente — ou escolha outro formato acima para converter.
+                </p>
+              )}
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                {CODEC_DESCRIPTIONS[job.codec]}
+              </p>
+            </div>
+          </div>
+
+          {/* 3. Linked Video Name */}
+          <div className="mt-5 border-t border-indigo-300/[0.08] pt-5">
+            <div className="mb-2.5 flex items-center gap-3">
+              <span
+                aria-hidden="true"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-violet-500 to-indigo-600 text-xs font-bold text-white shadow-[0_0_16px_rgba(124,58,237,0.5)] ring-1 ring-white/20"
+              >
+                3
+              </span>
+              <label htmlFor="job-history-title" className="text-xs font-semibold text-slate-200">
+                Nome do vídeo <span className="font-normal text-slate-400">(vinculado ao histórico e logs do Colab)</span>
+              </label>
+            </div>
+            <div className="relative">
+              <Pencil className="pointer-events-none absolute left-3.5 top-2.5 h-3.5 w-3.5 text-indigo-300/70" aria-hidden="true" />
+              <input
+                id="job-history-title"
+                type="text"
+                disabled={job.status === 'running'}
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={commitTitleChange}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  }
+                }}
+                placeholder="Ex.: Cena Anime 60fps"
+                className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] py-2 pl-9 pr-3.5 text-xs font-medium text-white placeholder:text-slate-500 transition-colors focus:border-indigo-400/70 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+          </div>
+
+          {uploadErr && <p className="mt-3 text-xs font-medium text-rose-400">{uploadErr}</p>}
+          {startErr && <p className="mt-3 text-xs font-medium text-rose-400">{startErr}</p>}
+
+          {!workerStatus.connected && job.hasUploadedSource && job.status === 'waiting_colab' && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-indigo-300/[0.08] pt-3.5 text-xs text-slate-300">
+              <span>
+                {job.queuedForWorker
+                  ? 'Vídeo na fila. Abra o notebook Worker no Google Colab e dê Play para iniciar.'
+                  : 'Conecte seu Google Colab uma vez para processar este vídeo na GPU.'}
+              </span>
+              <button
+                type="button"
+                onClick={onOpenColabModal}
+                className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
+              >
+                Conectar Google Colab →
+              </button>
+            </div>
+          )}
+
+          {/* Collapsible Advanced Options */}
+          <div className="mt-5 border-t border-indigo-300/[0.08] pt-4">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="inline-flex items-center gap-2 text-xs font-semibold text-indigo-200 transition-colors hover:text-white"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+              <span>Ajustes avançados</span>
+              <span className="hidden sm:inline font-normal text-slate-400">
+                ({ENGINE_LABELS[job.engine]} · {CODEC_LABELS[job.codec]} ·{' '}
+                {job.chunkDurationSec > 0 ? `partes de ${job.chunkDurationSec}s` : 'sem dividir'})
+              </span>
+              {showAdvanced ? <ChevronUp className="h-3.5 w-3.5 text-slate-400" /> : <ChevronDown className="h-3.5 w-3.5 text-slate-400" />}
+            </button>
+
+            {showAdvanced && (
+              <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="adv-engine" className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Modelo de IA
+                  </label>
+                  <select
+                    id="adv-engine"
+                    disabled={job.status === 'running'}
+                    value={job.engine}
+                    onChange={(e) => onSaveConfig(job.id, { engine: e.target.value as InterpolationEngine })}
+                    className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
+                  >
+                    <option value="rife-v4.25">RIFE v4.25</option>
+                    <option value="rife-v4.6">RIFE v4.6</option>
+                    <option value="film-net">FILM Net</option>
+                  </select>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+                    {ENGINE_DESCRIPTIONS[job.engine]}
+                  </p>
+                </div>
+
+                <div>
+                  <label htmlFor="adv-audio" className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Áudio
+                  </label>
+                  <select
+                    id="adv-audio"
+                    disabled={job.status === 'running'}
+                    value={job.audioMode}
+                    onChange={(e) => onSaveConfig(job.id, { audioMode: e.target.value as AudioMode })}
+                    className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
+                  >
+                    <option value="copy">Manter áudio original</option>
+                    <option value="mute">Sem áudio</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="adv-chunk" className="mb-1.5 block text-xs font-medium text-slate-300">
+                    Dividir no Colab
+                  </label>
+                  <select
+                    id="adv-chunk"
+                    disabled={job.status === 'running'}
+                    value={job.chunkDurationSec}
+                    onChange={(e) => onSaveConfig(job.id, { chunkDurationSec: Number(e.target.value) })}
+                    className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
+                  >
+                    <option value={15}>
+                      {(() => {
+                        const parts = calculateChunkPlan(job.durationSec, 15).totalParts;
+                        return `Partes de 15s (~${parts} ${parts === 1 ? 'parte' : 'partes'})`;
+                      })()}
+                    </option>
+                    <option value={30}>Partes de 30s</option>
+                    <option value={60}>Partes de 60s</option>
+                    <option value={0}>Sem dividir</option>
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* 2. PROGRESSO DA INTERPOLAÇÃO */}
+        <section className="studio-surface rounded-2xl p-6">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2.5">
+              {job.status === 'running' && (
+                <span className="h-2.5 w-2.5 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
+              )}
+              {job.status === 'completed' && (
+                <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+              )}
+              {job.status === 'error' && (
+                <AlertCircle className="h-4 w-4 text-rose-400" aria-hidden="true" />
+              )}
+              <div>
+                <h2 className="font-display text-base font-semibold tracking-tight text-white">
+                  2. Progresso da Interpolação
+                </h2>
+                <p className={`mt-0.5 text-xs ${job.status === 'error' ? 'font-medium text-rose-400' : 'text-slate-400'}`}>
+                  {job.status === 'waiting_colab' && job.queuedForWorker
+                    ? 'Na fila aguardando o Google Colab iniciar...'
+                    : job.status === 'error'
+                      ? job.errorMessage || 'Erro reportado pelo Colab.'
+                      : getStageLabel(job.stage)}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {job.status === 'waiting_colab' ? (
+                <button
+                  type="button"
+                  disabled={isDraft}
+                  title={isDraft ? 'Envie um vídeo primeiro para simular ou processar' : undefined}
+                  onClick={() => onSimulate(job.id)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-semibold text-slate-200 transition-all hover:border-sky-400/70 hover:text-white disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Play className="h-3.5 w-3.5 text-sky-400" />
+                  Simular Progresso
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onReset(job.id)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-semibold text-slate-200 transition-all hover:border-indigo-300/40 hover:text-white whitespace-nowrap"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reiniciar
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 3-stage pipeline step track */}
+          <div className="mt-5 grid grid-cols-3 gap-2.5 text-[11px]">
+            {[
+              { idx: 1, label: 'Upload do vídeo' },
+              { idx: 2, label: 'GPU Google Colab' },
+              { idx: 3, label: 'Saída final' },
+            ].map((step) => {
+              const done = stageStep >= step.idx;
+              const current = stageStep === step.idx - 1 && !isDraft;
+              return (
+                <div key={step.idx} className="space-y-1.5">
+                  <div
+                    className={`h-1.5 rounded-full transition-colors ${
+                      done
+                        ? 'bg-gradient-to-r from-indigo-500 to-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.45)]'
+                        : current
+                          ? 'bg-sky-400/35'
+                          : 'bg-indigo-300/[0.1]'
+                    }`}
+                  />
+                  <p className={`truncate font-medium ${done ? 'text-slate-100' : 'text-slate-500'}`}>
+                    {step.label}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Precision Progress Bar */}
+          <div className="mt-5">
+            <div className="mb-2 flex items-baseline justify-between">
+              <span className="text-xs text-slate-400 tabular-nums">
+                {job.totalParts && job.totalParts > 1
+                  ? `Parte ${job.currentPart ?? 1} de ${job.totalParts}`
+                  : chunkPlan.totalParts > 1
+                    ? `${chunkPlan.totalParts} partes planejadas`
+                    : 'Processamento contínuo'}
+              </span>
+              <span className="font-mono text-lg font-semibold text-white tabular-nums">
+                {job.progressPercent.toFixed(1)}%
+              </span>
+            </div>
+            <div
+              className="h-2.5 w-full overflow-hidden rounded-full bg-[#060917] ring-1 ring-indigo-300/[0.12]"
+              role="progressbar"
+              aria-valuenow={Math.round(job.progressPercent)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="Progresso da interpolação"
+            >
+              <div
+                className={`h-full transition-all duration-300 ${
+                  job.status === 'error'
+                    ? 'bg-rose-500'
+                    : job.status === 'completed'
+                      ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
+                      : 'bg-gradient-to-r from-indigo-500 via-sky-400 to-cyan-300'
+                }`}
+                style={{ width: `${Math.max(0, Math.min(100, job.progressPercent))}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Hairline 4-metric Strip (No nested boxes) */}
+          <div className="mt-5 grid grid-cols-2 divide-y divide-indigo-300/[0.08] border-t border-indigo-300/[0.08] pt-4 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+            <div className="py-2 sm:pr-4">
+              <p className="text-[11px] text-slate-400">Quadros</p>
+              <p className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
+                {isDraft
+                  ? '—'
+                  : `${job.currentFrame.toLocaleString('pt-BR')} / ${job.totalTargetFrames.toLocaleString('pt-BR')}`}
+              </p>
+            </div>
+            <div className="py-2 sm:px-4">
+              <p className="text-[11px] text-slate-400">Velocidade</p>
+              <p className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
+                {job.processingFps > 0 ? `${job.processingFps.toFixed(1)} fps` : '—'}
+              </p>
+            </div>
+            <div className="py-2 sm:px-4">
+              <p className="text-[11px] text-slate-400">Restante (ETA)</p>
+              <p className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
+                {formatEta(job.etaSeconds)}
+              </p>
+            </div>
+            <div className="py-2 sm:pl-4">
+              <p className="text-[11px] text-slate-400">GPU</p>
+              <p className="mt-1 truncate text-sm font-semibold text-white">
+                {job.gpuName || 'Aguardando'}
+              </p>
+            </div>
+          </div>
+
+          {/* Optional Logs Toggle */}
+          <div className="mt-4 border-t border-indigo-300/[0.08] pt-3.5">
+            <button
+              type="button"
+              onClick={() => setShowLogs((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 transition-colors hover:text-white"
+            >
+              {showLogs ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              Ver registro de eventos ({job.logs.length})
+            </button>
+
+            {showLogs && (
+              <div
+                ref={logsRef}
+                className="mt-3 max-h-48 overflow-y-auto rounded-xl border border-indigo-300/[0.1] bg-[#060916] p-3.5 font-mono text-[11px] leading-relaxed"
+              >
+                {job.logs.length === 0 ? (
+                  <p className="text-slate-500">Nenhum evento registrado ainda.</p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {job.logs.map((entry) => {
+                      const time = new Date(entry.timestamp).toLocaleTimeString('pt-BR', {
+                        hour12: false,
+                      });
+                      return (
+                        <li key={entry.id} className="flex items-start gap-2.5">
+                          <span className="shrink-0 text-slate-500 tabular-nums">{time}</span>
+                          <span className="text-slate-300">{entry.message}</span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* RIGHT STUDIO MONITOR COLUMN: Step 3 (Output, Source Preview & Synchronized Comparator) */}
+      <section className="studio-surface rounded-2xl p-6 xl:col-span-5">
+        <div className="flex flex-col gap-3">
+          <div className="flex items-start gap-3">
+            <span
+              aria-hidden="true"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-[0_0_16px_rgba(56,189,248,0.5)] ring-1 ring-white/20"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+            </span>
+            <div>
+              <h2 className="font-display text-base font-semibold tracking-tight text-white">
+                3. Saída do Vídeo Interpolado
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-400 leading-relaxed">
+                {hasRealResult
+                  ? `Vídeo pronto em ${job.targetFps} fps (${job.multiplier}x). Compare sincronizado ou baixe abaixo.`
+                  : job.status === 'completed'
+                    ? 'Simulação concluída. Processe um vídeo real pelo Colab para liberar o download do MP4.'
+                    : 'Assim que o Colab finalizar a interpolação, o vídeo aparecerá aqui para download.'}
+              </p>
+            </div>
+          </div>
+
+          {(hasRealResult || (job.hasUploadedSource && securedSourceUrl)) && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {canCompareVideos && (
+                <button
+                  type="button"
+                  onClick={() => setCompareMode((v) => !v)}
+                  className="rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white whitespace-nowrap"
+                >
+                  {compareMode ? 'Mostrar Só Saída' : 'Comparar Antes / Depois'}
+                </button>
+              )}
+
+              {hasRealResult && job.resultUrl && (
+                <a
+                  href={`${job.resultUrl}?download=1&${tokenQuery}`}
+                  className="btn-emerald-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {resultIsGif
+                    ? `Baixar GIF (${Math.min(50, job.targetFps)} fps)`
+                    : `Baixar Vídeo (${job.targetFps} fps)`}
+                </a>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 16:9 Cinema Monitor Viewport */}
+        <div className="mt-5 overflow-hidden rounded-xl border border-indigo-300/[0.16] bg-[#050814]">
+          {hasRealResult && securedResultUrl ? (
+            compareMode && canCompareVideos && securedSourceUrl ? (
+              <div>
+                <div
+                  ref={compareBoxRef}
+                  onPointerDown={(e) => {
+                    draggingSplitRef.current = true;
+                    updateSplitFromPointer(e.clientX);
+                  }}
+                  onPointerMove={(e) => {
+                    if (draggingSplitRef.current) updateSplitFromPointer(e.clientX);
+                  }}
+                  onPointerUp={() => {
+                    draggingSplitRef.current = false;
+                  }}
+                  onPointerLeave={() => {
+                    draggingSplitRef.current = false;
+                  }}
+                  className="relative aspect-video w-full overflow-hidden select-none cursor-ew-resize bg-black"
+                >
+                  <video
+                    ref={interpVideoRef}
+                    src={securedResultUrl}
+                    muted
+                    playsInline
+                    preload="auto"
+                    onCanPlay={handleVideoCanPlay}
+                    onLoadedMetadata={handleVideoCanPlay}
+                    onWaiting={handleVideoWaiting}
+                    onEnded={handleMasterEnded}
+                    className="h-full w-full object-contain pointer-events-none"
+                  />
+                  <div
+                    className="absolute inset-0 overflow-hidden pointer-events-none"
+                    style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+                  >
+                    <video
+                      ref={origVideoRef}
+                      src={securedSourceUrl}
+                      muted
+                      playsInline
+                      preload="auto"
+                      onCanPlay={handleVideoCanPlay}
+                      onWaiting={handleVideoWaiting}
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                  <div
+                    className="pointer-events-none absolute inset-y-0 w-0.5 bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)]"
+                    style={{ left: `${splitPct}%` }}
+                  />
+                  <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+                    Original · {job.sourceFps} fps
+                  </span>
+                  <span className="pointer-events-none absolute right-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+                    Interpolado · {job.targetFps} fps
+                  </span>
+                  {isBuffering && (
+                    <span className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded bg-black/80 px-2.5 py-1 text-[11px] text-sky-300">
+                      Sincronizando quadros...
+                    </span>
+                  )}
+                </div>
+
+                {/* Synchronized Timeline Scrubber */}
+                <div className="flex items-center gap-3 border-t border-white/[0.06] bg-[#0A0F1A] px-4 py-2.5">
+                  <span className="font-mono text-[11px] text-slate-300 tabular-nums shrink-0">
+                    {formatVideoClock(compareTime)}
+                  </span>
+                  <input
+                    aria-label="Linha do tempo sincronizada"
+                    type="range"
+                    min={0}
+                    max={compareDuration > 0 ? compareDuration : job.durationSec}
+                    step={0.01}
+                    value={Math.min(compareTime, compareDuration > 0 ? compareDuration : job.durationSec)}
+                    onChange={(e) => handleScrub(Number(e.target.value))}
+                    className="w-full accent-sky-400"
+                  />
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                    {formatVideoClock(compareDuration > 0 ? compareDuration : job.durationSec)}
+                  </span>
+                </div>
+
+                {/* Play/Pause & Split Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !playing;
+                        setPlaying(next);
+                        void syncPlayState(next);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#141B29] px-3 py-1.5 text-xs text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white"
+                    >
+                      {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                      {playing ? 'Pausar' : 'Reproduzir'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleScrub(0)}
+                      className="rounded-md border border-white/[0.08] bg-[#141B29] px-2.5 py-1.5 text-[11px] text-slate-400 transition-colors hover:text-white"
+                    >
+                      Início
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-1 min-w-[140px] max-w-xs">
+                    <span className="text-[11px] text-slate-400 whitespace-nowrap">Divisor</span>
+                    <input
+                      aria-label="Divisor Antes e Depois"
+                      type="range"
+                      min={5}
+                      max={95}
+                      value={splitPct}
+                      onChange={(e) => setSplitPct(Number(e.target.value))}
+                      className="w-full accent-sky-400"
+                    />
+                  </div>
+
+                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                    {isBuffering ? 'Sincronizando...' : `Sync Δ ${syncDriftMs} ms`}
+                  </span>
+                </div>
+              </div>
+            ) : resultIsGif ? (
+              <div className="relative bg-black">
+                <img
+                  key={securedResultUrl}
+                  src={securedResultUrl}
+                  alt={job.title}
+                  className="aspect-video w-full bg-black object-contain"
+                />
+                <span className="pointer-events-none absolute right-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+                  GIF Interpolado · {Math.min(50, job.targetFps)} fps
+                </span>
+              </div>
+            ) : (
+              <video
+                key={securedResultUrl}
+                src={securedResultUrl}
+                controls
+                playsInline
+                className="aspect-video w-full bg-black object-contain"
+              />
+            )
+          ) : job.hasUploadedSource && securedSourceUrl ? (
+            <div className="relative bg-black">
+              {sourceIsGif ? (
+                <img
+                  key={securedSourceUrl}
+                  src={securedSourceUrl}
+                  alt={job.title}
+                  className="aspect-video w-full bg-black object-contain"
+                />
+              ) : (
+                <video
+                  key={securedSourceUrl}
+                  src={securedSourceUrl}
+                  controls
+                  playsInline
+                  className="aspect-video w-full bg-black object-contain"
+                />
+              )}
+              <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+                Original · {job.sourceFps} fps{sourceIsGif ? ' (GIF)' : ''}
+              </span>
+            </div>
+          ) : (
+            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/12 text-sky-300 shadow-[0_0_24px_-4px_rgba(56,189,248,0.5)]">
+                <MonitorPlay className="h-5 w-5" />
+              </div>
+              <p className="mt-3.5 font-display text-sm font-semibold text-white">
+                Monitor de Saída e Comparação
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-slate-400 leading-relaxed">
+                Aguardando arquivo final processado pelo Colab ({job.targetFps} fps · {job.codec.toUpperCase()}).
+              </p>
+              <p className="mt-3 font-mono text-xs font-semibold text-sky-300 tabular-nums">
+                {job.sourceFps} fps → {job.targetFps} fps ({job.multiplier}x)
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Clean Specification Hairline Table */}
+        <dl className="mt-3.5 divide-y divide-indigo-300/[0.08] border-t border-indigo-300/[0.08] text-xs">
+          <div className="flex items-center justify-between py-2">
+            <dt className="inline-flex items-center gap-2 text-slate-400">
+              <Film className="h-3.5 w-3.5 text-sky-400/80" aria-hidden="true" />
+              Taxa de quadros
+            </dt>
+            <dd className="font-mono font-semibold text-white tabular-nums">
+              {job.sourceFps} → {job.targetFps} fps ({job.multiplier}x)
+            </dd>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <dt className="inline-flex items-center gap-2 text-slate-400">
+              <Cpu className="h-3.5 w-3.5 text-indigo-400/85" aria-hidden="true" />
+              Modelo de IA
+            </dt>
+            <dd className="font-medium text-slate-100">{ENGINE_LABELS[job.engine]}</dd>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <dt className="inline-flex items-center gap-2 text-slate-400">
+              <FileVideo className="h-3.5 w-3.5 text-violet-400/85" aria-hidden="true" />
+              Formato de saída
+            </dt>
+            <dd className="font-medium text-slate-100">{CODEC_LABELS[job.codec]}</dd>
+          </div>
+          <div className="flex items-center justify-between py-2">
+            <dt className="inline-flex items-center gap-2 text-slate-400">
+              <Layers className="h-3.5 w-3.5 text-sky-400/80" aria-hidden="true" />
+              Segmentação Colab
+            </dt>
+            <dd className="font-mono text-slate-200 tabular-nums">
+              {job.chunkDurationSec > 0 ? `Partes de ${job.chunkDurationSec}s` : 'Contínuo'}
+            </dd>
+          </div>
+        </dl>
+
+        {/* Quality Assurance Recommendation Indicator */}
+        <div
+          data-testid="quality-assurance-indicator"
+          className={`mt-3.5 rounded-xl border px-4 py-3 ${
+            hasRealResult
+              ? 'border-emerald-400/35 bg-emerald-950/20 shadow-[0_0_24px_-10px_rgba(16,185,129,0.45)]'
+              : 'border-indigo-300/[0.14] bg-[#070B1A]/90'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck
+                className={`h-4 w-4 shrink-0 ${
+                  hasRealResult ? 'text-emerald-400' : 'text-sky-400'
+                }`}
+              />
+              <h3 className="font-display text-xs font-semibold tracking-tight text-white">
+                {qa.label}
+              </h3>
+            </div>
+            <span
+              className={`font-mono text-[11px] font-medium ${
+                hasRealResult ? 'text-emerald-300' : 'text-sky-300'
+              }`}
+            >
+              {qa.statusLabel}
+            </span>
+          </div>
+
+          <dl className="mt-2 divide-y divide-indigo-300/[0.08] border-t border-indigo-300/[0.08] text-xs">
+            <div className="flex items-center justify-between gap-3 py-1.5">
+              <dt className="text-slate-400 shrink-0">Codec ideal</dt>
+              <dd className="truncate text-right font-mono text-[11px] font-medium text-slate-100">
+                {qa.recommendedCodec}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-3 py-1.5">
+              <dt className="text-slate-400 shrink-0">Bitrate ideal</dt>
+              <dd className="text-right font-mono text-[11px] font-medium text-slate-100 tabular-nums">
+                {qa.idealBitrateRange} · {qa.crfGuidance}
+              </dd>
+            </div>
+          </dl>
+
+          <p className="mt-2 text-xs leading-relaxed text-slate-300">
+            {qa.downloadAdvice}
+          </p>
+          <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+            {qa.sharingNote}
+          </p>
+        </div>
+      </section>
+    </div>
+  );
+};

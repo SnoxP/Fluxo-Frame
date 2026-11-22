@@ -1,0 +1,117 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-body: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-body);
+    color-scheme: dark;
+    background-color: #050712;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-surface {
+  background: linear-gradient(165deg, rgba(17, 24, 48, 0.84) 0%, rgba(9, 13, 29, 0.92) 100%);
+  border: 1px solid rgba(139, 157, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 20px 50px -24px rgba(3, 6, 20, 0.9);
+  backdrop-filter: blur(14px);
+}
+
+.studio-ambient-bg {
+  background-color: #050712;
+  background-image:
+    radial-gradient(ellipse 75% 48% at 68% -8%, rgba(79, 70, 229, 0.24), transparent 68%),
+    radial-gradient(ellipse 52% 38% at 92% 12%, rgba(56, 189, 248, 0.14), transparent 64%),
+    radial-gradient(ellipse 55% 40% at 15% 95%, rgba(124, 58, 237, 0.12), transparent 68%);
+}
+
+.sidebar-ambient-bg {
+  background-color: #070a18;
+  background-image:
+    radial-gradient(ellipse 95% 45% at 0% 100%, rgba(79, 70, 229, 0.24), transparent 68%),
+    radial-gradient(ellipse 80% 35% at 100% 0%, rgba(56, 189, 248, 0.07), transparent 65%);
+}
+
+.monitor-grid-bg {
+  background-color: #050814;
+  background-image:
+    radial-gradient(circle at 50% 45%, rgba(56, 189, 248, 0.09), transparent 60%),
+    linear-gradient(to right, rgba(139, 157, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(139, 157, 255, 0.045) 1px, transparent 1px);
+  background-size: 100% 100%, 26px 26px, 26px 26px;
+}
+
+.btn-indigo-glow {
+  background-image: linear-gradient(135deg, #6366f1 0%, #4f46e5 52%, #7c3aed 100%);
+  box-shadow: 0 0 22px -4px rgba(99, 102, 241, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.btn-indigo-glow:hover {
+  background-image: linear-gradient(135deg, #7578ff 0%, #5b54f5 52%, #8b5cf6 100%);
+  box-shadow: 0 0 26px -2px rgba(124, 58, 237, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.btn-cyan-glow {
+  background-image: linear-gradient(135deg, #38bdf8 0%, #2563eb 100%);
+  box-shadow: 0 0 18px -4px rgba(56, 189, 248, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.btn-emerald-glow {
+  background-image: linear-gradient(135deg, #10b981 0%, #0d9488 100%);
+  box-shadow: 0 0 20px -4px rgba(16, 185, 129, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.btn-emerald-glow:hover {
+  background-image: linear-gradient(135deg, #34d399 0%, #14b8a6 100%);
+  box-shadow: 0 0 24px -2px rgba(16, 185, 129, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.26);
+}
+
+.btn-danger-glow {
+  background-image: linear-gradient(135deg, #e11d48 0%, #dc2626 100%);
+  box-shadow: 0 0 20px -4px rgba(244, 63, 94, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.btn-danger-glow:hover {
+  background-image: linear-gradient(135deg, #f43f5e 0%, #ef4444 100%);
+  box-shadow: 0 0 24px -2px rgba(244, 63, 94, 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+/* Custom sleek scrollbar for logs and sidebar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 157, 255, 0.2);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 157, 255, 0.38);
+}

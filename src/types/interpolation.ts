@@ -1,0 +1,124 @@
+export type InterpolationEngine = 'rife-v4.25' | 'rife-v4.6' | 'film-net';
+
+export type OutputCodec = 'h264' | 'hevc' | 'mov' | 'prores' | 'gif';
+
+export type AudioMode = 'copy' | 'mute';
+
+export type JobStatus = 'waiting_colab' | 'running' | 'completed' | 'error';
+
+export type PipelineStage =
+  | 'idle'
+  | 'connecting_gpu'
+  | 'downloading_source'
+  | 'installing_rife'
+  | 'extracting_frames'
+  | 'interpolating'
+  | 'encoding_video'
+  | 'uploading_result'
+  | 'completed'
+  | 'error';
+
+export interface LogEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error' | 'success';
+  message: string;
+}
+
+export interface UserAccount {
+  id: string;
+  name: string;
+  email: string;
+}
+
+export interface VideoJob {
+  id: string;
+  token: string;
+  ownerId?: string;
+  title: string;
+  fileName: string;
+  fileSizeBytes: number;
+  hasUploadedSource: boolean;
+  hasUploadedResult: boolean;
+  sourceUrl?: string;
+  resultUrl?: string;
+  isDemo?: boolean;
+  width: number;
+  height: number;
+  durationSec: number;
+  sourceFps: number;
+  multiplier: 2 | 4 | 8;
+  targetFps: number;
+  engine: InterpolationEngine;
+  uhdMode: boolean;
+  sceneDetection: boolean;
+  sceneThreshold: number;
+  codec: OutputCodec;
+  crf: number;
+  audioMode: AudioMode;
+  chunkDurationSec: number;
+  queuedForWorker?: boolean;
+  status: JobStatus;
+  stage: PipelineStage;
+  progressPercent: number;
+  currentFrame: number;
+  totalTargetFrames: number;
+  currentPart?: number;
+  totalParts?: number;
+  processingFps: number;
+  etaSeconds: number | null;
+  gpuName: string | null;
+  vramUsedMb: number | null;
+  vramTotalMb: number | null;
+  logs: LogEntry[];
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface WorkerStatus {
+  connected: boolean;
+  gpuName: string | null;
+  vramTotalMb: number | null;
+  lastSeenAt: string | null;
+}
+
+export interface CreateJobPayload {
+  title: string;
+  fileName: string;
+  fileSizeBytes: number;
+  width: number;
+  height: number;
+  durationSec: number;
+  sourceFps: number;
+  multiplier: 2 | 4 | 8;
+  engine: InterpolationEngine;
+  uhdMode: boolean;
+  sceneDetection: boolean;
+  sceneThreshold: number;
+  codec: OutputCodec;
+  crf: number;
+  audioMode: AudioMode;
+  chunkDurationSec?: number;
+}
+
+export interface ProgressWebhookPayload {
+  token?: string;
+  status?: JobStatus;
+  stage?: PipelineStage;
+  progressPercent?: number;
+  currentFrame?: number;
+  totalTargetFrames?: number;
+  sourceFps?: number;
+  currentPart?: number;
+  totalParts?: number;
+  processingFps?: number;
+  etaSeconds?: number | null;
+  gpuName?: string | null;
+  vramUsedMb?: number | null;
+  vramTotalMb?: number | null;
+  logMessage?: string;
+  logLevel?: 'info' | 'warn' | 'error' | 'success';
+  errorMessage?: string;
+}

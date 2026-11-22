@@ -1,0 +1,1601 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import type {
+  CreateJobPayload,
+  LogEntry,
+  PipelineStage,
+  ProgressWebhookPayload,
+  UserAccount,
+  VideoJob,
+  WorkerStatus,
+} from './src/types/interpolation.ts';
+import {
+  buildColabNotebook,
+  buildColabWorkerNotebook,
+  calculateTargetSpecs,
+  getOutputExtensionForCodec,
+  normalizeWorkerBaseUrls,
+} from './src/utils/interpolation.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+const AUTH_SECRET_FILE = path.join(DATA_DIR, '.auth_secret');
+
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+function loadOrCreateAuthSecret(): string {
+  try {
+    if (fs.existsSync(AUTH_SECRET_FILE)) {
+      const existing = fs.readFileSync(AUTH_SECRET_FILE, 'utf-8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(AUTH_SECRET_FILE, generated, { encoding: 'utf-8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const AUTH_SECRET = loadOrCreateAuthSecret();
+
+interface StoredUser {
+  id: string;
+  name: string;
+  email: string;
+  passwordHash: string;
+  createdAt: string;
+}
+
+interface SignedTokenPayload {
+  type: 'session' | 'worker';
+  sub: string;
+  name?: string;
+  email?: string;
+  exp: number;
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function signToken(payload: SignedTokenPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyToken(token: string, expectedType: 'session' | 'worker'): SignedTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  try {
+    const expectedSig = crypto.createHmac('sha256', AUTH_SECRET).update(encoded).digest('base64url');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SignedTokenPayload;
+    if (parsed.type !== expectedType || !parsed.sub || typeof parsed.exp !== 'number') return null;
+    if (Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function safeTokenEquals(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function loadUsers(): StoredUser[] {
+  try {
+    if (fs.existsSync(USERS_FILE)) {
+      const raw = fs.readFileSync(USERS_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    console.error('Erro ao ler users.json:', err);
+  }
+  return [];
+}
+
+function saveUsers(usersList: StoredUser[]): void {
+  try {
+    fs.writeFileSync(USERS_FILE, JSON.stringify(usersList, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Erro ao salvar users.json:', err);
+  }
+}
+
+function toPublicUser(u: StoredUser): UserAccount {
+  return { id: u.id, name: u.name, email: u.email };
+}
+
+let users: StoredUser[] = loadUsers();
+
+// Single-use SSE tickets (60s TTL) so session tokens never sit in EventSource URLs
+const sseTickets = new Map<string, { ownerId: string; expiresAt: number }>();
+
+function issueSseTicket(ownerId: string): string {
+  const now = Date.now();
+  for (const [k, v] of sseTickets.entries()) {
+    if (v.expiresAt < now) sseTickets.delete(k);
+  }
+  const ticket = crypto.randomBytes(24).toString('hex');
+  sseTickets.set(ticket, { ownerId, expiresAt: now + 60_000 });
+  return ticket;
+}
+
+function consumeSseTicket(ticket: string): string | null {
+  const entry = sseTickets.get(ticket);
+  if (!entry) return null;
+  sseTickets.delete(ticket);
+  if (Date.now() > entry.expiresAt) return null;
+  return entry.ownerId;
+}
+
+// Active simulation intervals keyed by job ID
+const activeSimulations = new Map<string, NodeJS.Timeout>();
+
+// Connected SSE clients scoped by ownerId
+const sseClients = new Set<{ res: Response; ownerId: string }>();
+
+interface WorkerStateEntry {
+  lastSeenMs: number;
+  gpuName: string | null;
+  vramTotalMb: number | null;
+  lastSeenAt: string | null;
+}
+
+// Connected Colab persistent worker states keyed by ownerId
+const workerStates = new Map<string, WorkerStateEntry>();
+
+// Recently canceled job IDs so in-flight Colab workers abort and cannot resurrect canceled runs
+const canceledJobIds = new Set<string>();
+
+function isGuestOwner(ownerId?: string | null): boolean {
+  return !ownerId || ownerId === 'guest' || ownerId.startsWith('guest_');
+}
+
+function getWorkerStatus(ownerId: string): WorkerStatus {
+  const entry = workerStates.get(ownerId);
+  if (!entry) {
+    return { connected: false, gpuName: null, vramTotalMb: null, lastSeenAt: null };
+  }
+  const connected = entry.lastSeenMs > 0 && Date.now() - entry.lastSeenMs < 20000;
+  return {
+    connected,
+    gpuName: connected ? entry.gpuName : null,
+    vramTotalMb: connected ? entry.vramTotalMb : null,
+    lastSeenAt: entry.lastSeenAt,
+  };
+}
+
+function isValidJobId(id: string): boolean {
+  return /^job_[a-zA-Z0-9_-]{3,48}$/.test(id);
+}
+
+function resolveUploadPath(fileName: string): string {
+  if (!fileName || /[/\\]/.test(fileName) || fileName.includes('..')) {
+    throw new Error('Nome de arquivo inválido.');
+  }
+  const resolved = path.resolve(UPLOADS_DIR, fileName);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Caminho fora do diretório permitido.');
+  }
+  return resolved;
+}
+
+interface SessionIdentity {
+  ownerId: string;
+  user: UserAccount | null;
+  isGuest: boolean;
+}
+
+function getSessionIdentity(req: Request): SessionIdentity | null {
+  const authHeader = req.header('authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const payload = verifyToken(token, 'session');
+  if (!payload) return null;
+  if (payload.sub.startsWith('guest_')) {
+    return { ownerId: payload.sub, user: null, isGuest: true };
+  }
+  const user = users.find((u) => u.id === payload.sub);
+  return user ? { ownerId: user.id, user: toPublicUser(user), isGuest: false } : null;
+}
+
+function getAuthenticatedUser(req: Request): UserAccount | null {
+  const identity = getSessionIdentity(req);
+  return identity && !identity.isGuest ? identity.user : null;
+}
+
+function resolveOwnerId(req: Request): string | null {
+  return getSessionIdentity(req)?.ownerId ?? null;
+}
+
+function canAccessJob(req: Request, job: VideoJob): boolean {
+  const qToken = typeof req.query.token === 'string' ? req.query.token : undefined;
+  const hToken = req.header('x-job-token');
+  if (safeTokenEquals(qToken, job.token) || safeTokenEquals(hToken, job.token)) {
+    return true;
+  }
+  const ownerId = resolveOwnerId(req);
+  return Boolean(ownerId && job.ownerId && ownerId === job.ownerId);
+}
+
+function createLog(
+  level: LogEntry['level'],
+  message: string,
+  timestamp = new Date().toISOString()
+): LogEntry {
+  return {
+    id: `log_${crypto.randomBytes(4).toString('hex')}`,
+    timestamp,
+    level,
+    message,
+  };
+}
+
+function loadJobs(): VideoJob[] {
+  try {
+    if (fs.existsSync(JOBS_FILE)) {
+      const raw = fs.readFileSync(JOBS_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const persistentOnly = parsed
+          .filter((j) => !j?.isDemo && !isGuestOwner(j?.ownerId))
+          .map((j) => ({
+            ...j,
+            ownerId: String(j.ownerId),
+            chunkDurationSec: typeof j.chunkDurationSec === 'number' ? j.chunkDurationSec : 15,
+          }));
+        if (persistentOnly.length !== parsed.length) {
+          saveJobs(persistentOnly);
+        }
+        return persistentOnly;
+      }
+    }
+  } catch (err) {
+    console.error('Erro ao ler jobs.json, iniciando histórico vazio:', err);
+  }
+  saveJobs([]);
+  return [];
+}
+
+function saveJobs(jobsList: VideoJob[]): void {
+  try {
+    // Only authenticated user accounts persist history on disk; unauthenticated guest sessions stay strictly in memory
+    const persistentOnly = jobsList.filter((j) => !isGuestOwner(j.ownerId));
+    fs.writeFileSync(JOBS_FILE, JSON.stringify(persistentOnly, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Erro ao salvar jobs.json:', err);
+  }
+}
+
+let jobs: VideoJob[] = loadJobs();
+
+function broadcastSse(ownerId: string, event: string, data: unknown): void {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of sseClients) {
+    if (client.ownerId !== ownerId) continue;
+    try {
+      client.res.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+function resolvePublicBaseUrl(req: Request): string {
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && envUrl !== 'MY_APP_URL' && /^https?:\/\//.test(envUrl)) {
+    return envUrl.replace(/\/+$/, '');
+  }
+  const proto = req.header('x-forwarded-proto') || req.protocol || 'http';
+  const host = req.header('x-forwarded-host') || req.header('host') || `localhost:${PORT}`;
+  return `${proto}://${host}`;
+}
+
+function resolveKnownBaseUrls(req: Request): string[] {
+  const primary = resolvePublicBaseUrl(req);
+  const shared = process.env.SHARED_APP_URL?.trim();
+  return normalizeWorkerBaseUrls(primary, [
+    ...(shared ? [shared] : []),
+    'https://fluxo-frame.onrender.com',
+  ]);
+}
+
+function applyProgressUpdate(job: VideoJob, body: ProgressWebhookPayload): VideoJob {
+  const alreadyFinalized =
+    job.status === 'completed' && job.hasUploadedResult && body.status === 'running';
+  if (alreadyFinalized) {
+    return job;
+  }
+
+  const now = new Date().toISOString();
+  const updated: VideoJob = {
+    ...job,
+    updatedAt: now,
+  };
+
+  if (body.status) updated.status = body.status;
+  if (body.stage) updated.stage = body.stage;
+  if (typeof body.progressPercent === 'number' && Number.isFinite(body.progressPercent)) {
+    updated.progressPercent = Math.max(0, Math.min(100, Number(body.progressPercent.toFixed(1))));
+  }
+  if (typeof body.currentFrame === 'number' && Number.isFinite(body.currentFrame)) {
+    updated.currentFrame = Math.max(0, Math.round(body.currentFrame));
+  }
+  if (typeof body.totalTargetFrames === 'number' && Number.isFinite(body.totalTargetFrames)) {
+    updated.totalTargetFrames = Math.max(1, Math.round(body.totalTargetFrames));
+  }
+  if (typeof body.currentPart === 'number' && Number.isFinite(body.currentPart)) {
+    updated.currentPart = Math.max(1, Math.round(body.currentPart));
+  }
+  if (typeof body.totalParts === 'number' && Number.isFinite(body.totalParts)) {
+    updated.totalParts = Math.max(1, Math.round(body.totalParts));
+  }
+  if (typeof body.sourceFps === 'number' && Number.isFinite(body.sourceFps) && body.sourceFps >= 1 && body.sourceFps <= 240) {
+    updated.sourceFps = Math.round(body.sourceFps * 100) / 100;
+    updated.targetFps = Math.round(updated.sourceFps * updated.multiplier * 100) / 100;
+  }
+  if (typeof body.processingFps === 'number' && Number.isFinite(body.processingFps)) {
+    updated.processingFps = Math.max(0, Number(body.processingFps.toFixed(1)));
+  }
+  if (body.etaSeconds !== undefined) {
+    updated.etaSeconds = body.etaSeconds === null ? null : Math.max(0, Math.round(body.etaSeconds));
+  }
+  if (body.gpuName !== undefined) updated.gpuName = body.gpuName;
+  if (body.vramUsedMb !== undefined) updated.vramUsedMb = body.vramUsedMb;
+  if (body.vramTotalMb !== undefined) updated.vramTotalMb = body.vramTotalMb;
+  if (body.errorMessage !== undefined) updated.errorMessage = body.errorMessage;
+
+  if (updated.status === 'completed' || updated.stage === 'completed') {
+    updated.status = 'completed';
+    updated.stage = 'completed';
+    updated.queuedForWorker = false;
+    updated.progressPercent = 100;
+    updated.etaSeconds = 0;
+    updated.currentFrame = updated.totalTargetFrames;
+    updated.completedAt = job.completedAt || now;
+  }
+
+  if (body.logMessage && body.logMessage.trim()) {
+    const newEntry = createLog(body.logLevel || 'info', body.logMessage.trim(), now);
+    updated.logs = [...updated.logs.slice(-119), newEntry];
+  }
+
+  return updated;
+}
+
+function safeDecodeHeaderFilename(raw?: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return decodeURIComponent(trimmed).trim() || null;
+  } catch {
+    return trimmed;
+  }
+}
+
+function streamRequestToFile(req: Request, destPath: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let bytes = 0;
+    const ws = fs.createWriteStream(destPath);
+    req.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+    });
+    req.on('error', (err) => {
+      ws.destroy();
+      reject(err);
+    });
+    ws.on('error', reject);
+    ws.on('finish', () => resolve(bytes));
+    req.pipe(ws);
+  });
+}
+
+async function assembleChunks(chunkPaths: string[], destPath: string): Promise<number> {
+  const ws = fs.createWriteStream(destPath);
+  let totalBytes = 0;
+  try {
+    for (const partPath of chunkPaths) {
+      await new Promise<void>((resolve, reject) => {
+        const rs = fs.createReadStream(partPath);
+        rs.on('data', (chunk: string | Buffer) => {
+          totalBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+        });
+        rs.on('error', reject);
+        rs.on('end', resolve);
+        rs.pipe(ws, { end: false });
+      });
+    }
+    await new Promise<void>((resolve, reject) => {
+      ws.on('error', reject);
+      ws.on('finish', resolve);
+      ws.end();
+    });
+  } finally {
+    for (const partPath of chunkPaths) {
+      if (fs.existsSync(partPath)) {
+        fs.unlinkSync(partPath);
+      }
+    }
+  }
+  return totalBytes;
+}
+
+function stopSimulation(jobId: string): void {
+  const timer = activeSimulations.get(jobId);
+  if (timer) {
+    clearInterval(timer);
+    activeSimulations.delete(jobId);
+  }
+}
+
+async function startServer() {
+  const app = express();
+
+  // Low-memory streaming upload endpoints (single or chunked) BEFORE express.json()
+  app.post('/api/jobs/:id/source/chunk', async (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    if (!canAccessJob(req, jobs[idx])) return res.status(403).json({ error: 'Acesso negado.' });
+
+    const chunkIndex = Math.max(0, Math.floor(Number(req.query.index) || 0));
+    const totalChunks = Math.max(1, Math.min(2000, Math.floor(Number(req.query.total) || 1)));
+    let partPath: string;
+    try {
+      partPath = resolveUploadPath(`${req.params.id}_source.part.${chunkIndex}`);
+    } catch {
+      return res.status(400).json({ error: 'Caminho inválido.' });
+    }
+
+    try {
+      const chunkBytes = await streamRequestToFile(req, partPath);
+      if (chunkBytes === 0) {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        return res.status(400).json({ error: 'Parte vazia.' });
+      }
+
+      if (chunkIndex < totalChunks - 1) {
+        return res.json({ receivedChunk: chunkIndex, totalChunks, bytes: chunkBytes });
+      }
+
+      const partPaths = Array.from({ length: totalChunks }, (_, i) =>
+        resolveUploadPath(`${req.params.id}_source.part.${i}`)
+      );
+      if (partPaths.some((p) => !fs.existsSync(p))) {
+        return res.status(400).json({ error: 'Partes intermediárias ausentes.' });
+      }
+
+      const finalPath = resolveUploadPath(`${req.params.id}_source.mp4`);
+      const totalBytes = await assembleChunks(partPaths, finalPath);
+
+      try {
+        const oldResultPath = resolveUploadPath(`${req.params.id}_result.mp4`);
+        if (fs.existsSync(oldResultPath)) fs.unlinkSync(oldResultPath);
+      } catch {
+        // Ignore cleanup errors
+      }
+
+      const decodedName = safeDecodeHeaderFilename(req.header('x-filename'));
+      const now = new Date().toISOString();
+      const job = jobs[idx];
+      const nextFileName = decodedName || job.fileName;
+      stopSimulation(job.id);
+      canceledJobIds.delete(job.id);
+      const updated: VideoJob = {
+        ...job,
+        fileName: nextFileName,
+        fileSizeBytes: totalBytes,
+        hasUploadedSource: true,
+        hasUploadedResult: false,
+        resultUrl: undefined,
+        isDemo: false,
+        queuedForWorker: false,
+        status: 'waiting_colab',
+        stage: 'idle',
+        progressPercent: 0,
+        currentFrame: 0,
+        processingFps: 0,
+        etaSeconds: null,
+        currentPart: undefined,
+        totalParts: undefined,
+        errorMessage: undefined,
+        completedAt: undefined,
+        sourceUrl: `/api/jobs/${job.id}/source`,
+        updatedAt: now,
+        logs: [
+          ...job.logs.slice(-119),
+          createLog(
+            'info',
+            `[${job.title} · ${nextFileName}] Vídeo recebido em ${totalChunks} parte(s) (${(totalBytes / (1024 * 1024)).toFixed(1)} MB). Pronto para o Colab.`,
+            now
+          ),
+        ],
+      };
+
+      jobs[idx] = updated;
+      saveJobs(jobs);
+      broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+      return res.json(updated);
+    } catch (err) {
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Falha no streaming.' });
+    }
+  });
+
+  app.post('/api/jobs/:id/source', async (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    if (!canAccessJob(req, jobs[idx])) return res.status(403).json({ error: 'Acesso negado.' });
+
+    let filePath: string;
+    try {
+      filePath = resolveUploadPath(`${req.params.id}_source.mp4`);
+    } catch {
+      return res.status(400).json({ error: 'Caminho inválido.' });
+    }
+
+    try {
+      const bytes = await streamRequestToFile(req, filePath);
+      if (bytes === 0) {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        return res.status(400).json({ error: 'Arquivo vazio.' });
+      }
+
+      try {
+        const oldResultPath = resolveUploadPath(`${req.params.id}_result.mp4`);
+        if (fs.existsSync(oldResultPath)) fs.unlinkSync(oldResultPath);
+      } catch {
+        // Ignore cleanup errors
+      }
+
+      const decodedName = safeDecodeHeaderFilename(req.header('x-filename'));
+      const now = new Date().toISOString();
+      const job = jobs[idx];
+      const nextFileName = decodedName || job.fileName;
+      stopSimulation(job.id);
+      canceledJobIds.delete(job.id);
+      const updated: VideoJob = {
+        ...job,
+        fileName: nextFileName,
+        fileSizeBytes: bytes,
+        hasUploadedSource: true,
+        hasUploadedResult: false,
+        resultUrl: undefined,
+        isDemo: false,
+        queuedForWorker: false,
+        status: 'waiting_colab',
+        stage: 'idle',
+        progressPercent: 0,
+        currentFrame: 0,
+        processingFps: 0,
+        etaSeconds: null,
+        currentPart: undefined,
+        totalParts: undefined,
+        errorMessage: undefined,
+        completedAt: undefined,
+        sourceUrl: `/api/jobs/${job.id}/source`,
+        updatedAt: now,
+        logs: [
+          ...job.logs.slice(-119),
+          createLog(
+            'info',
+            `[${job.title} · ${nextFileName}] Vídeo recebido pelo servidor (${(bytes / (1024 * 1024)).toFixed(1)} MB). Pronto para o Colab.`,
+            now
+          ),
+        ],
+      };
+
+      jobs[idx] = updated;
+      saveJobs(jobs);
+      broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+      return res.json(updated);
+    } catch (err) {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Falha ao salvar.' });
+    }
+  });
+
+  app.post('/api/jobs/:id/result/chunk', async (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+
+    const job = jobs[idx];
+    const token = (req.query.token as string | undefined) || req.header('x-job-token');
+    if (!safeTokenEquals(token, job.token)) {
+      return res.status(401).json({ error: 'Token inválido para esta tarefa.' });
+    }
+    if (canceledJobIds.has(job.id)) {
+      return res.status(409).json({ error: 'Tarefa cancelada pelo usuário.', canceled: true });
+    }
+
+    const chunkIndex = Math.max(0, Math.floor(Number(req.query.index) || 0));
+    const totalChunks = Math.max(1, Math.min(2000, Math.floor(Number(req.query.total) || 1)));
+    let partPath: string;
+    try {
+      partPath = resolveUploadPath(`${req.params.id}_result.part.${chunkIndex}`);
+    } catch {
+      return res.status(400).json({ error: 'Caminho inválido.' });
+    }
+
+    try {
+      const chunkBytes = await streamRequestToFile(req, partPath);
+      if (chunkBytes === 0) {
+        if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        return res.status(400).json({ error: 'Parte de resultado vazia.' });
+      }
+
+      if (chunkIndex < totalChunks - 1) {
+        return res.json({ receivedChunk: chunkIndex, totalChunks, bytes: chunkBytes });
+      }
+
+      const partPaths = Array.from({ length: totalChunks }, (_, i) =>
+        resolveUploadPath(`${req.params.id}_result.part.${i}`)
+      );
+      if (partPaths.some((p) => !fs.existsSync(p))) {
+        return res.status(400).json({ error: 'Partes intermediárias ausentes.' });
+      }
+
+      const finalPath = resolveUploadPath(`${req.params.id}_result.mp4`);
+      const totalBytes = await assembleChunks(partPaths, finalPath);
+
+      stopSimulation(job.id);
+      const now = new Date().toISOString();
+      const updated: VideoJob = {
+        ...job,
+        hasUploadedResult: true,
+        resultUrl: `/api/jobs/${job.id}/result`,
+        queuedForWorker: false,
+        status: 'completed',
+        stage: 'completed',
+        progressPercent: 100,
+        currentFrame: job.totalTargetFrames,
+        processingFps: 0,
+        etaSeconds: 0,
+        completedAt: job.completedAt || now,
+        updatedAt: now,
+        logs: [
+          ...job.logs.slice(-119),
+          createLog(
+            'success',
+            `[${job.title} · ${job.fileName}] Arquivo interpolado recebido em ${totalChunks} parte(s) do Google Colab (${(totalBytes / (1024 * 1024)).toFixed(1)} MB) e finalizado.`,
+            now
+          ),
+        ],
+      };
+
+      jobs[idx] = updated;
+      saveJobs(jobs);
+      broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+      return res.json(updated);
+    } catch (err) {
+      if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Falha no streaming.' });
+    }
+  });
+
+  app.post('/api/jobs/:id/result', async (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+
+    const job = jobs[idx];
+    const token = (req.query.token as string | undefined) || req.header('x-job-token');
+    if (!safeTokenEquals(token, job.token)) {
+      return res.status(401).json({ error: 'Token inválido para esta tarefa.' });
+    }
+    if (canceledJobIds.has(job.id)) {
+      return res.status(409).json({ error: 'Tarefa cancelada pelo usuário.', canceled: true });
+    }
+
+    let filePath: string;
+    try {
+      filePath = resolveUploadPath(`${req.params.id}_result.mp4`);
+    } catch {
+      return res.status(400).json({ error: 'Caminho inválido.' });
+    }
+
+    try {
+      const bytes = await streamRequestToFile(req, filePath);
+      if (bytes === 0) {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        return res.status(400).json({ error: 'Arquivo de resultado vazio.' });
+      }
+
+      stopSimulation(job.id);
+      const now = new Date().toISOString();
+      const updated: VideoJob = {
+        ...job,
+        hasUploadedResult: true,
+        resultUrl: `/api/jobs/${job.id}/result`,
+        queuedForWorker: false,
+        status: 'completed',
+        stage: 'completed',
+        progressPercent: 100,
+        currentFrame: job.totalTargetFrames,
+        processingFps: 0,
+        etaSeconds: 0,
+        completedAt: job.completedAt || now,
+        updatedAt: now,
+        logs: [
+          ...job.logs.slice(-119),
+          createLog(
+            'success',
+            `[${job.title} · ${job.fileName}] Arquivo interpolado recebido do Google Colab (${(bytes / (1024 * 1024)).toFixed(1)} MB) e finalizado.`,
+            now
+          ),
+        ],
+      };
+
+      jobs[idx] = updated;
+      saveJobs(jobs);
+      broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+      return res.json(updated);
+    } catch (err) {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Falha ao salvar.' });
+    }
+  });
+
+  app.use(express.json({ limit: '4mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, jobsCount: jobs.length });
+  });
+
+  // Authentication routes (scrypt password hashing + HMAC-signed Bearer tokens)
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { name?: string; email?: string; password?: string };
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (name.length < 2) {
+      return res.status(400).json({ error: 'Informe um nome com pelo menos 2 caracteres.' });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Informe um e-mail válido.' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'A senha precisa ter pelo menos 6 caracteres.' });
+    }
+    if (users.some((u) => u.email === email)) {
+      return res.status(409).json({ error: 'Já existe uma conta cadastrada com este e-mail.' });
+    }
+
+    const newUser: StoredUser = {
+      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      name,
+      email,
+      passwordHash: hashPassword(password),
+      createdAt: new Date().toISOString(),
+    };
+    users = [...users, newUser];
+    saveUsers(users);
+
+    const token = signToken({
+      type: 'session',
+      sub: newUser.id,
+      name: newUser.name,
+      email: newUser.email,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    });
+    const workerToken = signToken({
+      type: 'worker',
+      sub: newUser.id,
+      exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+
+    return res.status(201).json({ token, workerToken, user: toPublicUser(newUser) });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { email?: string; password?: string };
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    const found = users.find((u) => u.email === email);
+    if (!found || !verifyPassword(password, found.passwordHash)) {
+      return res.status(401).json({ error: 'E-mail ou senha inválidos.' });
+    }
+
+    const token = signToken({
+      type: 'session',
+      sub: found.id,
+      name: found.name,
+      email: found.email,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    });
+    const workerToken = signToken({
+      type: 'worker',
+      sub: found.id,
+      exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+
+    return res.json({ token, workerToken, user: toPublicUser(found) });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+    const workerToken = signToken({
+      type: 'worker',
+      sub: user.id,
+      exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+    return res.json({ user, workerToken });
+  });
+
+  app.post('/api/auth/guest', (_req: Request, res: Response) => {
+    const guestId = `guest_${crypto.randomBytes(8).toString('hex')}`;
+    const exp = Date.now() + 24 * 60 * 60 * 1000;
+    const token = signToken({ type: 'session', sub: guestId, exp });
+    const workerToken = signToken({ type: 'worker', sub: guestId, exp });
+    return res.status(201).json({ token, workerToken, guestId });
+  });
+
+  app.post('/api/auth/sse-ticket', (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req) || 'unauth';
+    return res.json({ ticket: issueSseTicket(ownerId) });
+  });
+
+  app.get('/api/config', (req: Request, res: Response) => {
+    const identity = getSessionIdentity(req);
+    const ownerId = identity?.ownerId || 'unauth';
+    res.json({
+      publicBaseUrl: resolvePublicBaseUrl(req),
+      knownBaseUrls: resolveKnownBaseUrls(req),
+      workerStatus: getWorkerStatus(ownerId),
+      user: identity && !identity.isGuest ? identity.user : null,
+    });
+  });
+
+  app.get('/api/worker/status', (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req) || 'unauth';
+    res.json(getWorkerStatus(ownerId));
+  });
+
+  app.get('/api/worker/notebook.ipynb', (req: Request, res: Response) => {
+    const baseUrl = resolvePublicBaseUrl(req);
+    const extraParam = typeof req.query.urls === 'string' ? req.query.urls.split(',') : [];
+    const extraUrls = [...resolveKnownBaseUrls(req), ...extraParam];
+    const ownerId = resolveOwnerId(req);
+    const workerToken = ownerId
+      ? signToken({
+          type: 'worker',
+          sub: ownerId,
+          exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+        })
+      : '';
+    const nb = buildColabWorkerNotebook(baseUrl, workerToken, extraUrls);
+    res.setHeader('Content-Type', 'application/x-ipynb+json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="FluxoFrame_Worker_Colab.ipynb"');
+    return res.send(nb);
+  });
+
+  app.post('/api/worker/claim', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      gpuName?: string;
+      vramTotalMb?: number;
+      workerToken?: string;
+    };
+
+    if (typeof body.workerToken !== 'string' || !body.workerToken.trim()) {
+      return res.status(401).json({
+        error: 'Token do Worker ausente. Baixe ou copie o script atualizado em "Conectar Google Colab" no site.',
+      });
+    }
+    const verified = verifyToken(body.workerToken.trim(), 'worker');
+    if (!verified) {
+      return res.status(401).json({ error: 'Token do worker Colab inválido ou expirado.' });
+    }
+    const ownerId = verified.sub;
+
+    const wasConnected = getWorkerStatus(ownerId).connected;
+    const prev = workerStates.get(ownerId) || {
+      lastSeenMs: 0,
+      gpuName: null,
+      vramTotalMb: null,
+      lastSeenAt: null,
+    };
+    const nextEntry: WorkerStateEntry = {
+      lastSeenMs: Date.now(),
+      lastSeenAt: new Date().toISOString(),
+      gpuName: typeof body.gpuName === 'string' && body.gpuName.trim() ? body.gpuName.trim() : prev.gpuName,
+      vramTotalMb:
+        typeof body.vramTotalMb === 'number' && Number.isFinite(body.vramTotalMb)
+          ? body.vramTotalMb
+          : prev.vramTotalMb,
+    };
+    workerStates.set(ownerId, nextEntry);
+
+    const status = getWorkerStatus(ownerId);
+    if (!wasConnected) {
+      broadcastSse(ownerId, 'worker_status', status);
+    }
+
+    const idx = jobs.findIndex(
+      (j) =>
+        j.ownerId === ownerId &&
+        j.queuedForWorker &&
+        j.status === 'waiting_colab' &&
+        j.hasUploadedSource
+    );
+    if (idx === -1) {
+      return res.json({ job: null, workerStatus: status });
+    }
+
+    const job = jobs[idx];
+    stopSimulation(job.id);
+    canceledJobIds.delete(job.id);
+    const now = new Date().toISOString();
+    const claimed: VideoJob = {
+      ...job,
+      queuedForWorker: false,
+      status: 'running',
+      stage: 'connecting_gpu',
+      progressPercent: 4,
+      gpuName: nextEntry.gpuName || job.gpuName,
+      vramTotalMb: nextEntry.vramTotalMb ?? job.vramTotalMb,
+      updatedAt: now,
+      logs: [
+        ...job.logs.slice(-119),
+        createLog(
+          'info',
+          `[${job.title} · ${job.fileName}] Colab conectado (${nextEntry.gpuName || 'GPU'}) assumiu a tarefa automaticamente.`,
+          now
+        ),
+      ],
+    };
+
+    jobs[idx] = claimed;
+    saveJobs(jobs);
+    broadcastSse(ownerId, 'job_updated', claimed);
+    return res.json({ job: claimed, workerStatus: status });
+  });
+
+  app.get('/api/events', (req: Request, res: Response) => {
+    const ticketParam = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+    const ownerId = (ticketParam ? consumeSseTicket(ticketParam) : null) || resolveOwnerId(req) || 'unauth';
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const clientEntry = { res, ownerId };
+    sseClients.add(clientEntry);
+    const ownerJobs = ownerId === 'unauth' ? [] : jobs.filter((j) => j.ownerId === ownerId);
+    res.write(`event: jobs_snapshot\ndata: ${JSON.stringify(ownerJobs)}\n\n`);
+    res.write(`event: worker_status\ndata: ${JSON.stringify(getWorkerStatus(ownerId))}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(clientEntry);
+    });
+  });
+
+  app.get('/api/jobs', (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) return res.json([]);
+    res.json(jobs.filter((j) => j.ownerId === ownerId));
+  });
+
+  app.post('/api/jobs', (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Sessão não inicializada. Recarregue a página.' });
+    }
+    const body = req.body as Partial<CreateJobPayload>;
+    if (!body.title || !body.title.trim()) {
+      return res.status(400).json({ error: 'O título do vídeo é obrigatório.' });
+    }
+    const sourceFps = Math.max(1, Math.min(240, Number(body.sourceFps) || 30));
+    const multiplier = body.multiplier === 4 || body.multiplier === 8 ? body.multiplier : 2;
+    const durationSec = Math.max(1, Math.min(36000, Number(body.durationSec) || 12));
+    const width = Math.max(128, Math.min(7680, Number(body.width) || 1920));
+    const height = Math.max(128, Math.min(4320, Number(body.height) || 1080));
+    const engine = body.engine || 'rife-v4.25';
+    const codec = body.codec || 'h264';
+    const crf = Math.max(0, Math.min(36, Number(body.crf) || 16));
+
+    const specs = calculateTargetSpecs({
+      sourceFps,
+      multiplier,
+      durationSec,
+      width,
+      height,
+      engine,
+      codec,
+      crf,
+    });
+
+    const now = new Date().toISOString();
+    const id = `job_${crypto.randomBytes(4).toString('hex')}`;
+    const token = `tok_${crypto.randomBytes(8).toString('hex')}`;
+    const title = body.title.trim();
+    const fileName = body.fileName?.trim() || 'video_entrada.mp4';
+
+    const newJob: VideoJob = {
+      id,
+      token,
+      ownerId,
+      title,
+      fileName,
+      fileSizeBytes: Math.max(0, Number(body.fileSizeBytes) || 0),
+      hasUploadedSource: false,
+      hasUploadedResult: false,
+      isDemo: false,
+      width,
+      height,
+      durationSec,
+      sourceFps,
+      multiplier,
+      targetFps: specs.targetFps,
+      engine,
+      uhdMode: Boolean(body.uhdMode),
+      sceneDetection: body.sceneDetection !== false,
+      sceneThreshold: typeof body.sceneThreshold === 'number' ? body.sceneThreshold : 0.3,
+      codec,
+      crf,
+      audioMode: body.audioMode === 'mute' ? 'mute' : 'copy',
+      chunkDurationSec: typeof body.chunkDurationSec === 'number' ? Math.max(0, body.chunkDurationSec) : 15,
+      status: 'waiting_colab',
+      stage: 'idle',
+      progressPercent: 0,
+      currentFrame: 0,
+      totalTargetFrames: specs.outputFrames,
+      processingFps: 0,
+      etaSeconds: null,
+      gpuName: null,
+      vramUsedMb: null,
+      vramTotalMb: null,
+      logs: [
+        createLog(
+          'info',
+          `[${title} · ${fileName}] Tarefa criada (${width}x${height} · ${sourceFps} fps → ${specs.targetFps} fps, ${multiplier}x).`,
+          now
+        ),
+      ],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    jobs = [newJob, ...jobs];
+    saveJobs(jobs);
+    broadcastSse(ownerId, 'job_updated', newJob);
+    return res.status(201).json(newJob);
+  });
+
+  app.patch('/api/jobs/:id', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    }
+    const existing = jobs[idx];
+    if (!canAccessJob(req, existing)) {
+      return res.status(403).json({ error: 'Acesso negado.' });
+    }
+    if (existing.status === 'running') {
+      return res.status(409).json({ error: 'Não é possível alterar parâmetros durante o processamento.' });
+    }
+
+    const patch = req.body as Partial<CreateJobPayload>;
+    const sourceFps = patch.sourceFps ? Math.max(1, Math.min(240, Number(patch.sourceFps))) : existing.sourceFps;
+    const multiplier =
+      patch.multiplier === 2 || patch.multiplier === 4 || patch.multiplier === 8
+        ? patch.multiplier
+        : existing.multiplier;
+    const durationSec = patch.durationSec
+      ? Math.max(1, Math.min(36000, Number(patch.durationSec)))
+      : existing.durationSec;
+    const width = patch.width ? Math.max(128, Number(patch.width)) : existing.width;
+    const height = patch.height ? Math.max(128, Number(patch.height)) : existing.height;
+    const engine = patch.engine || existing.engine;
+    const codec = patch.codec || existing.codec;
+    const crf = typeof patch.crf === 'number' ? patch.crf : existing.crf;
+
+    const specs = calculateTargetSpecs({
+      sourceFps,
+      multiplier,
+      durationSec,
+      width,
+      height,
+      engine,
+      codec,
+      crf,
+    });
+
+    const now = new Date().toISOString();
+    const updated: VideoJob = {
+      ...existing,
+      title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
+      fileName: patch.fileName !== undefined ? patch.fileName.trim() || existing.fileName : existing.fileName,
+      fileSizeBytes:
+        typeof patch.fileSizeBytes === 'number' && patch.fileSizeBytes >= 0
+          ? patch.fileSizeBytes
+          : existing.fileSizeBytes,
+      sourceFps,
+      multiplier,
+      targetFps: specs.targetFps,
+      durationSec,
+      width,
+      height,
+      engine,
+      uhdMode: patch.uhdMode !== undefined ? Boolean(patch.uhdMode) : existing.uhdMode,
+      sceneDetection:
+        patch.sceneDetection !== undefined ? Boolean(patch.sceneDetection) : existing.sceneDetection,
+      sceneThreshold:
+        typeof patch.sceneThreshold === 'number' ? patch.sceneThreshold : existing.sceneThreshold,
+      codec,
+      crf,
+      audioMode: patch.audioMode || existing.audioMode,
+      chunkDurationSec:
+        typeof patch.chunkDurationSec === 'number'
+          ? Math.max(0, patch.chunkDurationSec)
+          : existing.chunkDurationSec,
+      totalTargetFrames: specs.outputFrames,
+      updatedAt: now,
+    };
+
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+    return res.json(updated);
+  });
+
+  app.delete('/api/jobs/:id', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    }
+    if (!canAccessJob(req, jobs[idx])) {
+      return res.status(403).json({ error: 'Acesso negado.' });
+    }
+    stopSimulation(req.params.id);
+    const [removed] = jobs.splice(idx, 1);
+    saveJobs(jobs);
+
+    for (const suffix of ['source.mp4', 'result.mp4']) {
+      try {
+        const f = resolveUploadPath(`${removed.id}_${suffix}`);
+        if (fs.existsSync(f)) {
+          fs.unlinkSync(f);
+        }
+      } catch {
+        // Ignore invalid path
+      }
+    }
+
+    broadcastSse(removed.ownerId || 'guest', 'job_deleted', { id: removed.id });
+    return res.json({ deleted: true, id: removed.id });
+  });
+
+  app.get('/api/jobs/:id/source', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const job = jobs.find((j) => j.id === req.params.id);
+    if (!job) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    if (!canAccessJob(req, job)) {
+      return res.status(401).json({ error: 'Token ou sessão inválida.' });
+    }
+    let filePath: string;
+    try {
+      filePath = resolveUploadPath(`${job.id}_source.mp4`);
+    } catch {
+      return res.status(400).json({ error: 'Caminho inválido.' });
+    }
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Arquivo de entrada não enviado ao servidor.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    if (/\.gif$/i.test(job.fileName)) {
+      return res.sendFile(filePath, { headers: { 'Content-Type': 'image/gif' } });
+    }
+    return res.sendFile(filePath);
+  });
+
+  app.get('/api/jobs/:id/result', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const job = jobs.find((j) => j.id === req.params.id);
+    if (!job) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    if (!canAccessJob(req, job)) {
+      return res.status(401).json({ error: 'Token ou sessão inválida.' });
+    }
+    let filePath: string;
+    try {
+      filePath = resolveUploadPath(`${job.id}_result.mp4`);
+    } catch {
+      return res.status(400).json({ error: 'Caminho inválido.' });
+    }
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Vídeo interpolado ainda não disponível no servidor.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.query.download === '1') {
+      const base = job.fileName.replace(/\.[^.]+$/, '').replace(/["\r\n]/g, '');
+      const ext = getOutputExtensionForCodec(job.codec);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${base}_${job.targetFps}fps.${ext}"`
+      );
+    }
+    if (job.codec === 'gif') {
+      return res.sendFile(filePath, { headers: { 'Content-Type': 'image/gif' } });
+    }
+    if (job.codec === 'prores' || job.codec === 'mov') {
+      return res.sendFile(filePath, { headers: { 'Content-Type': 'video/quicktime' } });
+    }
+    return res.sendFile(filePath);
+  });
+
+  app.get('/api/jobs/:id/notebook.ipynb', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const job = jobs.find((j) => j.id === req.params.id);
+    if (!job) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    if (!canAccessJob(req, job)) {
+      return res.status(401).json({ error: 'Acesso negado.' });
+    }
+    const baseUrl = resolvePublicBaseUrl(req);
+    const nb = buildColabNotebook(job, baseUrl);
+    res.setHeader('Content-Type', 'application/x-ipynb+json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="FluxoFrame_${job.id}.ipynb"`);
+    return res.send(nb);
+  });
+
+  // Real Colab webhook endpoint
+  app.post('/api/jobs/:id/progress', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    }
+    const job = jobs[idx];
+    const body = req.body as ProgressWebhookPayload;
+    if (!safeTokenEquals(body.token, job.token)) {
+      return res.status(401).json({ error: 'Token de autenticação do webhook inválido.' });
+    }
+
+    // Stop any running local simulation if real Colab pings in
+    stopSimulation(job.id);
+
+    if (canceledJobIds.has(job.id)) {
+      return res.json({ ...job, canceled: true });
+    }
+
+    const updated = applyProgressUpdate(job, body);
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+    return res.json(updated);
+  });
+
+  // Queue job for an already-connected Colab persistent worker
+  app.post('/api/jobs/:id/queue', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    }
+    const job = jobs[idx];
+    if (!canAccessJob(req, job)) {
+      return res.status(403).json({ error: 'Acesso negado.' });
+    }
+    if (!job.hasUploadedSource) {
+      return res.status(400).json({ error: 'Envie o arquivo de vídeo pelo site antes de iniciar no Colab conectado.' });
+    }
+    stopSimulation(job.id);
+    canceledJobIds.delete(job.id);
+    const now = new Date().toISOString();
+    const updated: VideoJob = {
+      ...job,
+      queuedForWorker: true,
+      status: 'waiting_colab',
+      stage: 'idle',
+      progressPercent: 0,
+      currentFrame: 0,
+      processingFps: 0,
+      etaSeconds: null,
+      errorMessage: undefined,
+      updatedAt: now,
+      logs: [
+        ...job.logs.slice(-119),
+        createLog('info', `[${job.title} · ${job.fileName}] Tarefa enviada para a fila do Worker Contínuo do Colab.`, now),
+      ],
+    };
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+    return res.json(updated);
+  });
+
+  const cancelOrResetJobHandler = (mode: 'cancel' | 'reset') => (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    }
+    const job = jobs[idx];
+    if (!canAccessJob(req, job)) {
+      return res.status(403).json({ error: 'Acesso negado.' });
+    }
+    stopSimulation(req.params.id);
+    canceledJobIds.add(job.id);
+    const now = new Date().toISOString();
+    const logMsg =
+      mode === 'cancel'
+        ? `[${job.title} · ${job.fileName}] Interpolação cancelada pelo usuário.`
+        : `[${job.title} · ${job.fileName}] Estado reiniciado. Aguardando nova execução no Colab.`;
+    const updated: VideoJob = {
+      ...job,
+      queuedForWorker: false,
+      status: 'waiting_colab',
+      stage: 'idle',
+      progressPercent: 0,
+      currentFrame: 0,
+      processingFps: 0,
+      etaSeconds: null,
+      errorMessage: undefined,
+      updatedAt: now,
+      logs: [...job.logs.slice(-119), createLog('warn', logMsg, now)],
+    };
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+    return res.json(updated);
+  };
+
+  // Cancel queued or running interpolation
+  app.post('/api/jobs/:id/cancel', cancelOrResetJobHandler('cancel'));
+
+  // Reset job state
+  app.post('/api/jobs/:id/reset', cancelOrResetJobHandler('reset'));
+
+  // Realistic pipeline simulation (triggers the exact same progress updater + SSE flow)
+  app.post('/api/jobs/:id/simulate', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    }
+    const job = jobs[idx];
+    if (!canAccessJob(req, job)) {
+      return res.status(403).json({ error: 'Acesso negado.' });
+    }
+    stopSimulation(job.id);
+    canceledJobIds.delete(job.id);
+    if (job.queuedForWorker) {
+      jobs[idx] = { ...job, queuedForWorker: false };
+    }
+
+    const totalFrames = Math.max(120, job.totalTargetFrames);
+    const totalParts =
+      job.chunkDurationSec > 0 ? Math.max(1, Math.ceil(job.durationSec / job.chunkDurationSec)) : 1;
+    const prefix = `[${job.title} · ${job.fileName}]`;
+    const steps: Array<{
+      stage: PipelineStage;
+      pct: number;
+      frameRatio: number;
+      fps: number;
+      vram: number;
+      curPart?: number;
+      log?: string;
+      level?: LogEntry['level'];
+    }> = [
+      {
+        stage: 'connecting_gpu',
+        pct: 6,
+        frameRatio: 0,
+        fps: 0,
+        vram: 420,
+        log: `${prefix} Sessão Colab autenticada. GPU alocada: NVIDIA Tesla T4 (15.360 MB).`,
+      },
+      {
+        stage: 'downloading_source',
+        pct: 14,
+        frameRatio: 0,
+        fps: 0,
+        vram: 510,
+        log: `${prefix} Vídeo baixado em partes (Range HTTP) para /content/input_video.mp4.`,
+      },
+      {
+        stage: 'installing_rife',
+        pct: 22,
+        frameRatio: 0,
+        fps: 0,
+        vram: 1840,
+        log: `${prefix} Pesos do modelo ${job.engine} inicializados em FP16 (CUDA).`,
+      },
+      {
+        stage: 'extracting_frames',
+        pct: 28,
+        frameRatio: 0.02,
+        fps: 44.2,
+        vram: 2150,
+        curPart: 1,
+        log:
+          totalParts > 1
+            ? `${prefix} Vídeo segmentado em ${totalParts} partes de ~${job.chunkDurationSec}s.`
+            : `${prefix} Preparando vídeo completo (${job.sourceFps} fps) para inferência.`,
+      },
+      {
+        stage: 'interpolating',
+        pct: 44,
+        frameRatio: 0.25,
+        fps: 36.8,
+        vram: 3890,
+        curPart: 1,
+        log: `${prefix} Interpolando parte 1/${totalParts} (${job.multiplier}x → ${job.targetFps} fps)...`,
+      },
+      {
+        stage: 'interpolating',
+        pct: 62,
+        frameRatio: 0.54,
+        fps: 38.1,
+        vram: 3940,
+        curPart: Math.max(1, Math.ceil(totalParts * 0.5)),
+        log:
+          totalParts > 1
+            ? `${prefix} Parte ${Math.max(1, Math.ceil(totalParts * 0.5))}/${totalParts} em andamento na GPU...`
+            : undefined,
+      },
+      {
+        stage: 'interpolating',
+        pct: 78,
+        frameRatio: 0.84,
+        fps: 37.4,
+        vram: 3910,
+        curPart: totalParts,
+        log:
+          totalParts > 1
+            ? `${prefix} Finalizando parte ${totalParts}/${totalParts} com detecção de cena.`
+            : `${prefix} Detecção de cena aplicada.`,
+      },
+      {
+        stage: 'encoding_video',
+        pct: 89,
+        frameRatio: 1,
+        fps: 58.0,
+        vram: 1420,
+        curPart: totalParts,
+        log: `${prefix} Unindo partes e codificando (${job.codec.toUpperCase()} · CRF ${job.crf}).`,
+      },
+      {
+        stage: 'uploading_result',
+        pct: 96,
+        frameRatio: 1,
+        fps: 0,
+        vram: 640,
+        curPart: totalParts,
+        log: `${prefix} Enviando vídeo final em partes de até 15 MB...`,
+      },
+      {
+        stage: 'completed',
+        pct: 100,
+        frameRatio: 1,
+        fps: 37.5,
+        vram: 410,
+        curPart: totalParts,
+        log: `${prefix} Interpolação concluída! Comparador sincronizado e download liberados.`,
+        level: 'success',
+      },
+    ];
+
+    let stepIdx = 0;
+
+    const runStep = () => {
+      const currentIdx = jobs.findIndex((j) => j.id === job.id);
+      if (currentIdx === -1) {
+        stopSimulation(job.id);
+        return;
+      }
+      const step = steps[stepIdx];
+      const currentFrame = Math.round(totalFrames * step.frameRatio);
+      const remainingSteps = steps.length - 1 - stepIdx;
+      const etaSeconds = remainingSteps === 0 ? 0 : remainingSteps * 1;
+
+      const updated = applyProgressUpdate(jobs[currentIdx], {
+        status: step.stage === 'completed' ? 'completed' : 'running',
+        stage: step.stage,
+        progressPercent: step.pct,
+        currentFrame,
+        totalTargetFrames: totalFrames,
+        currentPart: step.curPart,
+        totalParts,
+        processingFps: step.fps,
+        etaSeconds,
+        gpuName: 'Tesla T4 (Simulação Webhook)',
+        vramUsedMb: step.vram,
+        vramTotalMb: 15360,
+        logMessage: step.log,
+        logLevel: step.level || 'info',
+      });
+
+      jobs[currentIdx] = updated;
+      saveJobs(jobs);
+      broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+
+      stepIdx += 1;
+      if (stepIdx >= steps.length) {
+        stopSimulation(job.id);
+      }
+    };
+
+    runStep();
+    const interval = setInterval(runStep, 850);
+    activeSimulations.set(job.id, interval);
+
+    return res.json(jobs.find((j) => j.id === job.id));
+  });
+
+  // Vite or static serving
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`FluxoFrame server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

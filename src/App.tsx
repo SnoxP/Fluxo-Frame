@@ -1,0 +1,768 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Home,
+  Link2,
+  Menu,
+  Plus,
+  Radio,
+  Sparkles,
+} from 'lucide-react';
+import type { CreateJobPayload, UserAccount, VideoJob, WorkerStatus } from './types/interpolation';
+import {
+  UPLOAD_CHUNK_BYTES,
+  calculateTargetSpecs,
+  getStatusLabel,
+  normalizeWorkerBaseUrls,
+} from './utils/interpolation';
+import { JobSidebar } from './components/JobSidebar';
+import { SimplePipelineView } from './components/SimplePipelineView';
+import { ColabConnectModal } from './components/ColabConnectModal';
+import { NewJobModal } from './components/NewJobModal';
+import { AuthModal } from './components/AuthModal';
+
+const DRAFT_JOB_ID = '__draft__';
+
+const DEFAULT_DRAFT_CONFIG: CreateJobPayload = {
+  title: 'Nova Interpolação',
+  fileName: 'video_entrada.mp4',
+  fileSizeBytes: 0,
+  width: 1920,
+  height: 1080,
+  durationSec: 12,
+  sourceFps: 30,
+  multiplier: 2,
+  engine: 'rife-v4.25',
+  uhdMode: false,
+  sceneDetection: true,
+  sceneThreshold: 0.3,
+  codec: 'h264',
+  crf: 16,
+  audioMode: 'copy',
+  chunkDurationSec: 15,
+};
+
+export default function App() {
+  const [jobs, setJobs] = useState<VideoJob[]>([]);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [publicBaseUrl, setPublicBaseUrl] = useState<string>(
+    () => normalizeWorkerBaseUrls(window.location.origin, ['https://fluxo-frame.onrender.com'])[0]
+  );
+  const [knownBaseUrls, setKnownBaseUrls] = useState<string[]>(() =>
+    normalizeWorkerBaseUrls(window.location.origin, ['https://fluxo-frame.onrender.com'])
+  );
+  const [workerStatus, setWorkerStatus] = useState<WorkerStatus>({
+    connected: false,
+    gpuName: null,
+    vramTotalMb: null,
+    lastSeenAt: null,
+  });
+
+  // Held strictly in React memory (never persisted in localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [workerToken, setWorkerToken] = useState<string>('');
+  const [user, setUser] = useState<UserAccount | null>(null);
+  const [guestSession, setGuestSession] = useState<{ token: string; workerToken: string } | null>(null);
+  const [sessionRetryTick, setSessionRetryTick] = useState(0);
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [newModalOpen, setNewModalOpen] = useState(false);
+  const [colabModalOpen, setColabModalOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
+
+  const activeBearerToken = authToken ?? guestSession?.token ?? null;
+  const effectiveWorkerToken = authToken ? workerToken : (guestSession?.workerToken ?? '');
+
+  const authHeaders = useCallback((): Record<string, string> => {
+    return activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {};
+  }, [activeBearerToken]);
+
+  const loadInitialData = useCallback(async () => {
+    try {
+      setError(null);
+      const headers = authHeaders();
+      const [jobsRes, cfgRes] = await Promise.all([
+        fetch('/api/jobs', { headers }),
+        fetch('/api/config', { headers }),
+      ]);
+      if (!jobsRes.ok) throw new Error('Falha ao carregar histórico de vídeos.');
+      const list = (await jobsRes.json()) as VideoJob[];
+      setJobs(list);
+      setActiveJobId((prev) => (prev && list.some((j) => j.id === prev) ? prev : list[0]?.id ?? null));
+
+      if (cfgRes.ok) {
+        const cfg = (await cfgRes.json()) as {
+          publicBaseUrl?: string;
+          knownBaseUrls?: string[];
+          workerStatus?: WorkerStatus;
+          user?: UserAccount | null;
+        };
+        if (cfg.publicBaseUrl) setPublicBaseUrl(cfg.publicBaseUrl);
+        if (Array.isArray(cfg.knownBaseUrls) && cfg.knownBaseUrls.length > 0) {
+          setKnownBaseUrls(cfg.knownBaseUrls);
+        }
+        if (cfg.workerStatus) setWorkerStatus(cfg.workerStatus);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao conectar com o servidor.');
+    } finally {
+      setLoading(false);
+    }
+  }, [authHeaders]);
+
+  const syncJobsFromServer = useCallback(async () => {
+    try {
+      const res = await fetch('/api/jobs', { headers: authHeaders(), cache: 'no-store' });
+      if (!res.ok) return;
+      const list = (await res.json()) as VideoJob[];
+      setJobs(list);
+      setActiveJobId((prev) => (prev && list.some((j) => j.id === prev) ? prev : list[0]?.id ?? null));
+    } catch {
+      // Silent retry on next tick
+    }
+  }, [authHeaders]);
+
+  const hasActiveOrQueuedJobs = useMemo(
+    () => jobs.some((j) => j.status === 'running' || j.queuedForWorker),
+    [jobs]
+  );
+
+  useEffect(() => {
+    if (authToken || guestSession) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/guest', { method: 'POST' });
+        if (!res.ok) throw new Error('Falha ao inicializar sessão temporária.');
+        const data = (await res.json()) as { token?: string; workerToken?: string };
+        if (!cancelled && data.token) {
+          setGuestSession({ token: data.token, workerToken: data.workerToken ?? '' });
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Erro ao conectar com o servidor.');
+          setLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, guestSession, sessionRetryTick]);
+
+  useEffect(() => {
+    if (!activeBearerToken) return;
+    let cancelled = false;
+    let sse: EventSource | null = null;
+
+    loadInitialData();
+
+    const connectSse = async () => {
+      let sseUrl = '/api/events';
+      try {
+        const ticketRes = await fetch('/api/auth/sse-ticket', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${activeBearerToken}` },
+        });
+        if (ticketRes.ok) {
+          const { ticket } = (await ticketRes.json()) as { ticket?: string };
+          if (ticket) sseUrl = `/api/events?ticket=${encodeURIComponent(ticket)}`;
+        }
+      } catch {
+        // Fall back cleanly
+      }
+      if (cancelled) return;
+
+      sse = new EventSource(sseUrl);
+      sse.addEventListener('open', () => {
+        if (!cancelled) void syncJobsFromServer();
+      });
+      sse.addEventListener('jobs_snapshot', (ev) => {
+        try {
+          const snapshot = JSON.parse((ev as MessageEvent).data) as VideoJob[];
+          setJobs(snapshot);
+          setActiveJobId((prev) => {
+            if (prev && snapshot.some((j) => j.id === prev)) return prev;
+            return snapshot[0]?.id ?? null;
+          });
+        } catch {
+          // Ignore parse errors
+        }
+      });
+
+      sse.addEventListener('job_updated', (ev) => {
+        try {
+          const updated = JSON.parse((ev as MessageEvent).data) as VideoJob;
+          setJobs((prev) => {
+            const exists = prev.some((j) => j.id === updated.id);
+            if (exists) {
+              return prev.map((j) => (j.id === updated.id ? updated : j));
+            }
+            return [updated, ...prev];
+          });
+        } catch {
+          // Ignore parse errors
+        }
+      });
+
+      sse.addEventListener('job_deleted', (ev) => {
+        try {
+          const { id } = JSON.parse((ev as MessageEvent).data) as { id: string };
+          setJobs((prev) => {
+            const next = prev.filter((j) => j.id !== id);
+            setActiveJobId((curr) => (curr === id ? next[0]?.id ?? null : curr));
+            return next;
+          });
+        } catch {
+          // Ignore parse errors
+        }
+      });
+
+      sse.addEventListener('worker_status', (ev) => {
+        try {
+          const st = JSON.parse((ev as MessageEvent).data) as WorkerStatus;
+          setWorkerStatus(st);
+        } catch {
+          // Ignore parse errors
+        }
+      });
+    };
+
+    void connectSse();
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void syncJobsFromServer();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const workerPoll = setInterval(() => {
+      fetch('/api/worker/status', { headers: authHeaders(), cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((st: WorkerStatus | null) => {
+          if (st) setWorkerStatus(st);
+        })
+        .catch(() => {});
+    }, 12000);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      clearInterval(workerPoll);
+      sse?.close();
+    };
+  }, [activeBearerToken, authHeaders, loadInitialData, syncJobsFromServer]);
+
+  useEffect(() => {
+    if (!hasActiveOrQueuedJobs) return;
+    const pollId = setInterval(() => {
+      void syncJobsFromServer();
+    }, 2500);
+    return () => clearInterval(pollId);
+  }, [hasActiveOrQueuedJobs, syncJobsFromServer]);
+
+  const activeJob = useMemo(
+    () => jobs.find((j) => j.id === activeJobId) ?? null,
+    [jobs, activeJobId]
+  );
+
+  const draftJob = useMemo<VideoJob>(() => {
+    const specs = calculateTargetSpecs({
+      sourceFps: draftConfig.sourceFps,
+      multiplier: draftConfig.multiplier,
+      durationSec: draftConfig.durationSec,
+      width: draftConfig.width,
+      height: draftConfig.height,
+      engine: draftConfig.engine,
+      codec: draftConfig.codec,
+      crf: draftConfig.crf,
+    });
+    const now = new Date().toISOString();
+    return {
+      id: DRAFT_JOB_ID,
+      token: '',
+      ownerId: user?.id ?? 'guest',
+      title: draftConfig.title,
+      fileName: draftConfig.fileName || 'video_entrada.mp4',
+      fileSizeBytes: draftConfig.fileSizeBytes ?? 0,
+      hasUploadedSource: false,
+      hasUploadedResult: false,
+      isDemo: false,
+      width: draftConfig.width,
+      height: draftConfig.height,
+      durationSec: draftConfig.durationSec,
+      sourceFps: draftConfig.sourceFps,
+      multiplier: draftConfig.multiplier,
+      targetFps: specs.targetFps,
+      engine: draftConfig.engine,
+      uhdMode: draftConfig.uhdMode,
+      sceneDetection: draftConfig.sceneDetection,
+      sceneThreshold: draftConfig.sceneThreshold,
+      codec: draftConfig.codec,
+      crf: draftConfig.crf,
+      audioMode: draftConfig.audioMode,
+      chunkDurationSec: draftConfig.chunkDurationSec ?? 15,
+      status: 'waiting_colab',
+      stage: 'idle',
+      progressPercent: 0,
+      currentFrame: 0,
+      totalTargetFrames: specs.outputFrames,
+      processingFps: 0,
+      etaSeconds: null,
+      gpuName: null,
+      vramUsedMb: null,
+      vramTotalMb: null,
+      logs: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+  }, [draftConfig, user?.id]);
+
+  const displayedJob = activeJob ?? draftJob;
+  const isDraftJob = !activeJob;
+
+  const handleAuthSuccess = (nextToken: string, nextWorkerToken: string, nextUser: UserAccount) => {
+    setAuthToken(nextToken);
+    setWorkerToken(nextWorkerToken);
+    setUser(nextUser);
+    setGuestSession(null);
+    setJobs([]);
+    setActiveJobId(null);
+    setLoading(true);
+  };
+
+  const handleLogout = () => {
+    setAuthToken(null);
+    setWorkerToken('');
+    setUser(null);
+    setGuestSession(null);
+    setJobs([]);
+    setActiveJobId(null);
+    setLoading(true);
+  };
+
+  const handleRetryConnection = () => {
+    setError(null);
+    setLoading(true);
+    if (activeBearerToken) {
+      void loadInitialData();
+    } else {
+      setSessionRetryTick((t) => t + 1);
+    }
+  };
+
+  const handleUploadSource = async (
+    jobId: string,
+    file: File,
+    onProgress: (pct: number) => void
+  ): Promise<void> => {
+    const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
+    let uploadedBytes = 0;
+
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * UPLOAD_CHUNK_BYTES;
+      const end = Math.min(file.size, start + UPLOAD_CHUNK_BYTES);
+      const blob = file.slice(start, end);
+
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/api/jobs/${jobId}/source/chunk?index=${idx}&total=${totalChunks}`);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+        if (activeBearerToken) {
+          xhr.setRequestHeader('Authorization', `Bearer ${activeBearerToken}`);
+        }
+
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && file.size > 0) {
+            const totalLoaded = uploadedBytes + ev.loaded;
+            onProgress(Math.min(100, Math.round((totalLoaded / file.size) * 100)));
+          }
+        };
+
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            uploadedBytes += blob.size;
+            if (idx === totalChunks - 1) {
+              try {
+                const updated = JSON.parse(xhr.responseText) as VideoJob;
+                setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+              } catch {
+                // SSE will also update
+              }
+            }
+            resolve();
+          } else {
+            reject(new Error(`Falha ao enviar parte ${idx + 1}/${totalChunks} do vídeo.`));
+          }
+        };
+
+        xhr.onerror = () => reject(new Error('Erro de rede ao enviar vídeo em partes.'));
+        xhr.send(blob);
+      });
+    }
+  };
+
+  const handleCreateJob = async (payload: CreateJobPayload, file: File | null) => {
+    const res = await fetch('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Não foi possível criar a tarefa.');
+    }
+    const created = (await res.json()) as VideoJob;
+    setJobs((prev) => {
+      if (prev.some((j) => j.id === created.id)) return prev;
+      return [created, ...prev];
+    });
+    setActiveJobId(created.id);
+
+    if (file) {
+      await handleUploadSource(created.id, file, () => {});
+    }
+  };
+
+  const handleCreateAndUpload = async (
+    payload: CreateJobPayload,
+    file: File,
+    onProgress: (pct: number) => void
+  ) => {
+    const res = await fetch('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Não foi possível criar a tarefa.');
+    }
+    const created = (await res.json()) as VideoJob;
+    setJobs((prev) => {
+      if (prev.some((j) => j.id === created.id)) return prev;
+      return [created, ...prev];
+    });
+    setActiveJobId(created.id);
+    setDraftConfig(DEFAULT_DRAFT_CONFIG);
+    await handleUploadSource(created.id, file, onProgress);
+  };
+
+  const handleSaveConfig = async (jobId: string, patch: Partial<CreateJobPayload>) => {
+    if (jobId === DRAFT_JOB_ID) {
+      setDraftConfig((prev) => ({ ...prev, ...patch }));
+      return;
+    }
+    const res = await fetch(`/api/jobs/${jobId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Não foi possível atualizar as configurações do vídeo.');
+    }
+    const updated = (await res.json()) as VideoJob;
+    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    const res = await fetch(`/api/jobs/${jobId}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (!res.ok) return;
+    setJobs((prev) => {
+      const next = prev.filter((j) => j.id !== jobId);
+      if (activeJobId === jobId) {
+        setActiveJobId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+  };
+
+  const handleSimulate = async (jobId: string) => {
+    await fetch(`/api/jobs/${jobId}/simulate`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+  };
+
+  const handleQueueForWorker = async (jobId: string) => {
+    const res = await fetch(`/api/jobs/${jobId}/queue`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Não foi possível enviar a tarefa para o Colab.');
+    }
+    const updated = (await res.json()) as VideoJob;
+    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+  };
+
+  const handleCancel = async (jobId: string) => {
+    const res = await fetch(`/api/jobs/${jobId}/cancel`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Não foi possível cancelar a interpolação.');
+    }
+    const updated = (await res.json()) as VideoJob;
+    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+  };
+
+  const handleReset = async (jobId: string) => {
+    const res = await fetch(`/api/jobs/${jobId}/reset`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (res.ok) {
+      const updated = (await res.json()) as VideoJob;
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+    }
+  };
+
+  return (
+    <div className="flex h-screen overflow-hidden bg-[#050712] text-slate-100">
+      <JobSidebar
+        jobs={jobs}
+        activeJobId={activeJobId}
+        mobileOpen={mobileMenuOpen}
+        user={user}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        onSelectJob={(jobId) => setActiveJobId(jobId)}
+        onDeleteJob={handleDeleteJob}
+        onOpenNewModal={() => setNewModalOpen(true)}
+        onOpenAuth={() => setAuthModalOpen(true)}
+        onLogout={handleLogout}
+      />
+
+      <div className="relative flex min-w-0 flex-1 flex-col studio-ambient-bg overflow-hidden">
+        {/* Decorative sweeping aurora wave backdrop */}
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 1440 360"
+          preserveAspectRatio="none"
+          className="pointer-events-none absolute inset-x-0 top-0 h-80 w-full opacity-75"
+        >
+          <defs>
+            <linearGradient id="auroraWave1" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="rgba(56,189,248,0)" />
+              <stop offset="45%" stopColor="rgba(99,102,241,0.24)" />
+              <stop offset="78%" stopColor="rgba(56,189,248,0.28)" />
+              <stop offset="100%" stopColor="rgba(139,92,246,0)" />
+            </linearGradient>
+            <linearGradient id="auroraWave2" x1="0%" y1="100%" x2="100%" y2="0%">
+              <stop offset="10%" stopColor="rgba(124,58,237,0)" />
+              <stop offset="55%" stopColor="rgba(124,58,237,0.18)" />
+              <stop offset="90%" stopColor="rgba(37,99,235,0.2)" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M0,120 C260,190 480,30 820,95 C1090,145 1260,35 1440,85 L1440,0 L0,0 Z"
+            fill="url(#auroraWave1)"
+          />
+          <path
+            d="M0,210 C320,115 620,245 960,130 C1180,55 1330,110 1440,145 L1440,0 L0,0 Z"
+            fill="url(#auroraWave2)"
+          />
+        </svg>
+
+        <header className="relative z-10 flex h-16 items-center justify-between gap-8 border-b border-indigo-300/[0.1] bg-[#070A18]/75 backdrop-blur-md px-4 sm:px-8 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Abrir histórico de vídeos"
+              className="rounded-lg p-1.5 text-slate-300 transition-colors hover:bg-white/[0.08] hover:text-white lg:hidden shrink-0"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+
+            <nav aria-label="Localização" className="flex items-center gap-2.5 text-xs text-slate-400 min-w-0">
+              <button
+                type="button"
+                onClick={() => setActiveJobId(null)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300/[0.16] bg-indigo-500/10 px-2.5 py-1.5 font-medium text-indigo-200 transition-colors hover:border-indigo-400/50 hover:bg-indigo-500/20 hover:text-white whitespace-nowrap shrink-0"
+              >
+                <Home className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                Início
+              </button>
+              <span className="hidden sm:inline text-slate-600" aria-hidden="true">/</span>
+              <span className="hidden sm:inline-flex items-center gap-1.5 truncate font-medium text-slate-100">
+                <Sparkles className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+                <span className="truncate">{isDraftJob ? 'Fluxo Frame' : displayedJob.title}</span>
+              </span>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setColabModalOpen(true)}
+              className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+                workerStatus.connected
+                  ? 'border-emerald-400/45 bg-emerald-950/45 text-emerald-300 shadow-[0_0_20px_-6px_rgba(16,185,129,0.55)] hover:border-emerald-300/70'
+                  : 'border-indigo-300/[0.16] bg-[#0D1326]/90 text-slate-200 hover:border-indigo-400/60 hover:bg-[#131C36] hover:text-white'
+              }`}
+            >
+              {workerStatus.connected ? (
+                <Radio className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Link2 className="h-3.5 w-3.5 text-sky-400" />
+              )}
+              {workerStatus.connected
+                ? `Colab: ${workerStatus.gpuName || 'Conectado'}`
+                : 'Conectar Google Colab'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setNewModalOpen(true)}
+              className="btn-indigo-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-indigo-400"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Novo Vídeo
+            </button>
+          </div>
+        </header>
+
+        <main className="relative z-10 flex-1 overflow-y-auto px-4 py-7 sm:px-8">
+          <div className="mx-auto max-w-6xl">
+            {loading ? (
+              <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+                <div className="space-y-6 xl:col-span-7">
+                  <div className="h-60 rounded-2xl studio-surface animate-pulse" />
+                  <div className="h-52 rounded-2xl studio-surface animate-pulse" />
+                </div>
+                <div className="h-96 rounded-2xl studio-surface animate-pulse xl:col-span-5" />
+              </div>
+            ) : error ? (
+              <div className="rounded-2xl border border-rose-500/35 studio-surface p-8 text-center">
+                <AlertCircle className="mx-auto h-7 w-7 text-rose-400" />
+                <h1 className="mt-3 font-display text-base font-semibold text-white">
+                  Erro ao carregar painel
+                </h1>
+                <p className="mt-1 text-sm text-slate-400">{error}</p>
+                <button
+                  type="button"
+                  onClick={handleRetryConnection}
+                  className="btn-indigo-glow mt-4 rounded-xl px-4 py-2 text-xs font-semibold text-white"
+                >
+                  Tentar novamente
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-6">
+                {/* Active Job Status Header (hidden on fresh draft screen) */}
+                {!isDraftJob && (
+                  <div className="flex flex-col gap-4 pb-1 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <div
+                        aria-hidden="true"
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-indigo-400/35 bg-gradient-to-br from-violet-500/25 via-indigo-500/20 to-sky-500/20 text-indigo-300 shadow-[0_0_24px_-4px_rgba(99,102,241,0.55)]"
+                      >
+                        <Sparkles className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h1 className="truncate font-display text-2xl sm:text-[28px] font-bold tracking-tight leading-tight text-white">
+                          {displayedJob.title}
+                        </h1>
+                        <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
+                          <span>
+                            {displayedJob.sourceFps} → {displayedJob.targetFps} fps ({displayedJob.multiplier}x)
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{displayedJob.engine}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{displayedJob.codec.toUpperCase()}</span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center shrink-0">
+                      <span className="inline-flex items-center gap-2 rounded-xl border border-indigo-300/[0.15] bg-[#0B1022]/90 px-3.5 py-2 text-xs font-semibold shadow-sm whitespace-nowrap">
+                        {displayedJob.status === 'running' && (
+                          <span className="inline-flex items-center gap-1.5 text-sky-300">
+                            <span className="h-2 w-2 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
+                            Processando ({displayedJob.progressPercent.toFixed(0)}%)
+                          </span>
+                        )}
+                        {displayedJob.status === 'completed' && (
+                          <span className="inline-flex items-center gap-1.5 text-emerald-400">
+                            <CheckCircle2 className="h-4 w-4" />
+                            {getStatusLabel(displayedJob.status)}
+                          </span>
+                        )}
+                        {displayedJob.status === 'waiting_colab' && (
+                          <span className="inline-flex items-center gap-1.5 text-amber-300">
+                            <Clock className="h-4 w-4" />
+                            {displayedJob.queuedForWorker ? 'Na fila do Colab' : getStatusLabel(displayedJob.status)}
+                          </span>
+                        )}
+                        {displayedJob.status === 'error' && (
+                          <span className="inline-flex items-center gap-1.5 text-rose-400">
+                            <AlertCircle className="h-4 w-4" />
+                            {getStatusLabel(displayedJob.status)}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                <SimplePipelineView
+                  job={displayedJob}
+                  isDraft={isDraftJob}
+                  workerStatus={workerStatus}
+                  onUploadSource={handleUploadSource}
+                  onCreateAndUpload={handleCreateAndUpload}
+                  onSaveConfig={handleSaveConfig}
+                  onQueueForWorker={handleQueueForWorker}
+                  onCancel={handleCancel}
+                  onSimulate={handleSimulate}
+                  onReset={handleReset}
+                  onOpenColabModal={() => setColabModalOpen(true)}
+                />
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+
+      <NewJobModal
+        open={newModalOpen}
+        onClose={() => setNewModalOpen(false)}
+        onCreate={handleCreateJob}
+      />
+
+      <ColabConnectModal
+        open={colabModalOpen}
+        onClose={() => setColabModalOpen(false)}
+        publicBaseUrl={publicBaseUrl}
+        knownBaseUrls={knownBaseUrls}
+        workerStatus={workerStatus}
+        workerToken={effectiveWorkerToken}
+        activeJob={activeJob}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthSuccess={handleAuthSuccess}
+      />
+    </div>
+  );
+}

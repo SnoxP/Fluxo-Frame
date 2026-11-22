@@ -1,0 +1,8 @@
+{
+  "name": "FluxoFrame — Interpolador de Vídeos via Google Colab",
+  "description": "Plataforma para configurar pipelines de interpolação de vídeo (RIFE / FILM), conectar ao Google Colab via webhook com progresso em tempo real e comparar resultados antes e depois.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
