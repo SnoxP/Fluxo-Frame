@@ -6,7 +6,6 @@ import {
   Home,
   Link2,
   Menu,
-  Plus,
   Radio,
   Sparkles,
 } from 'lucide-react';
@@ -626,15 +625,6 @@ export default function App() {
               {workerStatus.connected
                 ? `Colab: ${workerStatus.gpuName || 'Conectado'}`
                 : 'Conectar Google Colab'}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setNewModalOpen(true)}
-              className="btn-indigo-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-indigo-400"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Novo Vídeo
             </button>
           </div>
         </header>
