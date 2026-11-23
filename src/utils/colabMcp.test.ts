@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  ColabMcpClient,
+  isAiStudioOrPrivateUrl,
+  isReusableDeadlineOrTransientError,
+  normalizeRuntimeSpecs,
+  normalizeRuntimes,
+  parseMcpRpcResponse,
+  selectGpuSpecs,
+  translateColabErrorToPortuguese,
+} from './colabMcp.ts';
+
+test('parseMcpRpcResponse parses both JSON-RPC and SSE data payloads', () => {
+  const plain = parseMcpRpcResponse(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { structured_content: { ok: true } },
+    })
+  );
+  assert.deepEqual(plain.result, { structured_content: { ok: true } });
+
+  const sse = parseMcpRpcResponse(
+    [
+      'event: message',
+      'data: {"jsonrpc":"2.0","id":2,"result":{"structured_content":{"name":"runtimes/r1"}}}',
+      '',
+    ].join('\n')
+  );
+  assert.deepEqual(sse.result, { structured_content: { name: 'runtimes/r1' } });
+
+  assert.throws(
+    () =>
+      parseMcpRpcResponse(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          error: { code: -32000, message: 'FAILED_PRECONDITION' },
+        })
+      ),
+    /FAILED_PRECONDITION/
+  );
+});
+
+test('selectGpuSpecs prioritizes eligible T4/L4 GPUs and filters out CPU/ineligible specs', () => {
+  const specs = normalizeRuntimeSpecs([
+    { key: { variant: 'VARIANT_CPU', accelerator: 'NONE', shape: 'SHAPE_STANDARD' }, eligible: true },
+    { key: { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' }, eligible: false },
+    { key: { variant: 'VARIANT_GPU', accelerator: 'L4', shape: 'SHAPE_STANDARD' }, eligible: true },
+    { key: { variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_STANDARD' }, eligible: true },
+  ]);
+  const selected = selectGpuSpecs(specs);
+  assert.equal(selected.length, 2);
+  assert.equal(selected[0].accelerator, 'T4');
+  assert.equal(selected[1].accelerator, 'L4');
+});
+
+test('normalizeRuntimes extracts active runtime connection and hardware info', () => {
+  const runtimes = normalizeRuntimes([
+    {
+      name: 'runtimes/abc123',
+      runtimeSpec: { variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_STANDARD' },
+      state: 'RUNNING',
+      connectionInfo: { expireTime: '2026-11-23T18:00:00Z' },
+    },
+  ]);
+  assert.equal(runtimes.length, 1);
+  assert.equal(runtimes[0].name, 'runtimes/abc123');
+  assert.equal(runtimes[0].accelerator, 'T4');
+  assert.equal(runtimes[0].state, 'RUNNING');
+});
+
+test('ColabMcpClient sends required Bearer, X-Goog-User-Project, and Mcp-Session-Id headers', async () => {
+  const recorded: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const headers = (init?.headers || {}) as Record<string, string>;
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    recorded.push({ headers, body });
+
+    if (body.method === 'initialize') {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }), {
+        status: 200,
+        headers: { 'mcp-session-id': 'sess-xyz' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          structured_content: {
+            runtimeSpecs: [
+              { key: { variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_STANDARD' }, eligible: true },
+            ],
+          },
+        },
+      }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const client = new ColabMcpClient({
+    accessToken: 'ya29.test-token',
+    projectId: 'gen-lang-client-0530995029',
+    fetchFn: fakeFetch,
+  });
+
+  await client.initialize();
+  const specs = await client.listRuntimeSpecs();
+  assert.equal(specs.length, 1);
+  assert.equal(specs[0].accelerator, 'T4');
+
+  assert.equal(recorded[0].headers['Authorization'], 'Bearer ya29.test-token');
+  assert.equal(recorded[0].headers['X-Goog-User-Project'], 'gen-lang-client-0530995029');
+  assert.equal(recorded[2].headers['Mcp-Session-Id'], 'sess-xyz');
+});
+
+test('URL validation and error translation helpers behave safely', () => {
+  assert.equal(isAiStudioOrPrivateUrl('https://ais-dev-abc.us-west1.run.app'), true);
+  assert.equal(isAiStudioOrPrivateUrl('http://127.0.0.1:3000'), true);
+  assert.equal(isAiStudioOrPrivateUrl('https://fluxo-frame.onrender.com'), false);
+  assert.equal(isReusableDeadlineOrTransientError('DEADLINE_EXCEEDED waiting for kernel'), true);
+  assert.match(translateColabErrorToPortuguese('FAILED_PRECONDITION: no capacity'), /GPU T4/i);
+});

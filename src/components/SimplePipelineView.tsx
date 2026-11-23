@@ -24,11 +24,13 @@ import {
 import type {
   AudioMode,
   CreateJobPayload,
+  GoogleUserInfo,
   InterpolationEngine,
   OutputCodec,
   VideoJob,
   WorkerStatus,
 } from '../types/interpolation';
+import { GoogleSignInButton } from './GoogleSignInButton';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
@@ -50,6 +52,9 @@ interface SimplePipelineViewProps {
   job: VideoJob;
   isDraft?: boolean;
   workerStatus: WorkerStatus;
+  googleUser?: GoogleUserInfo | null;
+  colabBusy?: boolean;
+  onGoogleConnect?: () => Promise<void>;
   onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<void>;
   onCreateAndUpload?: (
     payload: CreateJobPayload,
@@ -107,6 +112,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   job,
   isDraft = false,
   workerStatus,
+  googleUser = null,
+  colabBusy = false,
+  onGoogleConnect,
   onUploadSource,
   onCreateAndUpload,
   onSaveConfig,
@@ -779,19 +787,45 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           {startErr && <p className="mt-3 text-xs font-medium text-rose-400">{startErr}</p>}
 
           {!workerStatus.connected && job.hasUploadedSource && job.status === 'waiting_colab' && (
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-indigo-300/[0.08] pt-3.5 text-xs text-slate-300">
-              <span>
-                {job.queuedForWorker
-                  ? 'Vídeo na fila. Abra o notebook Worker no Google Colab e dê Play para iniciar.'
-                  : 'Conecte seu Google Colab uma vez para processar este vídeo na GPU.'}
-              </span>
-              <button
-                type="button"
-                onClick={onOpenColabModal}
-                className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
-              >
-                Conectar Google Colab →
-              </button>
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.08] pt-3.5 text-xs text-slate-300">
+              {googleUser ? (
+                <>
+                  <span className="text-emerald-300">
+                    Google conectado ({googleUser.email}). Clique em <strong className="text-white">Interpolar no Colab</strong> para iniciar automaticamente na GPU.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onOpenColabModal}
+                    className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
+                  >
+                    Gerenciar Colab →
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span>
+                    {job.queuedForWorker
+                      ? 'Vídeo na fila. Abra o notebook Worker no Google Colab e dê Play para iniciar.'
+                      : 'Conecte sua conta Google para executar automaticamente no Colab, ou use o Worker manual.'}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {onGoogleConnect && (
+                      <GoogleSignInButton
+                        onClick={() => void onGoogleConnect()}
+                        disabled={colabBusy}
+                        label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={onOpenColabModal}
+                      className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
+                    >
+                      Conectar manualmente →
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 

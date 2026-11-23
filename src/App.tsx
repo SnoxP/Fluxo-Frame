@@ -9,13 +9,27 @@ import {
   Radio,
   Sparkles,
 } from 'lucide-react';
-import type { CreateJobPayload, UserAccount, VideoJob, WorkerStatus } from './types/interpolation';
+import type {
+  ColabInspectResult,
+  ColabRuntimeInfo,
+  CreateJobPayload,
+  GoogleUserInfo,
+  UserAccount,
+  VideoJob,
+  WorkerStatus,
+} from './types/interpolation';
 import {
   UPLOAD_CHUNK_BYTES,
   calculateTargetSpecs,
   getStatusLabel,
+  isAiStudioUrl,
   normalizeWorkerBaseUrls,
 } from './utils/interpolation';
+import {
+  googleColabSignIn,
+  googleColabSignOut,
+  initGoogleAuth,
+} from './utils/googleAuth';
 import { JobSidebar } from './components/JobSidebar';
 import { SimplePipelineView } from './components/SimplePipelineView';
 import { ColabConnectModal } from './components/ColabConnectModal';
@@ -66,6 +80,14 @@ export default function App() {
   const [guestSession, setGuestSession] = useState<{ token: string; workerToken: string } | null>(null);
   const [sessionRetryTick, setSessionRetryTick] = useState(0);
 
+  // Google Colab OAuth state (strictly in memory)
+  const [googleUser, setGoogleUser] = useState<GoogleUserInfo | null>(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
+  const [colabInspect, setColabInspect] = useState<ColabInspectResult | null>(null);
+  const [colabAuthBusy, setColabAuthBusy] = useState(false);
+  const [colabAuthError, setColabAuthError] = useState<string | null>(null);
+  const [extraColabUrls, setExtraColabUrls] = useState<string[]>([]);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -80,6 +102,35 @@ export default function App() {
   const authHeaders = useCallback((): Record<string, string> => {
     return activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {};
   }, [activeBearerToken]);
+
+  const colabHeaders = useCallback(
+    (tokenOverride?: string): Record<string, string> => {
+      const tokenToUse = tokenOverride ?? googleAccessToken;
+      const headers: Record<string, string> = {};
+      if (tokenToUse) {
+        headers.Authorization = `Bearer ${tokenToUse}`;
+      }
+      if (activeBearerToken) {
+        headers['X-App-Session'] = activeBearerToken;
+      }
+      return headers;
+    },
+    [activeBearerToken, googleAccessToken]
+  );
+
+  useEffect(() => {
+    return initGoogleAuth(
+      (gUser, gToken) => {
+        setGoogleUser(gUser);
+        setGoogleAccessToken(gToken);
+      },
+      () => {
+        setGoogleUser(null);
+        setGoogleAccessToken(null);
+        setColabInspect(null);
+      }
+    );
+  }, []);
 
   const loadInitialData = useCallback(async () => {
     try {
@@ -496,7 +547,135 @@ export default function App() {
     });
   };
 
+  const handleInspectColab = useCallback(
+    async (tokenOverride?: string) => {
+      const tokenToUse = tokenOverride ?? googleAccessToken;
+      if (!tokenToUse) return;
+      setColabAuthBusy(true);
+      setColabAuthError(null);
+      try {
+        const res = await fetch('/api/colab/inspect', {
+          method: 'POST',
+          headers: colabHeaders(tokenToUse),
+        });
+        const data = (await res.json().catch(() => ({}))) as ColabInspectResult & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'Não foi possível verificar sua conta Google Colab.');
+        }
+        setColabInspect(data);
+      } catch (err) {
+        setColabAuthError(
+          err instanceof Error ? err.message : 'Erro ao consultar GPUs do Google Colab.'
+        );
+      } finally {
+        setColabAuthBusy(false);
+      }
+    },
+    [colabHeaders, googleAccessToken]
+  );
+
+  const handleGoogleConnect = async () => {
+    setColabAuthBusy(true);
+    setColabAuthError(null);
+    try {
+      const { user: gUser, accessToken } = await googleColabSignIn();
+      setGoogleUser(gUser);
+      setGoogleAccessToken(accessToken);
+      await handleInspectColab(accessToken);
+    } catch (err) {
+      setColabAuthError(err instanceof Error ? err.message : 'Falha ao conectar conta Google.');
+    } finally {
+      setColabAuthBusy(false);
+    }
+  };
+
+  const handleGoogleDisconnect = async () => {
+    setColabAuthBusy(true);
+    setColabAuthError(null);
+    try {
+      await googleColabSignOut();
+      setGoogleUser(null);
+      setGoogleAccessToken(null);
+      setColabInspect(null);
+    } catch (err) {
+      setColabAuthError(err instanceof Error ? err.message : 'Falha ao desconectar conta Google.');
+    } finally {
+      setColabAuthBusy(false);
+    }
+  };
+
+  const handleProvisionColabRuntime = async () => {
+    if (!googleAccessToken) return;
+    setColabAuthBusy(true);
+    setColabAuthError(null);
+    try {
+      const res = await fetch('/api/colab/provision', {
+        method: 'POST',
+        headers: colabHeaders(),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        runtime?: ColabRuntimeInfo;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível ativar uma GPU no Google Colab.');
+      }
+      await handleInspectColab();
+    } catch (err) {
+      setColabAuthError(err instanceof Error ? err.message : 'Erro ao ativar GPU do Colab.');
+    } finally {
+      setColabAuthBusy(false);
+    }
+  };
+
+  const handleDeleteColabRuntime = async (runtimeName: string) => {
+    if (!googleAccessToken) return;
+    setColabAuthBusy(true);
+    setColabAuthError(null);
+    try {
+      const res = await fetch('/api/colab/runtime', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', ...colabHeaders() },
+        body: JSON.stringify({ runtimeName }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível encerrar o runtime do Google Colab.');
+      }
+      await handleInspectColab();
+    } catch (err) {
+      setColabAuthError(err instanceof Error ? err.message : 'Erro ao encerrar runtime.');
+    } finally {
+      setColabAuthBusy(false);
+    }
+  };
+
+  const handleAddExtraColabUrl = (url: string) => {
+    setExtraColabUrls((prev) => (prev.includes(url) ? prev : [...prev, url]));
+  };
+
   const handleQueueForWorker = async (jobId: string) => {
+    if (googleAccessToken && !workerStatus.connected) {
+      const customPublicUrl = extraColabUrls.find((u) => !isAiStudioUrl(u));
+      const res = await fetch('/api/colab/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...colabHeaders() },
+        body: JSON.stringify({
+          jobId,
+          ...(customPublicUrl ? { publicUrl: customPublicUrl } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(
+          errBody.error || 'Não foi possível iniciar o processamento automático no Google Colab.'
+        );
+      }
+      const updated = (await res.json()) as VideoJob;
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      return;
+    }
+
     const res = await fetch(`/api/jobs/${jobId}/queue`, {
       method: 'POST',
       headers: authHeaders(),
@@ -612,19 +791,23 @@ export default function App() {
               type="button"
               onClick={() => setColabModalOpen(true)}
               className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
-                workerStatus.connected
+                workerStatus.connected || googleUser
                   ? 'border-emerald-400/45 bg-emerald-950/45 text-emerald-300 shadow-[0_0_20px_-6px_rgba(16,185,129,0.55)] hover:border-emerald-300/70'
                   : 'border-indigo-300/[0.16] bg-[#0D1326]/90 text-slate-200 hover:border-indigo-400/60 hover:bg-[#131C36] hover:text-white'
               }`}
             >
-              {workerStatus.connected ? (
+              {workerStatus.connected || googleUser ? (
                 <Radio className="h-3.5 w-3.5 text-emerald-400" />
               ) : (
                 <Link2 className="h-3.5 w-3.5 text-sky-400" />
               )}
               {workerStatus.connected
                 ? `Colab: ${workerStatus.gpuName || 'Conectado'}`
-                : 'Conectar Google Colab'}
+                : colabInspect?.activeGpuRuntime
+                  ? `Colab Auto: ${colabInspect.activeGpuRuntime.accelerator || 'GPU'}`
+                  : googleUser
+                    ? `Colab Auto (${googleUser.name.split(' ')[0]})`
+                    : 'Conectar Google Colab'}
             </button>
           </div>
         </header>
@@ -717,6 +900,9 @@ export default function App() {
                   job={displayedJob}
                   isDraft={isDraftJob}
                   workerStatus={workerStatus}
+                  googleUser={googleUser}
+                  colabBusy={colabAuthBusy}
+                  onGoogleConnect={handleGoogleConnect}
                   onUploadSource={handleUploadSource}
                   onCreateAndUpload={handleCreateAndUpload}
                   onSaveConfig={handleSaveConfig}
@@ -743,9 +929,20 @@ export default function App() {
         onClose={() => setColabModalOpen(false)}
         publicBaseUrl={publicBaseUrl}
         knownBaseUrls={knownBaseUrls}
+        extraUrls={extraColabUrls}
+        onAddExtraUrl={handleAddExtraColabUrl}
         workerStatus={workerStatus}
         workerToken={effectiveWorkerToken}
         activeJob={activeJob}
+        googleUser={googleUser}
+        colabInspect={colabInspect}
+        colabBusy={colabAuthBusy}
+        colabError={colabAuthError}
+        onGoogleConnect={handleGoogleConnect}
+        onGoogleDisconnect={handleGoogleDisconnect}
+        onInspectColab={() => handleInspectColab()}
+        onProvisionRuntime={handleProvisionColabRuntime}
+        onDeleteRuntime={handleDeleteColabRuntime}
       />
 
       <AuthModal

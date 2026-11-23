@@ -1,0 +1,469 @@
+import type { ColabRuntimeInfo, ColabRuntimeSpec } from '../types/interpolation.ts';
+
+function generateHexSuffix(byteCount = 6): string {
+  const bytes = new Uint8Array(byteCount);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function generateUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${generateHexSuffix(4)}-${generateHexSuffix(2)}-${generateHexSuffix(2)}-${generateHexSuffix(2)}-${generateHexSuffix(6)}`;
+}
+
+export const COLAB_MCP_ENDPOINT = 'https://colaboratory.googleapis.com/mcp';
+export const COLAB_OAUTH_SCOPE = 'https://www.googleapis.com/auth/colaboratory';
+
+const GPU_PRIORITY = ['T4', 'L4', 'V100', 'P100', 'A100', 'H100', 'G2'];
+
+export interface McpToolCallResult {
+  content?: Array<{ type?: string; text?: string }>;
+  structured_content?: Record<string, unknown>;
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+export class ColabMcpError extends Error {
+  code?: number;
+  status?: number;
+
+  constructor(message: string, opts?: { code?: number; status?: number }) {
+    super(message);
+    this.name = 'ColabMcpError';
+    this.code = opts?.code;
+    this.status = opts?.status;
+  }
+}
+
+export function isAiStudioOrPrivateUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return true;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '0.0.0.0' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^ais-(?:dev|pre)-/.test(host)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function isReusableDeadlineOrTransientError(message: string): boolean {
+  const upper = message.toUpperCase();
+  return (
+    upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('TIMEOUT') ||
+    upper.includes('504') ||
+    upper.includes('503')
+  );
+}
+
+export function parseMcpRpcResponse(rawText: string): Record<string, unknown> {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new ColabMcpError('Resposta vazia do servidor Google Colab MCP.');
+  }
+
+  let parsed: Record<string, unknown> | null = null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const jsonVal = JSON.parse(trimmed) as Record<string, unknown> | Array<Record<string, unknown>>;
+    parsed = Array.isArray(jsonVal) ? jsonVal[jsonVal.length - 1] ?? null : jsonVal;
+  } else {
+    // Parse Streamable HTTP SSE ("event: message\ndata: {...}")
+    const dataPayloads: Array<Record<string, unknown>> = [];
+    let currentDataLines: string[] = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      if (line.startsWith('data:')) {
+        currentDataLines.push(line.slice(5).trimStart());
+      } else if (line.trim() === '' && currentDataLines.length > 0) {
+        const chunk = currentDataLines.join('\n').trim();
+        currentDataLines = [];
+        if (chunk && chunk !== '[DONE]') {
+          try {
+            dataPayloads.push(JSON.parse(chunk) as Record<string, unknown>);
+          } catch {
+            // Ignore non-JSON heartbeat lines
+          }
+        }
+      }
+    }
+    if (currentDataLines.length > 0) {
+      const chunk = currentDataLines.join('\n').trim();
+      if (chunk && chunk !== '[DONE]') {
+        try {
+          dataPayloads.push(JSON.parse(chunk) as Record<string, unknown>);
+        } catch {
+          // Ignore non-JSON trailing chunk
+        }
+      }
+    }
+    parsed = dataPayloads[dataPayloads.length - 1] ?? null;
+  }
+
+  if (!parsed) {
+    throw new ColabMcpError('Não foi possível interpretar a resposta JSON-RPC do Colab MCP.');
+  }
+
+  if (parsed.error && typeof parsed.error === 'object') {
+    const errObj = parsed.error as { code?: number; message?: string };
+    throw new ColabMcpError(errObj.message || 'Erro JSON-RPC no Google Colab MCP.', {
+      code: typeof errObj.code === 'number' ? errObj.code : undefined,
+    });
+  }
+
+  return parsed;
+}
+
+export function extractStructuredContent(result: unknown): Record<string, unknown> {
+  if (!result || typeof result !== 'object') return {};
+  const res = result as McpToolCallResult & Record<string, unknown>;
+  if (res.structured_content && typeof res.structured_content === 'object') {
+    return res.structured_content;
+  }
+  if (res.structuredContent && typeof res.structuredContent === 'object') {
+    return res.structuredContent;
+  }
+  if (Array.isArray(res.content)) {
+    for (const item of res.content) {
+      if (typeof item?.text === 'string' && item.text.trim().startsWith('{')) {
+        try {
+          return JSON.parse(item.text) as Record<string, unknown>;
+        } catch {
+          // Ignore non-JSON text
+        }
+      }
+    }
+  }
+  return res;
+}
+
+export function extractTextContent(result: unknown): string {
+  if (!result || typeof result !== 'object') return '';
+  const res = result as McpToolCallResult;
+  if (!Array.isArray(res.content)) return '';
+  return res.content
+    .map((item) => (typeof item?.text === 'string' ? item.text : ''))
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+}
+
+export function normalizeRuntimeSpecs(rawSpecs: unknown): ColabRuntimeSpec[] {
+  if (!Array.isArray(rawSpecs)) return [];
+  const specs: ColabRuntimeSpec[] = [];
+  for (const item of rawSpecs) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const key = (obj.key && typeof obj.key === 'object' ? obj.key : obj) as Record<string, unknown>;
+    const variant = String(key.variant || '');
+    const accelerator = String(key.accelerator || 'NONE');
+    const shape = String(key.shape || 'SHAPE_STANDARD');
+    const eligible = obj.eligible !== false;
+    if (!variant) continue;
+    specs.push({ variant, accelerator, shape, eligible });
+  }
+  return specs;
+}
+
+export function normalizeRuntimes(rawRuntimes: unknown): ColabRuntimeInfo[] {
+  if (!Array.isArray(rawRuntimes)) return [];
+  const list: ColabRuntimeInfo[] = [];
+  for (const item of rawRuntimes) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const spec = (obj.runtimeSpec && typeof obj.runtimeSpec === 'object'
+      ? obj.runtimeSpec
+      : obj) as Record<string, unknown>;
+    const conn = (obj.connectionInfo && typeof obj.connectionInfo === 'object'
+      ? obj.connectionInfo
+      : null) as Record<string, unknown> | null;
+    const name = String(obj.name || '');
+    if (!name) continue;
+    list.push({
+      name,
+      variant: String(spec.variant || ''),
+      accelerator: String(spec.accelerator || 'NONE'),
+      shape: String(spec.shape || 'SHAPE_STANDARD'),
+      state: typeof obj.state === 'string' ? obj.state : undefined,
+      expireTime: typeof conn?.expireTime === 'string' ? conn.expireTime : undefined,
+    });
+  }
+  return list;
+}
+
+export function selectGpuSpecs(specs: ColabRuntimeSpec[]): ColabRuntimeSpec[] {
+  const gpuSpecs = specs.filter(
+    (s) =>
+      s.eligible &&
+      (s.variant.toUpperCase().includes('GPU') ||
+        (s.accelerator && s.accelerator.toUpperCase() !== 'NONE'))
+  );
+  return gpuSpecs.sort((a, b) => {
+    const ia = GPU_PRIORITY.indexOf(a.accelerator.toUpperCase());
+    const ib = GPU_PRIORITY.indexOf(b.accelerator.toUpperCase());
+    const pa = ia === -1 ? 99 : ia;
+    const pb = ib === -1 ? 99 : ib;
+    if (pa !== pb) return pa - pb;
+    const shapeA = a.shape.includes('STANDARD') ? 0 : 1;
+    const shapeB = b.shape.includes('STANDARD') ? 0 : 1;
+    return shapeA - shapeB;
+  });
+}
+
+export function translateColabErrorToPortuguese(rawMessage: string): string {
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes('401') || lower.includes('unauthenticated') || lower.includes('invalid authentication')) {
+    return 'Token Google expirado ou inválido. Reconecte sua conta Google em "Conectar Google Colab".';
+  }
+  if (lower.includes('quota project') || lower.includes('x-goog-user-project')) {
+    return 'Projeto de cota do Google Cloud não autorizado ou API Colaboratory não habilitada.';
+  }
+  if (lower.includes('failed_precondition') || lower.includes('capacity') || lower.includes('resource_exhausted')) {
+    return 'O Google Colab está sem GPU T4 livre nesta conta/região no momento. Tente novamente em instantes ou use o Worker Manual.';
+  }
+  if (lower.includes('permission_denied') || lower.includes('403') || lower.includes('insufficient')) {
+    return 'Sua conta Google não autorizou o acesso ao Google Colab ou o escopo Colaboratory ainda precisa ser aprovado.';
+  }
+  return rawMessage;
+}
+
+export async function verifyGoogleOAuthToken(
+  accessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ email?: string; sub?: string; scopes: string[] }> {
+  const token = accessToken.trim();
+  if (!token) {
+    throw new ColabMcpError('Token OAuth do Google ausente.', { status: 401 });
+  }
+
+  const res = await fetchFn('https://oauth2.googleapis.com/tokeninfo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ access_token: token }),
+  });
+
+  if (!res.ok) {
+    throw new ColabMcpError('Sessão Google expirada ou inválida. Conecte sua conta Google novamente.', {
+      status: 401,
+    });
+  }
+
+  const info = (await res.json()) as {
+    email?: string;
+    sub?: string;
+    scope?: string;
+    expires_in?: string;
+  };
+  const scopes = typeof info.scope === 'string' ? info.scope.split(/\s+/).filter(Boolean) : [];
+  if (scopes.length > 0 && !scopes.some((s) => s.includes('colaboratory'))) {
+    throw new ColabMcpError(
+      'Permissão do Google Colab não concedida. Reconecte com o Google e marque a permissão do Colab.',
+      { status: 403 }
+    );
+  }
+  return { email: info.email, sub: info.sub, scopes };
+}
+
+export class ColabMcpClient {
+  private readonly accessToken: string;
+  private readonly projectId: string;
+  private readonly fetchFn: typeof fetch;
+  private sessionId: string | null = null;
+  private rpcId = 0;
+
+  constructor(opts: { accessToken: string; projectId: string; fetchFn?: typeof fetch }) {
+    this.accessToken = opts.accessToken.trim();
+    this.projectId = opts.projectId.trim();
+    this.fetchFn = opts.fetchFn || fetch;
+    if (!this.accessToken) {
+      throw new ColabMcpError('Token OAuth do Google ausente.', { status: 401 });
+    }
+    if (!this.projectId) {
+      throw new ColabMcpError('ID do projeto Google Cloud ausente.', { status: 500 });
+    }
+  }
+
+  private async postRpc(
+    method: string,
+    params?: Record<string, unknown>,
+    isNotification = false
+  ): Promise<Record<string, unknown>> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${this.accessToken}`,
+      'X-Goog-User-Project': this.projectId,
+    };
+    if (this.sessionId) {
+      headers['Mcp-Session-Id'] = this.sessionId;
+    }
+
+    const body: Record<string, unknown> = {
+      jsonrpc: '2.0',
+      method,
+    };
+    if (params !== undefined) {
+      body.params = params;
+    }
+    if (!isNotification) {
+      this.rpcId += 1;
+      body.id = this.rpcId;
+    }
+
+    const res = await this.fetchFn(COLAB_MCP_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+
+    const respSessionId = res.headers.get('mcp-session-id') || res.headers.get('Mcp-Session-Id');
+    if (respSessionId) {
+      this.sessionId = respSessionId;
+    }
+
+    if (isNotification && (res.status === 202 || res.status === 204 || res.ok)) {
+      return {};
+    }
+
+    const rawText = await res.text();
+    if (!res.ok) {
+      let detail = rawText.slice(0, 400);
+      try {
+        const errJson = parseMcpRpcResponse(rawText);
+        detail = String(errJson.message || detail);
+      } catch (e) {
+        if (e instanceof ColabMcpError) detail = e.message;
+      }
+      throw new ColabMcpError(
+        translateColabErrorToPortuguese(`HTTP ${res.status}: ${detail}`),
+        { status: res.status }
+      );
+    }
+
+    const parsed = parseMcpRpcResponse(rawText);
+    const result = (parsed.result as Record<string, unknown> | undefined) ?? parsed;
+    if (result && typeof result === 'object' && (result as McpToolCallResult).isError) {
+      const msg = extractTextContent(result) || 'Erro retornado pela ferramenta do Google Colab.';
+      throw new ColabMcpError(translateColabErrorToPortuguese(msg));
+    }
+    return result;
+  }
+
+  async initialize(): Promise<void> {
+    await this.postRpc('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: {
+        name: 'FluxoFrame',
+        version: '1.0.0',
+      },
+    });
+    await this.postRpc('notifications/initialized', {}, true).catch(() => ({}));
+  }
+
+  async callTool(name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const result = await this.postRpc('tools/call', {
+      name,
+      arguments: args,
+    });
+    return extractStructuredContent(result);
+  }
+
+  async listRuntimeSpecs(): Promise<ColabRuntimeSpec[]> {
+    const data = await this.callTool('list_runtime_specs', {});
+    return normalizeRuntimeSpecs(data.runtimeSpecs ?? data.specs ?? []);
+  }
+
+  async listRuntimes(): Promise<ColabRuntimeInfo[]> {
+    const data = await this.callTool('list_runtimes', {});
+    return normalizeRuntimes(data.runtimes ?? []);
+  }
+
+  async getRuntime(name: string): Promise<ColabRuntimeInfo | null> {
+    const data = await this.callTool('get_runtime', { name });
+    const list = normalizeRuntimes([data]);
+    return list[0] ?? null;
+  }
+
+  async createRuntime(spec: Pick<ColabRuntimeSpec, 'variant' | 'accelerator' | 'shape'>): Promise<ColabRuntimeInfo> {
+    const requestId = generateUuid();
+    const runtimeId = `fluxo-${generateHexSuffix(6)}`;
+    const data = await this.callTool('create_runtime', {
+      requestId,
+      runtimeId,
+      runtime: {
+        runtimeSpec: {
+          variant: spec.variant,
+          accelerator: spec.accelerator,
+          shape: spec.shape,
+        },
+      },
+    });
+    const normalized = normalizeRuntimes([data])[0];
+    if (!normalized) {
+      throw new ColabMcpError('O Colab criou o runtime mas não retornou identificador válido.');
+    }
+    return normalized;
+  }
+
+  async createSession(runtimeName: string): Promise<string> {
+    const sessionId = `sess-${generateHexSuffix(6)}`;
+    const data = await this.callTool('create_session', {
+      parent: runtimeName,
+      sessionId,
+    });
+    const sessionName = typeof data.name === 'string' ? data.name : `${runtimeName}/sessions/${sessionId}`;
+    return sessionName;
+  }
+
+  async executeCode(opts: {
+    session: string;
+    code: string;
+    executionId: string;
+  }): Promise<{
+    stdout: string;
+    stderr: string;
+    executionError: string | null;
+  }> {
+    const data = await this.callTool('execute_code', {
+      session: opts.session,
+      code: opts.code,
+      executionId: opts.executionId,
+    });
+    const stdout = typeof data.stdout === 'string' ? data.stdout : '';
+    const stderr = typeof data.stderr === 'string' ? data.stderr : '';
+    const rawErr = data.executionError;
+    let executionError: string | null = null;
+    if (typeof rawErr === 'string' && rawErr.trim()) {
+      executionError = rawErr;
+    } else if (rawErr && typeof rawErr === 'object') {
+      const eObj = rawErr as { ename?: string; evalue?: string; message?: string };
+      executionError =
+        eObj.message ||
+        [eObj.ename, eObj.evalue].filter(Boolean).join(': ') ||
+        JSON.stringify(rawErr);
+    }
+    return { stdout, stderr, executionError };
+  }
+
+  async deleteRuntime(name: string): Promise<void> {
+    await this.callTool('delete_runtime', { name });
+  }
+}

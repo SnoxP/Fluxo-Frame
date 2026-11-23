@@ -4,6 +4,8 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import type {
+  ColabInspectResult,
+  ColabRuntimeInfo,
   CreateJobPayload,
   LogEntry,
   PipelineStage,
@@ -13,13 +15,40 @@ import type {
   WorkerStatus,
 } from './src/types/interpolation.ts';
 import {
+  DEFAULT_PRODUCTION_URL,
   buildColabNotebook,
+  buildColabSnippet,
   buildColabWorkerNotebook,
   calculateTargetSpecs,
   getOutputExtensionForCodec,
   normalizeWorkerBaseUrls,
 } from './src/utils/interpolation.ts';
+import {
+  ColabMcpClient,
+  ColabMcpError,
+  isAiStudioOrPrivateUrl,
+  isReusableDeadlineOrTransientError,
+  selectGpuSpecs,
+  translateColabErrorToPortuguese,
+  verifyGoogleOAuthToken,
+} from './src/utils/colabMcp.ts';
 
+function loadGoogleCloudProjectId(): string {
+  const envProject = process.env.GOOGLE_CLOUD_PROJECT?.trim();
+  if (envProject) return envProject;
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
+      if (parsed.projectId) return parsed.projectId;
+    }
+  } catch {
+    // Ignore read errors
+  }
+  return 'gen-lang-client-0530995029';
+}
+
+const GOOGLE_CLOUD_PROJECT_ID = loadGoogleCloudProjectId();
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
@@ -179,6 +208,17 @@ interface WorkerStateEntry {
 // Connected Colab persistent worker states keyed by ownerId
 const workerStates = new Map<string, WorkerStateEntry>();
 
+interface GoogleColabRuntimeEntry {
+  runtimeName: string;
+  gpuName: string | null;
+  sessionName?: string;
+  runningJobId?: string;
+  updatedAtMs: number;
+}
+
+// Active automated Google Colab MCP runtimes keyed by ownerId (held strictly in memory)
+const googleColabRuntimes = new Map<string, GoogleColabRuntimeEntry>();
+
 // Recently canceled job IDs so in-flight Colab workers abort and cannot resurrect canceled runs
 const canceledJobIds = new Set<string>();
 
@@ -221,10 +261,24 @@ interface SessionIdentity {
   isGuest: boolean;
 }
 
-function getSessionIdentity(req: Request): SessionIdentity | null {
+function extractGoogleBearerToken(req: Request): string {
   const authHeader = req.header('authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return '';
+  return authHeader.slice(7).trim();
+}
+
+function getSessionIdentity(req: Request): SessionIdentity | null {
+  const appSessionHeader = req.header('x-app-session');
+  const authHeader = req.header('authorization');
+  let token: string | null = null;
+  if (appSessionHeader && appSessionHeader.trim()) {
+    token = appSessionHeader.startsWith('Bearer ')
+      ? appSessionHeader.slice(7).trim()
+      : appSessionHeader.trim();
+  } else if (authHeader && authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  }
+  if (!token) return null;
   const payload = verifyToken(token, 'session');
   if (!payload) return null;
   if (payload.sub.startsWith('guest_')) {
@@ -989,6 +1043,408 @@ async function startServer() {
     saveJobs(jobs);
     broadcastSse(ownerId, 'job_updated', claimed);
     return res.json({ job: claimed, workerStatus: status });
+  });
+
+  const pickActiveGpuRuntime = (runtimes: ColabRuntimeInfo[]): ColabRuntimeInfo | null => {
+    return (
+      runtimes.find(
+        (r) =>
+          ((r.accelerator && r.accelerator.toUpperCase() !== 'NONE') ||
+            r.variant.toUpperCase().includes('GPU')) &&
+          r.state !== 'ERROR' &&
+          r.state !== 'DELETING'
+      ) || null
+    );
+  };
+
+  const formatRuntimeGpuLabel = (rt: ColabRuntimeInfo | null): string => {
+    if (!rt) return 'GPU Colab';
+    const acc = rt.accelerator && rt.accelerator.toUpperCase() !== 'NONE' ? rt.accelerator : '';
+    return acc ? `Google Colab (${acc})` : 'Google Colab GPU';
+  };
+
+  const provisionGpuRuntime = async (
+    client: ColabMcpClient
+  ): Promise<{ runtime: ColabRuntimeInfo; reused: boolean }> => {
+    const existingRuntimes = await client.listRuntimes();
+    const active = pickActiveGpuRuntime(existingRuntimes);
+    if (active) {
+      return { runtime: active, reused: true };
+    }
+    const specs = await client.listRuntimeSpecs();
+    const gpuSpecs = selectGpuSpecs(specs);
+    if (gpuSpecs.length === 0) {
+      throw new ColabMcpError(
+        'Nenhuma GPU elegível disponível nesta conta Google no momento. Tente novamente ou use o Worker Manual.',
+        { status: 400 }
+      );
+    }
+    let lastError: unknown = null;
+    for (const spec of gpuSpecs.slice(0, 3)) {
+      try {
+        const created = await client.createRuntime(spec);
+        return { runtime: created, reused: false };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (lastError instanceof Error) {
+      throw lastError;
+    }
+    throw new ColabMcpError('Não foi possível alocar uma GPU no Google Colab.', { status: 503 });
+  };
+
+  const runAutoColabPipeline = async (opts: {
+    ownerId: string;
+    jobId: string;
+    googleToken: string;
+    resolvedApiBase: string;
+  }) => {
+    const { ownerId, jobId, googleToken, resolvedApiBase } = opts;
+    const isJobStillActive = (): VideoJob | null => {
+      if (canceledJobIds.has(jobId)) return null;
+      const current = jobs.find((j) => j.id === jobId);
+      if (!current) return null;
+      if (current.status === 'completed' || current.status === 'waiting_colab') return null;
+      return current;
+    };
+
+    const updateJobState = (patch: ProgressWebhookPayload) => {
+      const idx = jobs.findIndex((j) => j.id === jobId);
+      if (idx === -1) return;
+      const updated = applyProgressUpdate(jobs[idx], patch);
+      jobs[idx] = updated;
+      saveJobs(jobs);
+      broadcastSse(ownerId, 'job_updated', updated);
+    };
+
+    try {
+      const client = new ColabMcpClient({
+        accessToken: googleToken,
+        projectId: GOOGLE_CLOUD_PROJECT_ID,
+      });
+      await client.initialize();
+      if (!isJobStillActive()) return;
+
+      const { runtime, reused } = await provisionGpuRuntime(client);
+      if (!isJobStillActive()) return;
+
+      const gpuLabel = formatRuntimeGpuLabel(runtime);
+      const nowIso = new Date().toISOString();
+      workerStates.set(ownerId, {
+        lastSeenMs: Date.now(),
+        lastSeenAt: nowIso,
+        gpuName: gpuLabel,
+        vramTotalMb: null,
+      });
+      broadcastSse(ownerId, 'worker_status', getWorkerStatus(ownerId));
+
+      updateJobState({
+        status: 'running',
+        stage: 'connecting_gpu',
+        progressPercent: 5,
+        gpuName: gpuLabel,
+        logMessage: reused
+          ? `Runtime ativo reutilizado (${gpuLabel}). Criando sessão de execução...`
+          : `Nova GPU provisionada (${gpuLabel}). Iniciando sessão Python no Colab...`,
+        logLevel: 'info',
+      });
+
+      const sessionName = await client.createSession(runtime.name);
+      googleColabRuntimes.set(ownerId, {
+        runtimeName: runtime.name,
+        gpuName: gpuLabel,
+        sessionName,
+        runningJobId: jobId,
+        updatedAtMs: Date.now(),
+      });
+
+      const latestJob = isJobStillActive();
+      if (!latestJob) return;
+
+      const pythonCode = buildColabSnippet(latestJob, resolvedApiBase);
+      const executionId = crypto.randomUUID();
+      updateJobState({
+        status: 'running',
+        stage: 'connecting_gpu',
+        progressPercent: 8,
+        logMessage: `Sessão Colab pronta. Executando pipeline RIFE automaticamente (servidor: ${resolvedApiBase})...`,
+        logLevel: 'info',
+      });
+
+      let attempt = 0;
+      let execRes: { stdout: string; stderr: string; executionError: string | null } | null = null;
+      while (attempt < 12) {
+        const current = isJobStillActive();
+        if (!current) return;
+        workerStates.set(ownerId, {
+          lastSeenMs: Date.now(),
+          lastSeenAt: new Date().toISOString(),
+          gpuName: gpuLabel,
+          vramTotalMb: workerStates.get(ownerId)?.vramTotalMb ?? null,
+        });
+        try {
+          execRes = await client.executeCode({
+            session: sessionName,
+            code: pythonCode,
+            executionId,
+          });
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isReusableDeadlineOrTransientError(msg) && isJobStillActive()) {
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, 1200));
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const finalCheck = jobs.find((j) => j.id === jobId);
+      if (!finalCheck || canceledJobIds.has(jobId) || finalCheck.status === 'completed') {
+        return;
+      }
+
+      if (execRes?.executionError) {
+        const translated = translateColabErrorToPortuguese(execRes.executionError);
+        updateJobState({
+          status: 'error',
+          errorMessage: translated,
+          logMessage: `Erro durante execução no Colab: ${translated}`,
+          logLevel: 'error',
+        });
+        return;
+      }
+
+      updateJobState({
+        status: 'error',
+        errorMessage:
+          'A execução no Google Colab terminou sem enviar o vídeo final ao servidor. Verifique se a URL pública do site está acessível.',
+        logMessage:
+          'Execução finalizada sem upload de resultado. Confirme que o Colab consegue alcançar a URL pública do FluxoFrame.',
+        logLevel: 'error',
+      });
+    } catch (err) {
+      if (canceledJobIds.has(jobId)) return;
+      const current = jobs.find((j) => j.id === jobId);
+      if (!current || current.status === 'completed' || current.status === 'waiting_colab') return;
+      const rawMsg = err instanceof Error ? err.message : 'Falha ao executar no Google Colab.';
+      const friendlyMsg = translateColabErrorToPortuguese(rawMsg);
+      updateJobState({
+        status: 'error',
+        errorMessage: friendlyMsg,
+        logMessage: `Falha automática no Google Colab: ${friendlyMsg}`,
+        logLevel: 'error',
+      });
+    } finally {
+      const prevEntry = googleColabRuntimes.get(ownerId);
+      if (prevEntry && prevEntry.runningJobId === jobId) {
+        googleColabRuntimes.set(ownerId, {
+          ...prevEntry,
+          runningJobId: undefined,
+          updatedAtMs: Date.now(),
+        });
+      }
+    }
+  };
+
+  // Automatic Google Colab MCP integration routes
+  app.post('/api/colab/inspect', async (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Sessão do aplicativo não inicializada.' });
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    try {
+      await verifyGoogleOAuthToken(googleToken);
+      const client = new ColabMcpClient({
+        accessToken: googleToken,
+        projectId: GOOGLE_CLOUD_PROJECT_ID,
+      });
+      await client.initialize();
+      const [runtimes, runtimeSpecs] = await Promise.all([
+        client.listRuntimes(),
+        client.listRuntimeSpecs(),
+      ]);
+      const eligibleGpus = selectGpuSpecs(runtimeSpecs);
+      const activeGpuRuntime = pickActiveGpuRuntime(runtimes);
+      if (activeGpuRuntime) {
+        googleColabRuntimes.set(ownerId, {
+          runtimeName: activeGpuRuntime.name,
+          gpuName: formatRuntimeGpuLabel(activeGpuRuntime),
+          updatedAtMs: Date.now(),
+        });
+      } else {
+        googleColabRuntimes.delete(ownerId);
+      }
+      const result: ColabInspectResult = {
+        connected: true,
+        projectId: GOOGLE_CLOUD_PROJECT_ID,
+        runtimeSpecs,
+        runtimes,
+        eligibleGpus,
+        activeGpuRuntime,
+      };
+      return res.json(result);
+    } catch (err) {
+      const status = err instanceof ColabMcpError && err.status ? err.status : 500;
+      const message =
+        err instanceof Error
+          ? translateColabErrorToPortuguese(err.message)
+          : 'Erro ao consultar Google Colab.';
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/colab/provision', async (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Sessão do aplicativo não inicializada.' });
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    try {
+      await verifyGoogleOAuthToken(googleToken);
+      const client = new ColabMcpClient({
+        accessToken: googleToken,
+        projectId: GOOGLE_CLOUD_PROJECT_ID,
+      });
+      await client.initialize();
+      const { runtime, reused } = await provisionGpuRuntime(client);
+      const gpuLabel = formatRuntimeGpuLabel(runtime);
+      googleColabRuntimes.set(ownerId, {
+        runtimeName: runtime.name,
+        gpuName: gpuLabel,
+        updatedAtMs: Date.now(),
+      });
+      return res.json({ runtime, reused });
+    } catch (err) {
+      const status = err instanceof ColabMcpError && err.status ? err.status : 500;
+      const message =
+        err instanceof Error
+          ? translateColabErrorToPortuguese(err.message)
+          : 'Erro ao alocar GPU no Google Colab.';
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.delete('/api/colab/runtime', async (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Sessão do aplicativo não inicializada.' });
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    const body = (req.body || {}) as { runtimeName?: string };
+    const requestedName =
+      typeof body.runtimeName === 'string' && body.runtimeName.trim()
+        ? body.runtimeName.trim()
+        : googleColabRuntimes.get(ownerId)?.runtimeName || '';
+    if (!requestedName) {
+      return res.status(400).json({ error: 'Informe o identificador do runtime para encerrar.' });
+    }
+    try {
+      await verifyGoogleOAuthToken(googleToken);
+      const client = new ColabMcpClient({
+        accessToken: googleToken,
+        projectId: GOOGLE_CLOUD_PROJECT_ID,
+      });
+      await client.initialize();
+      await client.deleteRuntime(requestedName);
+      googleColabRuntimes.delete(ownerId);
+      workerStates.delete(ownerId);
+      broadcastSse(ownerId, 'worker_status', getWorkerStatus(ownerId));
+      return res.json({ deleted: true, runtimeName: requestedName });
+    } catch (err) {
+      const status = err instanceof ColabMcpError && err.status ? err.status : 500;
+      const message =
+        err instanceof Error
+          ? translateColabErrorToPortuguese(err.message)
+          : 'Erro ao encerrar runtime do Google Colab.';
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/colab/run', async (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Sessão do aplicativo não inicializada.' });
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    const body = (req.body || {}) as { jobId?: string; publicUrl?: string };
+    const jobId = typeof body.jobId === 'string' ? body.jobId.trim() : '';
+    if (!isValidJobId(jobId)) {
+      return res.status(400).json({ error: 'ID da tarefa inválido.' });
+    }
+    const idx = jobs.findIndex((j) => j.id === jobId);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    }
+    const job = jobs[idx];
+    if (!canAccessJob(req, job)) {
+      return res.status(403).json({ error: 'Acesso negado.' });
+    }
+    if (!job.hasUploadedSource) {
+      return res.status(400).json({ error: 'Envie o arquivo de vídeo antes de iniciar no Google Colab.' });
+    }
+    if (job.status === 'running') {
+      return res.status(409).json({ error: 'Esta tarefa já está em execução.' });
+    }
+
+    try {
+      await verifyGoogleOAuthToken(googleToken);
+    } catch (err) {
+      const status = err instanceof ColabMcpError && err.status ? err.status : 401;
+      const message =
+        err instanceof Error
+          ? translateColabErrorToPortuguese(err.message)
+          : 'Sessão Google inválida.';
+      return res.status(status).json({ error: message });
+    }
+
+    const customPublicUrl = typeof body.publicUrl === 'string' ? body.publicUrl.trim().replace(/\/+$/, '') : '';
+    const serverPublicBase = resolvePublicBaseUrl(req);
+    const resolvedApiBase =
+      customPublicUrl && !isAiStudioOrPrivateUrl(customPublicUrl)
+        ? customPublicUrl
+        : isAiStudioOrPrivateUrl(serverPublicBase)
+          ? DEFAULT_PRODUCTION_URL
+          : serverPublicBase;
+
+    stopSimulation(job.id);
+    canceledJobIds.delete(job.id);
+    const now = new Date().toISOString();
+    const updated: VideoJob = {
+      ...job,
+      queuedForWorker: false,
+      status: 'running',
+      stage: 'connecting_gpu',
+      progressPercent: 2,
+      currentFrame: 0,
+      processingFps: 0,
+      etaSeconds: null,
+      errorMessage: undefined,
+      updatedAt: now,
+      logs: [
+        ...job.logs.slice(-119),
+        createLog(
+          'info',
+          `[${job.title} · ${job.fileName}] Conectando automaticamente à sua conta Google Colab via MCP...`,
+          now
+        ),
+      ],
+    };
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(ownerId, 'job_updated', updated);
+
+    void runAutoColabPipeline({
+      ownerId,
+      jobId: job.id,
+      googleToken,
+      resolvedApiBase,
+    });
+
+    return res.status(202).json(updated);
   });
 
   app.get('/api/events', (req: Request, res: Response) => {

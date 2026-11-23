@@ -1,22 +1,57 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, Download, ExternalLink, Globe, Plus, Radio, X } from 'lucide-react';
-import type { VideoJob, WorkerStatus } from '../types/interpolation';
 import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Download,
+  ExternalLink,
+  Globe,
+  LogOut,
+  Plus,
+  Radio,
+  RefreshCw,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import type {
+  ColabInspectResult,
+  GoogleUserInfo,
+  VideoJob,
+  WorkerStatus,
+} from '../types/interpolation';
+import {
+  DEFAULT_PRODUCTION_URL,
   buildColabNotebook,
   buildColabSnippet,
   buildColabWorkerNotebook,
   buildColabWorkerSnippet,
+  isAiStudioUrl,
   normalizeWorkerBaseUrls,
 } from '../utils/interpolation';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface ColabConnectModalProps {
   open: boolean;
   onClose: () => void;
   publicBaseUrl: string;
   knownBaseUrls?: string[];
+  extraUrls: string[];
+  onAddExtraUrl: (url: string) => void;
   workerStatus: WorkerStatus;
   workerToken: string;
   activeJob: VideoJob | null;
+  googleUser: GoogleUserInfo | null;
+  colabInspect: ColabInspectResult | null;
+  colabBusy: boolean;
+  colabError: string | null;
+  onGoogleConnect: () => Promise<void>;
+  onGoogleDisconnect: () => Promise<void>;
+  onInspectColab: () => Promise<void>;
+  onProvisionRuntime: () => Promise<void>;
+  onDeleteRuntime: (runtimeName: string) => Promise<void>;
 }
 
 export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
@@ -24,29 +59,47 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   onClose,
   publicBaseUrl,
   knownBaseUrls = [],
+  extraUrls,
+  onAddExtraUrl,
   workerStatus,
   workerToken,
   activeJob,
+  googleUser,
+  colabInspect,
+  colabBusy,
+  colabError,
+  onGoogleConnect,
+  onGoogleDisconnect,
+  onInspectColab,
+  onProvisionRuntime,
+  onDeleteRuntime,
 }) => {
-  const [mode, setMode] = useState<'worker' | 'single'>('worker');
+  const [connectionTab, setConnectionTab] = useState<'auto' | 'manual'>('auto');
+  const [manualMode, setManualMode] = useState<'worker' | 'single'>('worker');
   const [copied, setCopied] = useState(false);
   const [customUrlInput, setCustomUrlInput] = useState('');
-  const [extraUrls, setExtraUrls] = useState<string[]>([]);
+  const [confirmDeleteRuntime, setConfirmDeleteRuntime] = useState<string | null>(null);
 
   const combinedUrls = useMemo(
     () => normalizeWorkerBaseUrls(publicBaseUrl, [...knownBaseUrls, ...extraUrls]),
     [publicBaseUrl, knownBaseUrls, extraUrls]
   );
 
+  const effectiveAutoTargetUrl = useMemo(() => {
+    const customPublic = extraUrls.find((u) => !isAiStudioUrl(u));
+    if (customPublic) return customPublic;
+    return isAiStudioUrl(publicBaseUrl) ? DEFAULT_PRODUCTION_URL : publicBaseUrl;
+  }, [extraUrls, publicBaseUrl]);
+
   if (!open) return null;
 
   const code =
-    mode === 'worker' || !activeJob
+    manualMode === 'worker' || !activeJob
       ? buildColabWorkerSnippet(publicBaseUrl, workerToken, combinedUrls)
       : buildColabSnippet(activeJob, publicBaseUrl);
 
   const notebookDownloadName =
-    mode === 'worker' || !activeJob
+    manualMode === 'worker' || !activeJob
       ? 'FluxoFrame_Worker_Colab.ipynb'
       : `FluxoFrame_${activeJob.id}.ipynb`;
 
@@ -54,13 +107,13 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
     e.preventDefault();
     const cleaned = customUrlInput.trim().replace(/\/+$/, '');
     if (!/^https?:\/\/[^\s"']+$/i.test(cleaned)) return;
-    setExtraUrls((prev) => (prev.includes(cleaned) ? prev : [...prev, cleaned]));
+    onAddExtraUrl(cleaned);
     setCustomUrlInput('');
   };
 
   const handleDownloadNotebook = () => {
     const content =
-      mode === 'worker' || !activeJob
+      manualMode === 'worker' || !activeJob
         ? buildColabWorkerNotebook(publicBaseUrl, workerToken, combinedUrls)
         : buildColabNotebook(activeJob, publicBaseUrl);
     const blob = new Blob([content], { type: 'application/x-ipynb+json;charset=utf-8' });
@@ -84,6 +137,9 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
     }
   };
 
+  const activeRuntime = colabInspect?.activeGpuRuntime ?? null;
+  const headerConnected = workerStatus.connected || Boolean(googleUser);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
@@ -99,13 +155,17 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
             </h2>
             <span
               className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                workerStatus.connected ? 'text-emerald-400' : 'text-slate-400'
+                headerConnected ? 'text-emerald-400' : 'text-slate-400'
               }`}
             >
               <Radio className="h-3.5 w-3.5" />
               {workerStatus.connected
                 ? `Conectado (${workerStatus.gpuName || 'GPU'})`
-                : 'Aguardando conexão'}
+                : activeRuntime
+                  ? `GPU Pronta (${activeRuntime.accelerator || 'Colab'})`
+                  : googleUser
+                    ? 'Google conectado'
+                    : 'Aguardando conexão'}
             </span>
           </div>
           <button
@@ -118,111 +178,330 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
           </button>
         </div>
 
-        <div className="space-y-5 p-6">
-          <ol className="space-y-2 text-xs text-slate-300 leading-relaxed">
-            <li>
-              <span className="font-semibold text-sky-400">1.</span> Baixe o arquivo{' '}
-              <span className="font-mono text-white">.ipynb</span> abaixo e abra no{' '}
-              <span className="text-white">Google Colab</span> (ou cole o código em um novo notebook).
-            </li>
-            <li>
-              <span className="font-semibold text-sky-400">2.</span> Ative a GPU em{' '}
-              <span className="text-white">Ambiente de execução → Alterar o tipo → T4 GPU</span>.
-            </li>
-            <li>
-              <span className="font-semibold text-sky-400">3.</span> Dê <span className="text-white">Play</span> uma vez e volte para o site — todo o resto é feito aqui.
-            </li>
-          </ol>
-
-          {mode === 'worker' && (
-            <div className="rounded-lg border border-white/[0.07] bg-[#080B11] p-3.5 space-y-2.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
-                <Globe className="h-3.5 w-3.5 text-sky-400" />
-                <span>Sites incluídos neste Worker ({combinedUrls.length})</span>
-              </div>
-              <ul className="space-y-1 font-mono text-[11px] text-slate-400">
-                {combinedUrls.map((u) => (
-                  <li key={u} className="truncate">
-                    • {u}
-                  </li>
-                ))}
-              </ul>
-              <form onSubmit={handleAddExtraUrl} className="flex gap-2 pt-1">
-                <input
-                  type="url"
-                  value={customUrlInput}
-                  onChange={(e) => setCustomUrlInput(e.target.value)}
-                  placeholder="Adicionar outra URL (ex.: túnel ou domínio)"
-                  className="min-w-0 flex-1 rounded-md border border-white/[0.08] bg-[#0E131D] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/70 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#141B29] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/60 hover:text-white shrink-0"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Adicionar
-                </button>
-              </form>
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2.5">
+        {/* Mode Switcher */}
+        <div className="border-b border-indigo-300/[0.08] bg-[#060917]/75 px-6 py-2.5">
+          <div className="inline-flex rounded-xl border border-indigo-300/[0.12] bg-[#0B1022] p-1 gap-1">
             <button
               type="button"
-              onClick={handleDownloadNotebook}
-              className="btn-indigo-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0"
+              onClick={() => setConnectionTab('auto')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                connectionTab === 'auto'
+                  ? 'btn-indigo-glow text-white'
+                  : 'text-slate-400 hover:text-white'
+              }`}
             >
-              <Download className="h-3.5 w-3.5" />
-              {mode === 'worker' ? 'Baixar Worker (.ipynb)' : 'Baixar desta Tarefa (.ipynb)'}
+              <Zap className="h-3.5 w-3.5 text-sky-300" />
+              Automático (Conta Google)
             </button>
-            <a
-              href="https://colab.research.google.com/#create=true"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-2 rounded-lg border border-white/[0.1] bg-[#080B11] px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
-            >
-              Abrir Google Colab
-              <ExternalLink className="h-3.5 w-3.5" />
-            </a>
             <button
               type="button"
-              onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#080B11] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
+              onClick={() => setConnectionTab('manual')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all ${
+                connectionTab === 'manual'
+                  ? 'bg-[#161E34] text-white border border-indigo-300/[0.18]'
+                  : 'text-slate-400 hover:text-white'
+              }`}
             >
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Copiado!' : 'Copiar Código'}
+              Worker Manual (.ipynb)
             </button>
           </div>
+        </div>
 
-          <div className="rounded-lg border border-white/[0.07] bg-[#070A10] overflow-hidden">
-            <div className="flex items-center justify-between border-b border-white/[0.07] bg-[#0B0F17] px-3 py-2">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setMode('worker')}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                    mode === 'worker' ? 'bg-[#161E2E] text-white' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Worker Contínuo (Recomendado)
-                </button>
-                {activeJob && (
-                  <button
-                    type="button"
-                    onClick={() => setMode('single')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                      mode === 'single' ? 'bg-[#161E2E] text-white' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    Apenas este vídeo
-                  </button>
+        <div className="space-y-5 p-6">
+          {connectionTab === 'auto' ? (
+            <>
+              <div className="rounded-xl border border-indigo-300/[0.14] bg-[#070B1A]/90 p-5 space-y-4">
+                {!googleUser ? (
+                  <div className="space-y-4">
+                    <div>
+                      <h3 className="font-display text-sm font-semibold text-white">
+                        Integração direta com sua conta Google Colab
+                      </h3>
+                      <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                        Conecte sua conta Google para o FluxoFrame alocar automaticamente uma GPU (T4/L4) no seu Google Colab e iniciar o processamento RIFE sem precisar baixar notebook nem clicar em Play manualmente.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <GoogleSignInButton
+                        onClick={() => void onGoogleConnect()}
+                        disabled={colabBusy}
+                        label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-emerald-400/35 bg-emerald-500/15 text-emerald-300">
+                          <CheckCircle2 className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-semibold text-white">
+                            {googleUser.name}
+                          </p>
+                          <p className="truncate text-[11px] text-slate-400">
+                            {googleUser.email}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={colabBusy}
+                        onClick={() => void onGoogleDisconnect()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#0B1022] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-400/50 hover:text-rose-300 disabled:opacity-50"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        Desconectar
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 border-t border-indigo-300/[0.08] pt-3.5">
+                      <button
+                        type="button"
+                        disabled={colabBusy}
+                        onClick={() => void onInspectColab()}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 text-sky-400 ${colabBusy ? 'animate-spin' : ''}`} />
+                        Verificar GPUs
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={colabBusy}
+                        onClick={() => void onProvisionRuntime()}
+                        className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50"
+                      >
+                        <Cpu className="h-3.5 w-3.5" />
+                        {activeRuntime ? 'Atualizar / Reutilizar GPU' : 'Ativar GPU Agora'}
+                      </button>
+                    </div>
+
+                    {activeRuntime ? (
+                      <div className="rounded-xl border border-emerald-400/30 bg-emerald-950/20 p-3.5 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-semibold text-emerald-300">
+                              Runtime GPU Ativo: {activeRuntime.accelerator || activeRuntime.variant}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[11px] text-slate-400 truncate max-w-md">
+                              {activeRuntime.name}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={colabBusy}
+                            onClick={() => setConfirmDeleteRuntime(activeRuntime.name)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Encerrar Runtime
+                          </button>
+                        </div>
+
+                        {confirmDeleteRuntime === activeRuntime.name && (
+                          <div className="rounded-lg border border-rose-400/40 bg-[#0A0E1C] p-3 text-xs space-y-2.5">
+                            <p className="text-slate-200">
+                              Tem certeza que deseja encerrar este runtime no Google Colab? Qualquer execução em andamento nessa GPU será interrompida.
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={colabBusy}
+                                onClick={async () => {
+                                  const target = confirmDeleteRuntime;
+                                  setConfirmDeleteRuntime(null);
+                                  if (target) await onDeleteRuntime(target);
+                                }}
+                                className="btn-danger-glow rounded-lg px-3 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50"
+                              >
+                                Confirmar encerramento
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteRuntime(null)}
+                                className="rounded-lg border border-white/[0.12] bg-[#141B29] px-3 py-1.5 text-[11px] font-medium text-slate-300 hover:text-white"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : colabInspect ? (
+                      <div className="rounded-xl border border-indigo-300/[0.1] bg-[#060917] p-3.5 text-xs text-slate-300">
+                        {colabInspect.eligibleGpus.length > 0 ? (
+                          <div className="space-y-2">
+                            <p className="font-medium text-slate-200">
+                              Nenhum runtime ativo no momento. GPUs disponíveis na sua conta ({colabInspect.eligibleGpus.length}):
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {colabInspect.eligibleGpus.slice(0, 6).map((spec, idx) => (
+                                <span
+                                  key={`${spec.variant}-${spec.accelerator}-${spec.shape}-${idx}`}
+                                  className="rounded-md border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-200"
+                                >
+                                  {spec.accelerator}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        ) : (
+                          <p className="text-amber-300">
+                            Nenhuma GPU gratuita disponível nesta conta neste instante. Tente novamente em instantes ou use o Worker Manual.
+                          </p>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                {colabError && (
+                  <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 p-3 text-xs text-rose-300">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                    <span>{colabError}</span>
+                  </div>
                 )}
               </div>
-            </div>
-            <pre className="max-h-56 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-400">
-              <code>{code}</code>
-            </pre>
-          </div>
+
+              <div className="rounded-lg border border-white/[0.07] bg-[#080B11] p-3.5 space-y-2.5">
+                <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                  <Globe className="h-3.5 w-3.5 text-sky-400" />
+                  <span>Servidor alcançável pelo Google Colab</span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  A execução automática usa <span className="font-mono text-sky-300">{effectiveAutoTargetUrl}</span> para baixar seu vídeo e enviar o resultado de volta. Se estiver usando um túnel público personalizado, adicione a URL abaixo:
+                </p>
+                <form onSubmit={handleAddExtraUrl} className="flex gap-2">
+                  <input
+                    type="url"
+                    value={customUrlInput}
+                    onChange={(e) => setCustomUrlInput(e.target.value)}
+                    placeholder="Adicionar URL pública (ex.: https://fluxo-frame.onrender.com)"
+                    className="min-w-0 flex-1 rounded-md border border-white/[0.08] bg-[#0E131D] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/70 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#141B29] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/60 hover:text-white shrink-0"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Adicionar
+                  </button>
+                </form>
+              </div>
+            </>
+          ) : (
+            <>
+              <ol className="space-y-2 text-xs text-slate-300 leading-relaxed">
+                <li>
+                  <span className="font-semibold text-sky-400">1.</span> Baixe o arquivo{' '}
+                  <span className="font-mono text-white">.ipynb</span> abaixo e abra no{' '}
+                  <span className="text-white">Google Colab</span> (ou cole o código em um novo notebook).
+                </li>
+                <li>
+                  <span className="font-semibold text-sky-400">2.</span> Ative a GPU em{' '}
+                  <span className="text-white">Ambiente de execução → Alterar o tipo → T4 GPU</span>.
+                </li>
+                <li>
+                  <span className="font-semibold text-sky-400">3.</span> Dê <span className="text-white">Play</span> uma vez e volte para o site — todo o resto é feito aqui.
+                </li>
+              </ol>
+
+              {manualMode === 'worker' && (
+                <div className="rounded-lg border border-white/[0.07] bg-[#080B11] p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                    <Globe className="h-3.5 w-3.5 text-sky-400" />
+                    <span>Sites incluídos neste Worker ({combinedUrls.length})</span>
+                  </div>
+                  <ul className="space-y-1 font-mono text-[11px] text-slate-400">
+                    {combinedUrls.map((u) => (
+                      <li key={u} className="truncate">
+                        • {u}
+                      </li>
+                    ))}
+                  </ul>
+                  <form onSubmit={handleAddExtraUrl} className="flex gap-2 pt-1">
+                    <input
+                      type="url"
+                      value={customUrlInput}
+                      onChange={(e) => setCustomUrlInput(e.target.value)}
+                      placeholder="Adicionar outra URL (ex.: túnel ou domínio)"
+                      className="min-w-0 flex-1 rounded-md border border-white/[0.08] bg-[#0E131D] px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/70 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#141B29] px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/60 hover:text-white shrink-0"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Adicionar
+                    </button>
+                  </form>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleDownloadNotebook}
+                  className="btn-indigo-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {manualMode === 'worker' ? 'Baixar Worker (.ipynb)' : 'Baixar desta Tarefa (.ipynb)'}
+                </button>
+                <a
+                  href="https://colab.research.google.com/#create=true"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 rounded-lg border border-white/[0.1] bg-[#080B11] px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  Abrir Google Colab
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+                <button
+                  type="button"
+                  onClick={handleCopy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#080B11] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-white/25 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copied ? 'Copiado!' : 'Copiar Código'}
+                </button>
+              </div>
+
+              <div className="rounded-lg border border-white/[0.07] bg-[#070A10] overflow-hidden">
+                <div className="flex items-center justify-between border-b border-white/[0.07] bg-[#0B0F17] px-3 py-2">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setManualMode('worker')}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                        manualMode === 'worker' ? 'bg-[#161E2E] text-white' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Worker Contínuo (Recomendado)
+                    </button>
+                    {activeJob && (
+                      <button
+                        type="button"
+                        onClick={() => setManualMode('single')}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                          manualMode === 'single' ? 'bg-[#161E2E] text-white' : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Apenas este vídeo
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <pre className="max-h-56 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-400">
+                  <code>{code}</code>
+                </pre>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

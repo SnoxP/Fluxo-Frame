@@ -129,3 +129,36 @@ export interface ProgressWebhookPayload {
   logLevel?: 'info' | 'warn' | 'error' | 'success';
   errorMessage?: string;
 }
+
+export interface GoogleUserInfo {
+  uid: string;
+  name: string;
+  email: string;
+  photoUrl?: string | null;
+}
+
+export interface ColabRuntimeSpec {
+  variant: string;
+  accelerator: string;
+  shape: string;
+  eligible: boolean;
+}
+
+export interface ColabRuntimeInfo {
+  name: string;
+  variant: string;
+  accelerator: string;
+  shape: string;
+  state?: string;
+  expireTime?: string;
+}
+
+export interface ColabInspectResult {
+  connected: boolean;
+  projectId: string;
+  runtimeSpecs: ColabRuntimeSpec[];
+  runtimes: ColabRuntimeInfo[];
+  eligibleGpus: ColabRuntimeSpec[];
+  activeGpuRuntime: ColabRuntimeInfo | null;
+}
+
