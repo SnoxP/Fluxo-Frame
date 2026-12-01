@@ -168,3 +168,24 @@ export interface ColabInspectResult {
   activeGpuRuntime: ColabRuntimeInfo | null;
 }
 
+export interface ColabGpuHardwareDetails {
+  runtimeName: string;
+  accelerator: string;
+  state?: string;
+  expireTime?: string;
+  colabSiteUrl: string;
+  gpuName: string | null;
+  vramTotalMb: number | null;
+  vramUsedMb: number | null;
+  vramFreeMb: number | null;
+  gpuUtilPercent: number | null;
+  temperatureC: number | null;
+  driverVersion: string | null;
+  cudaVersion: string | null;
+  ramTotalMb: number | null;
+  ramUsedMb: number | null;
+  diskFreeGb: number | null;
+  nvencSupported: boolean | null;
+  activeProcesses: string[];
+  inspectedAt: string;
+}

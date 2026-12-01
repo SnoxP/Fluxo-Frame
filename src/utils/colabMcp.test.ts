@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ColabMcpClient,
+  buildColabSiteUrl,
   isAiStudioOrPrivateUrl,
   isReusableDeadlineOrTransientError,
   normalizeRuntimeSpecs,
   normalizeRuntimes,
+  parseColabGpuInspectOutput,
   parseMcpRpcResponse,
   selectGpuSpecs,
   translateColabErrorToPortuguese,
@@ -171,3 +173,65 @@ test('ColabMcpClient retries without X-Goog-User-Project when serviceusage.servi
   assert.equal(seenHeaders[0]['X-Goog-User-Project'], 'gen-lang-client-0994562923');
   assert.equal(seenHeaders[1]['X-Goog-User-Project'], undefined);
 });
+
+test('buildColabSiteUrl attaches authuser for valid Google emails and falls back cleanly', () => {
+  assert.equal(
+    buildColabSiteUrl('pedronobreneto@gmail.com'),
+    'https://colab.research.google.com/?authuser=pedronobreneto%40gmail.com'
+  );
+  assert.equal(buildColabSiteUrl(null), 'https://colab.research.google.com/');
+  assert.equal(buildColabSiteUrl('invalid-email'), 'https://colab.research.google.com/');
+});
+
+test('parseColabGpuInspectOutput parses nvidia-smi telemetry JSON and handles fallback stdout', () => {
+  const runtime = {
+    name: 'runtimes/fluxo-123',
+    variant: 'VARIANT_GPU',
+    accelerator: 'T4',
+    shape: 'SHAPE_STANDARD',
+    state: 'RUNNING',
+    expireTime: '2026-12-01T23:59:00Z',
+  };
+  const stdout = [
+    'some banner line',
+    'FLUXOFRAME_GPU_JSON:' +
+      JSON.stringify({
+        gpuName: 'Tesla T4',
+        vramTotalMb: 15360,
+        vramUsedMb: 1420,
+        vramFreeMb: 13940,
+        gpuUtilPercent: 42,
+        temperatureC: 58,
+        driverVersion: '535.104.05',
+        cudaVersion: '12.2',
+        ramTotalMb: 12980,
+        ramUsedMb: 3420,
+        diskFreeGb: 78.44,
+        nvencSupported: true,
+        activeProcesses: ['python3 (PID 412 · 1410 MB)'],
+      }),
+  ].join('\n');
+
+  const details = parseColabGpuInspectOutput(stdout, runtime, 'pedronobreneto@gmail.com');
+  assert.equal(details.runtimeName, 'runtimes/fluxo-123');
+  assert.equal(details.gpuName, 'Tesla T4');
+  assert.equal(details.vramTotalMb, 15360);
+  assert.equal(details.vramUsedMb, 1420);
+  assert.equal(details.gpuUtilPercent, 42);
+  assert.equal(details.temperatureC, 58);
+  assert.equal(details.driverVersion, '535.104.05');
+  assert.equal(details.cudaVersion, '12.2');
+  assert.equal(details.diskFreeGb, 78.4);
+  assert.equal(details.nvencSupported, true);
+  assert.deepEqual(details.activeProcesses, ['python3 (PID 412 · 1410 MB)']);
+  assert.equal(
+    details.colabSiteUrl,
+    'https://colab.research.google.com/?authuser=pedronobreneto%40gmail.com'
+  );
+
+  const fallback = parseColabGpuInspectOutput('no json here', runtime, null);
+  assert.equal(fallback.gpuName, 'T4');
+  assert.equal(fallback.vramTotalMb, null);
+  assert.equal(fallback.colabSiteUrl, 'https://colab.research.google.com/');
+});
+

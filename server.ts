@@ -24,10 +24,12 @@ import {
   normalizeWorkerBaseUrls,
 } from './src/utils/interpolation.ts';
 import {
+  COLAB_GPU_INSPECT_PYTHON,
   ColabMcpClient,
   ColabMcpError,
   isAiStudioOrPrivateUrl,
   isReusableDeadlineOrTransientError,
+  parseColabGpuInspectOutput,
   selectGpuSpecs,
   translateColabErrorToPortuguese,
   verifyGoogleOAuthToken,
@@ -1737,6 +1739,92 @@ async function startServer() {
         err instanceof Error
           ? translateColabErrorToPortuguese(err.message)
           : 'Erro ao alocar GPU no Google Colab.';
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/colab/gpu-details', async (req: Request, res: Response) => {
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Sessão do aplicativo não inicializada.' });
+    }
+    const googleToken = extractGoogleBearerToken(req);
+    const body = (req.body || {}) as { runtimeName?: string };
+    const requestedName = typeof body.runtimeName === 'string' ? body.runtimeName.trim() : '';
+
+    try {
+      const tokenInfo = await verifyGoogleOAuthToken(googleToken);
+      const client = new ColabMcpClient({
+        accessToken: googleToken,
+        projectId: GOOGLE_CLOUD_PROJECT_ID,
+      });
+      await client.initialize();
+      const runtimes = await client.listRuntimes();
+      const targetRuntime =
+        (requestedName
+          ? runtimes.find(
+              (r) => r.name === requestedName && r.state !== 'ERROR' && r.state !== 'DELETING'
+            )
+          : null) || pickActiveGpuRuntime(runtimes);
+
+      if (!targetRuntime) {
+        return res.status(404).json({
+          error:
+            'Nenhuma GPU ativa encontrada no Google Colab. Clique em "Ativar GPU Agora" primeiro.',
+        });
+      }
+
+      const sessionName = await client.createSession(targetRuntime.name);
+      const executionId = crypto.randomUUID();
+      let execRes: { stdout: string; stderr: string; executionError: string | null } = {
+        stdout: '',
+        stderr: '',
+        executionError: null,
+      };
+      let attempt = 0;
+      while (attempt < 5) {
+        try {
+          execRes = await client.executeCode({
+            session: sessionName,
+            code: COLAB_GPU_INSPECT_PYTHON,
+            executionId,
+          });
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isReusableDeadlineOrTransientError(msg) && attempt < 4) {
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const details = parseColabGpuInspectOutput(execRes.stdout, targetRuntime, tokenInfo.email);
+      const prevWorker = workerStates.get(ownerId);
+      const nextGpuLabel = details.gpuName || formatRuntimeGpuLabel(targetRuntime);
+      if (details.vramTotalMb || prevWorker) {
+        workerStates.set(ownerId, {
+          lastSeenMs: prevWorker?.lastSeenMs ?? Date.now(),
+          lastSeenAt: prevWorker?.lastSeenAt ?? new Date().toISOString(),
+          gpuName: nextGpuLabel,
+          vramTotalMb: details.vramTotalMb ?? prevWorker?.vramTotalMb ?? null,
+        });
+      }
+      googleColabRuntimes.set(ownerId, {
+        runtimeName: targetRuntime.name,
+        gpuName: nextGpuLabel,
+        updatedAtMs: Date.now(),
+      });
+
+      return res.json(details);
+    } catch (err) {
+      const status = err instanceof ColabMcpError && err.status ? err.status : 500;
+      const message =
+        err instanceof Error
+          ? translateColabErrorToPortuguese(err.message)
+          : 'Erro ao inspecionar GPU ativa do Google Colab.';
       return res.status(status).json({ error: message });
     }
   });

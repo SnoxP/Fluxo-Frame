@@ -1,4 +1,8 @@
-import type { ColabRuntimeInfo, ColabRuntimeSpec } from '../types/interpolation.ts';
+import type {
+  ColabGpuHardwareDetails,
+  ColabRuntimeInfo,
+  ColabRuntimeSpec,
+} from '../types/interpolation.ts';
 
 function generateHexSuffix(byteCount = 6): string {
   const bytes = new Uint8Array(byteCount);
@@ -225,6 +229,200 @@ export function selectGpuSpecs(specs: ColabRuntimeSpec[]): ColabRuntimeSpec[] {
     const shapeB = b.shape.includes('STANDARD') ? 0 : 1;
     return shapeA - shapeB;
   });
+}
+
+export function buildColabSiteUrl(email?: string | null): string {
+  const cleanEmail = typeof email === 'string' ? email.trim() : '';
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return 'https://colab.research.google.com/';
+  }
+  return `https://colab.research.google.com/?authuser=${encodeURIComponent(cleanEmail)}`;
+}
+
+export const COLAB_GPU_INSPECT_PYTHON = `
+import json, os, re, shutil, subprocess
+
+payload = {
+    "gpuName": None,
+    "vramTotalMb": None,
+    "vramUsedMb": None,
+    "vramFreeMb": None,
+    "gpuUtilPercent": None,
+    "temperatureC": None,
+    "driverVersion": None,
+    "cudaVersion": None,
+    "ramTotalMb": None,
+    "ramUsedMb": None,
+    "diskFreeGb": None,
+    "nvencSupported": None,
+    "activeProcesses": [],
+}
+
+def to_int(val):
+    try:
+        return int(round(float(str(val).strip())))
+    except Exception:
+        return None
+
+try:
+    out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu,temperature.gpu,driver_version",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+        timeout=8,
+    ).strip()
+    if out:
+        line = out.splitlines()[0]
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 7:
+            payload["gpuName"] = parts[0] or None
+            payload["vramTotalMb"] = to_int(parts[1])
+            payload["vramUsedMb"] = to_int(parts[2])
+            payload["vramFreeMb"] = to_int(parts[3])
+            payload["gpuUtilPercent"] = to_int(parts[4])
+            payload["temperatureC"] = to_int(parts[5])
+            payload["driverVersion"] = parts[6] or None
+except Exception:
+    pass
+
+try:
+    smi_full = subprocess.check_output(["nvidia-smi"], text=True, timeout=6)
+    m = re.search(r"CUDA Version:\\s*([0-9.]+)", smi_full)
+    if m:
+        payload["cudaVersion"] = m.group(1)
+except Exception:
+    pass
+
+if not payload["cudaVersion"]:
+    try:
+        import torch
+        if getattr(torch.version, "cuda", None):
+            payload["cudaVersion"] = str(torch.version.cuda)
+    except Exception:
+        pass
+
+try:
+    procs_out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-compute-apps=pid,process_name,used_memory",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+        timeout=6,
+    ).strip()
+    if procs_out:
+        procs = []
+        for row in procs_out.splitlines():
+            cols = [c.strip() for c in row.split(",")]
+            if len(cols) >= 3 and cols[0]:
+                pname = os.path.basename(cols[1]) or cols[1]
+                procs.append(f"{pname} (PID {cols[0]} · {cols[2]} MB)")
+        payload["activeProcesses"] = procs[:8]
+except Exception:
+    pass
+
+try:
+    meminfo = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+        for ln in fh:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                num = v.strip().split()[0]
+                if num.isdigit():
+                    meminfo[k.strip()] = int(num)
+    if "MemTotal" in meminfo:
+        total_mb = round(meminfo["MemTotal"] / 1024)
+        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        used_mb = max(0, round((meminfo["MemTotal"] - avail_kb) / 1024))
+        payload["ramTotalMb"] = total_mb
+        payload["ramUsedMb"] = used_mb
+except Exception:
+    pass
+
+try:
+    du = shutil.disk_usage("/")
+    payload["diskFreeGb"] = round(du.free / (1024 ** 3), 1)
+except Exception:
+    pass
+
+try:
+    enc = subprocess.check_output(
+        ["ffmpeg", "-hide_banner", "-encoders"],
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=6,
+    )
+    payload["nvencSupported"] = "h264_nvenc" in enc
+except Exception:
+    pass
+
+print("FLUXOFRAME_GPU_JSON:" + json.dumps(payload))
+`.trim();
+
+function toNullableInt(val: unknown): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+  return Math.round(val);
+}
+
+function toNullableFloat(val: unknown, digits = 1): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+  return Number(val.toFixed(digits));
+}
+
+function toNullableStr(val: unknown): string | null {
+  return typeof val === 'string' && val.trim() ? val.trim() : null;
+}
+
+export function parseColabGpuInspectOutput(
+  stdout: string,
+  runtime: ColabRuntimeInfo,
+  email?: string | null
+): ColabGpuHardwareDetails {
+  let raw: Record<string, unknown> = {};
+  const lines = stdout.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const ln = lines[i].trim();
+    if (ln.startsWith('FLUXOFRAME_GPU_JSON:')) {
+      const jsonPart = ln.slice('FLUXOFRAME_GPU_JSON:'.length).trim();
+      try {
+        const parsed = JSON.parse(jsonPart);
+        if (parsed && typeof parsed === 'object') {
+          raw = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Keep empty raw fallback
+      }
+      break;
+    }
+  }
+
+  return {
+    runtimeName: runtime.name,
+    accelerator: runtime.accelerator || runtime.variant || 'GPU',
+    state: runtime.state,
+    expireTime: runtime.expireTime,
+    colabSiteUrl: buildColabSiteUrl(email),
+    gpuName: toNullableStr(raw.gpuName) || (runtime.accelerator !== 'NONE' ? runtime.accelerator : null),
+    vramTotalMb: toNullableInt(raw.vramTotalMb),
+    vramUsedMb: toNullableInt(raw.vramUsedMb),
+    vramFreeMb: toNullableInt(raw.vramFreeMb),
+    gpuUtilPercent: toNullableInt(raw.gpuUtilPercent),
+    temperatureC: toNullableInt(raw.temperatureC),
+    driverVersion: toNullableStr(raw.driverVersion),
+    cudaVersion: toNullableStr(raw.cudaVersion),
+    ramTotalMb: toNullableInt(raw.ramTotalMb),
+    ramUsedMb: toNullableInt(raw.ramUsedMb),
+    diskFreeGb: toNullableFloat(raw.diskFreeGb, 1),
+    nvencSupported: typeof raw.nvencSupported === 'boolean' ? raw.nvencSupported : null,
+    activeProcesses: Array.isArray(raw.activeProcesses)
+      ? raw.activeProcesses.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [],
+    inspectedAt: new Date().toISOString(),
+  };
 }
 
 export function translateColabErrorToPortuguese(rawMessage: string): string {

@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  ColabGpuHardwareDetails,
   ColabInspectResult,
   ColabRuntimeInfo,
   CreateJobPayload,
@@ -98,6 +99,9 @@ export default function App() {
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
   const [googleLoginExpiresAt, setGoogleLoginExpiresAt] = useState<number | null>(null);
   const [colabInspect, setColabInspect] = useState<ColabInspectResult | null>(null);
+  const [colabGpuDetails, setColabGpuDetails] = useState<ColabGpuHardwareDetails | null>(null);
+  const [inspectingGpuHardware, setInspectingGpuHardware] = useState(false);
+  const [inspectGpuError, setInspectGpuError] = useState<string | null>(null);
   const [colabAuthBusy, setColabAuthBusy] = useState(false);
   const [colabAuthError, setColabAuthError] = useState<string | null>(null);
   const [extraColabUrls, setExtraColabUrls] = useState<string[]>([]);
@@ -211,6 +215,8 @@ export default function App() {
         setGoogleAccessToken(null);
         setGoogleLoginExpiresAt(null);
         setColabInspect(null);
+        setColabGpuDetails(null);
+        setInspectGpuError(null);
       }
     );
   }, [syncGoogleServerSession]);
@@ -792,6 +798,8 @@ export default function App() {
       setGoogleAccessToken(null);
       setGoogleLoginExpiresAt(null);
       setColabInspect(null);
+      setColabGpuDetails(null);
+      setInspectGpuError(null);
       setGuestSession(null);
       setSessionRetryTick((t) => t + 1);
     } catch (err) {
@@ -801,10 +809,43 @@ export default function App() {
     }
   };
 
+  const handleInspectActiveGpu = async (runtimeName?: string) => {
+    if (!googleAccessToken) return;
+    setInspectingGpuHardware(true);
+    setInspectGpuError(null);
+    try {
+      const res = await fetch('/api/colab/gpu-details', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...colabHeaders() },
+        body: JSON.stringify(runtimeName ? { runtimeName } : {}),
+      });
+      const data = (await res.json().catch(() => ({}))) as ColabGpuHardwareDetails & {
+        error?: string;
+      };
+      if (!res.ok) {
+        if (res.status === 401) {
+          setInMemoryGoogleAccessToken(null);
+          setGoogleAccessToken(null);
+          setColabInspect(null);
+          setColabGpuDetails(null);
+        }
+        throw new Error(data.error || 'Não foi possível inspecionar a GPU ativa no Google Colab.');
+      }
+      setColabGpuDetails(data);
+    } catch (err) {
+      setInspectGpuError(
+        err instanceof Error ? err.message : 'Erro ao consultar hardware da GPU no Colab.'
+      );
+    } finally {
+      setInspectingGpuHardware(false);
+    }
+  };
+
   const handleProvisionColabRuntime = async () => {
     if (!googleAccessToken) return;
     setColabAuthBusy(true);
     setColabAuthError(null);
+    setInspectGpuError(null);
     try {
       const res = await fetch('/api/colab/provision', {
         method: 'POST',
@@ -839,6 +880,8 @@ export default function App() {
       if (!res.ok) {
         throw new Error(data.error || 'Não foi possível encerrar o runtime do Google Colab.');
       }
+      setColabGpuDetails((prev) => (prev?.runtimeName === runtimeName ? null : prev));
+      setInspectGpuError(null);
       await handleInspectColab();
     } catch (err) {
       setColabAuthError(err instanceof Error ? err.message : 'Erro ao encerrar runtime.');
@@ -1173,11 +1216,15 @@ export default function App() {
         googleLoginExpiresAt={googleLoginExpiresAt}
         hasGoogleAccessToken={Boolean(googleAccessToken)}
         colabInspect={colabInspect}
+        colabGpuDetails={colabGpuDetails}
+        inspectingGpuHardware={inspectingGpuHardware}
+        inspectGpuError={inspectGpuError}
         colabBusy={colabAuthBusy}
         colabError={colabAuthError}
         onGoogleConnect={() => handleGoogleConnect()}
         onGoogleDisconnect={handleGoogleDisconnect}
         onInspectColab={() => handleInspectColab()}
+        onInspectActiveGpu={handleInspectActiveGpu}
         onSilentInspectColab={handleSilentInspectColab}
         onProvisionRuntime={handleProvisionColabRuntime}
         onDeleteRuntime={handleDeleteColabRuntime}
