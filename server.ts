@@ -32,6 +32,10 @@ import {
   translateColabErrorToPortuguese,
   verifyGoogleOAuthToken,
 } from './src/utils/colabMcp.ts';
+import {
+  deriveGoogleOwnerId,
+  verifyFirebaseIdToken,
+} from './src/utils/firebaseIdToken.ts';
 
 function loadGoogleCloudProjectId(): string {
   const envProject =
@@ -59,6 +63,13 @@ const USERS_FILE = path.join(DATA_DIR, 'users.json');
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
+const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
+const TWO_WEEKS_SEC = 14 * 24 * 60 * 60;
+const OAUTH_COOKIE_TTL_MS = 55 * 60 * 1000;
+const OAUTH_COOKIE_TTL_SEC = 55 * 60;
+const SESSION_COOKIE_NAME = 'ff_session';
+const OAUTH_COOKIE_NAME = 'ff_oauth';
+
 function loadAuthSecret(): string {
   const fromEnv = process.env.AUTH_SECRET?.trim();
   if (fromEnv && fromEnv.length >= 32) {
@@ -68,6 +79,86 @@ function loadAuthSecret(): string {
 }
 
 const AUTH_SECRET = loadAuthSecret();
+const AUTH_ENC_KEY = crypto.createHash('sha256').update(AUTH_SECRET).digest();
+
+function parseCookies(req: Request): Record<string, string> {
+  const rawHeader = req.headers.cookie;
+  if (!rawHeader) return {};
+  const out: Record<string, string> = {};
+  for (const part of rawHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function setAuthCookie(res: Response, name: string, value: string, maxAgeSeconds: number): void {
+  res.append(
+    'Set-Cookie',
+    `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=None; Secure; Partitioned`
+  );
+}
+
+function clearAuthCookie(res: Response, name: string): void {
+  res.append(
+    'Set-Cookie',
+    `${name}=; Path=/; Max-Age=0; HttpOnly; SameSite=None; Secure; Partitioned`
+  );
+}
+
+function encryptJsonCookie(payload: unknown): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', AUTH_ENC_KEY, iv);
+  const enc = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${enc.toString('base64url')}`;
+}
+
+function decryptJsonCookie<T>(token: string): T | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [ivB64, tagB64, encB64] = parts;
+  if (!ivB64 || !tagB64 || !encB64) return null;
+  try {
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      AUTH_ENC_KEY,
+      Buffer.from(ivB64, 'base64url')
+    );
+    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+    const dec = Buffer.concat([
+      decipher.update(Buffer.from(encB64, 'base64url')),
+      decipher.final(),
+    ]).toString('utf8');
+    return JSON.parse(dec) as T;
+  } catch {
+    return null;
+  }
+}
+
+function verifyCookieRequestCsrf(req: Request): boolean {
+  const customHeader = req.header('x-requested-with');
+  if (customHeader === 'FluxoFrame') return true;
+  const origin = req.header('origin');
+  const expectedHost = (req.header('x-forwarded-host') || req.header('host') || '').split(',')[0].trim();
+  if (!origin || !expectedHost) return false;
+  try {
+    return new URL(origin).host === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+// Short-lived Google OAuth access tokens cached in memory keyed by ownerId
+const googleOAuthMemoryCache = new Map<string, { accessToken: string; expiresAtMs: number }>();
 
 interface StoredUser {
   id: string;
@@ -276,12 +367,26 @@ function getSessionIdentity(req: Request): SessionIdentity | null {
       : appSessionHeader.trim();
   } else if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
+  } else {
+    const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME];
+    if (cookieToken) token = cookieToken;
   }
   if (!token) return null;
   const payload = verifyToken(token, 'session');
   if (!payload) return null;
   if (payload.sub.startsWith('guest_')) {
     return { ownerId: payload.sub, user: null, isGuest: true };
+  }
+  if (payload.sub.startsWith('google_')) {
+    return {
+      ownerId: payload.sub,
+      user: {
+        id: payload.sub,
+        name: payload.name || 'Usuário Google',
+        email: payload.email || '',
+      },
+      isGuest: false,
+    };
   }
   const user = users.find((u) => u.id === payload.sub);
   return user ? { ownerId: user.id, user: toPublicUser(user), isGuest: false } : null;
@@ -519,6 +624,7 @@ function stopSimulation(jobId: string): void {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
 
   // Low-memory streaming upload endpoints (single or chunked) BEFORE express.json()
   app.post('/api/jobs/:id/source/chunk', async (req: Request, res: Response) => {
@@ -1093,12 +1199,141 @@ async function startServer() {
     return res.json({ user, workerToken });
   });
 
-  app.post('/api/auth/guest', (_req: Request, res: Response) => {
-    const guestId = `guest_${crypto.randomBytes(8).toString('hex')}`;
-    const exp = Date.now() + 24 * 60 * 60 * 1000;
-    const token = signToken({ type: 'session', sub: guestId, exp });
-    const workerToken = signToken({ type: 'worker', sub: guestId, exp });
-    return res.status(201).json({ token, workerToken, guestId });
+  app.post('/api/auth/guest', (req: Request, res: Response) => {
+    if (!verifyCookieRequestCsrf(req)) {
+      return res.status(403).json({ error: 'Origem da solicitação inválida.' });
+    }
+    const existingCookie = parseCookies(req)[SESSION_COOKIE_NAME];
+    const existingPayload = existingCookie ? verifyToken(existingCookie, 'session') : null;
+    const ownerId =
+      existingPayload && (existingPayload.sub.startsWith('guest_') || existingPayload.sub.startsWith('google_'))
+        ? existingPayload.sub
+        : `guest_${crypto.randomBytes(8).toString('hex')}`;
+    const exp = Date.now() + TWO_WEEKS_MS;
+    const token = signToken({
+      type: 'session',
+      sub: ownerId,
+      name: existingPayload?.name,
+      email: existingPayload?.email,
+      exp,
+    });
+    const workerToken = signToken({ type: 'worker', sub: ownerId, exp });
+    setAuthCookie(res, SESSION_COOKIE_NAME, token, TWO_WEEKS_SEC);
+    return res.status(200).json({ token, workerToken, guestId: ownerId, expiresAt: exp });
+  });
+
+  app.post('/api/auth/google-session', async (req: Request, res: Response) => {
+    if (!verifyCookieRequestCsrf(req)) {
+      return res.status(403).json({ error: 'Origem da solicitação inválida.' });
+    }
+    const body = (req.body || {}) as { idToken?: string; accessToken?: string };
+    const idToken = typeof body.idToken === 'string' ? body.idToken.trim() : '';
+    if (!idToken) {
+      return res.status(400).json({ error: 'Token de identidade Google ausente.' });
+    }
+    if (!GOOGLE_CLOUD_PROJECT_ID) {
+      return res.status(500).json({ error: 'Projeto Firebase não configurado no servidor.' });
+    }
+
+    try {
+      const claims = await verifyFirebaseIdToken(idToken, GOOGLE_CLOUD_PROJECT_ID);
+      const googleOwnerId = deriveGoogleOwnerId(claims.uid);
+
+      // Migrate any jobs created in the current guest session before sign-in
+      const prevOwner = resolveOwnerId(req);
+      if (prevOwner && prevOwner.startsWith('guest_') && prevOwner !== googleOwnerId) {
+        let migrated = false;
+        jobs = jobs.map((j) => {
+          if (j.ownerId === prevOwner) {
+            migrated = true;
+            return { ...j, ownerId: googleOwnerId };
+          }
+          return j;
+        });
+        if (migrated) saveJobs(jobs);
+      }
+
+      const incomingAccessToken =
+        typeof body.accessToken === 'string' && body.accessToken.trim().length > 20
+          ? body.accessToken.trim()
+          : null;
+
+      let activeGoogleAccessToken: string | null = null;
+      const nowMs = Date.now();
+      if (incomingAccessToken) {
+        activeGoogleAccessToken = incomingAccessToken;
+        const oauthExpMs = nowMs + OAUTH_COOKIE_TTL_MS;
+        googleOAuthMemoryCache.set(googleOwnerId, {
+          accessToken: incomingAccessToken,
+          expiresAtMs: oauthExpMs,
+        });
+        const sealed = encryptJsonCookie({
+          ownerId: googleOwnerId,
+          accessToken: incomingAccessToken,
+          exp: oauthExpMs,
+        });
+        setAuthCookie(res, OAUTH_COOKIE_NAME, sealed, OAUTH_COOKIE_TTL_SEC);
+      } else {
+        const memEntry = googleOAuthMemoryCache.get(googleOwnerId);
+        if (memEntry && memEntry.expiresAtMs > nowMs) {
+          activeGoogleAccessToken = memEntry.accessToken;
+        } else {
+          const oauthCookie = parseCookies(req)[OAUTH_COOKIE_NAME];
+          const decrypted = oauthCookie
+            ? decryptJsonCookie<{ ownerId?: string; accessToken?: string; exp?: number }>(oauthCookie)
+            : null;
+          if (
+            decrypted &&
+            decrypted.ownerId === googleOwnerId &&
+            typeof decrypted.accessToken === 'string' &&
+            typeof decrypted.exp === 'number' &&
+            decrypted.exp > nowMs
+          ) {
+            activeGoogleAccessToken = decrypted.accessToken;
+            googleOAuthMemoryCache.set(googleOwnerId, {
+              accessToken: decrypted.accessToken,
+              expiresAtMs: decrypted.exp,
+            });
+          }
+        }
+      }
+
+      const exp = nowMs + TWO_WEEKS_MS;
+      const token = signToken({
+        type: 'session',
+        sub: googleOwnerId,
+        name: claims.name,
+        email: claims.email,
+        exp,
+      });
+      const workerToken = signToken({ type: 'worker', sub: googleOwnerId, exp });
+      setAuthCookie(res, SESSION_COOKIE_NAME, token, TWO_WEEKS_SEC);
+
+      return res.json({
+        token,
+        workerToken,
+        ownerId: googleOwnerId,
+        expiresAt: exp,
+        googleAccessToken: activeGoogleAccessToken,
+      });
+    } catch (err) {
+      return res.status(401).json({
+        error: err instanceof Error ? err.message : 'Sessão Google inválida ou expirada.',
+      });
+    }
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    if (!verifyCookieRequestCsrf(req)) {
+      return res.status(403).json({ error: 'Origem da solicitação inválida.' });
+    }
+    const ownerId = resolveOwnerId(req);
+    if (ownerId) {
+      googleOAuthMemoryCache.delete(ownerId);
+    }
+    clearAuthCookie(res, SESSION_COOKIE_NAME);
+    clearAuthCookie(res, OAUTH_COOKIE_NAME);
+    return res.json({ ok: true });
   });
 
   app.post('/api/auth/sse-ticket', (req: Request, res: Response) => {

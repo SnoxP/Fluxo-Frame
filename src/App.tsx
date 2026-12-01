@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -28,6 +28,8 @@ import {
   googleColabSignIn,
   googleColabSignOut,
   initGoogleAuth,
+  setInMemoryGoogleAccessToken,
+  type RestoredGoogleAuth,
 } from './utils/googleAuth';
 import {
   deleteDriveFile,
@@ -91,13 +93,17 @@ export default function App() {
   const [guestSession, setGuestSession] = useState<{ token: string; workerToken: string } | null>(null);
   const [sessionRetryTick, setSessionRetryTick] = useState(0);
 
-  // Google Colab OAuth state (strictly in memory)
+  // Google Colab OAuth state (access token strictly in memory; 14-day identity persisted in IndexedDB + HttpOnly cookie)
   const [googleUser, setGoogleUser] = useState<GoogleUserInfo | null>(null);
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
+  const [googleLoginExpiresAt, setGoogleLoginExpiresAt] = useState<number | null>(null);
   const [colabInspect, setColabInspect] = useState<ColabInspectResult | null>(null);
   const [colabAuthBusy, setColabAuthBusy] = useState(false);
   const [colabAuthError, setColabAuthError] = useState<string | null>(null);
   const [extraColabUrls, setExtraColabUrls] = useState<string[]>([]);
+
+  const activeBearerTokenRef = useRef<string | null>(null);
+  const handleInspectColabRef = useRef<((tokenOverride?: string) => Promise<void>) | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -127,6 +133,7 @@ export default function App() {
   }, []);
 
   const activeBearerToken = guestSession?.token ?? null;
+  activeBearerTokenRef.current = activeBearerToken;
   const effectiveWorkerToken = guestSession?.workerToken ?? '';
 
   const authHeaders = useCallback((): Record<string, string> => {
@@ -148,19 +155,65 @@ export default function App() {
     [activeBearerToken, googleAccessToken]
   );
 
+  const syncGoogleServerSession = useCallback(
+    async (idToken: string, accessToken: string | null) => {
+      try {
+        const prevBearer = activeBearerTokenRef.current;
+        const res = await fetch('/api/auth/google-session', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'FluxoFrame',
+            ...(prevBearer ? { Authorization: `Bearer ${prevBearer}` } : {}),
+          },
+          body: JSON.stringify({ idToken, accessToken }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          token?: string;
+          workerToken?: string;
+          expiresAt?: number;
+          googleAccessToken?: string | null;
+        };
+        if (data.token) {
+          setGuestSession({ token: data.token, workerToken: data.workerToken ?? '' });
+        }
+        if (typeof data.expiresAt === 'number') {
+          setGoogleLoginExpiresAt(data.expiresAt);
+        }
+        if (!accessToken && data.googleAccessToken) {
+          setInMemoryGoogleAccessToken(data.googleAccessToken);
+          setGoogleAccessToken(data.googleAccessToken);
+          void handleInspectColabRef.current?.(data.googleAccessToken);
+        }
+      } catch {
+        // Silent fallback; client auth state stays intact and can retry on next action
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     return initGoogleAuth(
-      (gUser, gToken) => {
-        setGoogleUser(gUser);
-        setGoogleAccessToken(gToken);
+      (restored: RestoredGoogleAuth) => {
+        setGoogleUser(restored.user);
+        setGoogleLoginExpiresAt(restored.expiresAt);
+        if (restored.accessToken) {
+          setGoogleAccessToken(restored.accessToken);
+          void handleInspectColabRef.current?.(restored.accessToken);
+        } else {
+          setGoogleAccessToken(null);
+        }
+        void syncGoogleServerSession(restored.idToken, restored.accessToken);
       },
       () => {
         setGoogleUser(null);
         setGoogleAccessToken(null);
+        setGoogleLoginExpiresAt(null);
         setColabInspect(null);
       }
     );
-  }, []);
+  }, [syncGoogleServerSession]);
 
   const loadInitialData = useCallback(async () => {
     try {
@@ -216,11 +269,14 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch('/api/auth/guest', { method: 'POST' });
+        const res = await fetch('/api/auth/guest', {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'FluxoFrame' },
+        });
         if (!res.ok) throw new Error('Falha ao inicializar sessão temporária.');
         const data = (await res.json()) as { token?: string; workerToken?: string };
         if (!cancelled && data.token) {
-          setGuestSession({ token: data.token, workerToken: data.workerToken ?? '' });
+          setGuestSession((prev) => prev ?? { token: data.token!, workerToken: data.workerToken ?? '' });
         }
       } catch (err) {
         if (!cancelled) {
@@ -647,6 +703,11 @@ export default function App() {
         });
         const data = (await res.json().catch(() => ({}))) as ColabInspectResult & { error?: string };
         if (!res.ok) {
+          if (res.status === 401) {
+            setInMemoryGoogleAccessToken(null);
+            setGoogleAccessToken(null);
+            setColabInspect(null);
+          }
           throw new Error(data.error || 'Não foi possível verificar sua conta Google Colab.');
         }
         setColabInspect(data);
@@ -660,6 +721,8 @@ export default function App() {
     },
     [colabHeaders, googleAccessToken]
   );
+
+  handleInspectColabRef.current = handleInspectColab;
 
   const handleSilentInspectColab = useCallback(async () => {
     try {
@@ -681,6 +744,12 @@ export default function App() {
         method: 'POST',
         headers: colabHeaders(googleAccessToken),
       });
+      if (res.status === 401) {
+        setInMemoryGoogleAccessToken(null);
+        setGoogleAccessToken(null);
+        setColabInspect(null);
+        return;
+      }
       if (!res.ok) return;
       const data = (await res.json().catch(() => null)) as ColabInspectResult | null;
       if (data) {
@@ -692,13 +761,16 @@ export default function App() {
     }
   }, [authHeaders, colabHeaders, googleAccessToken]);
 
-  const handleGoogleConnect = async () => {
+  const handleGoogleConnect = async (loginHintEmail?: string) => {
     setColabAuthBusy(true);
     setColabAuthError(null);
     try {
-      const { user: gUser, accessToken } = await googleColabSignIn();
+      const hint = typeof loginHintEmail === 'string' ? loginHintEmail : googleUser?.email;
+      const { user: gUser, accessToken, idToken, expiresAt } = await googleColabSignIn(hint);
       setGoogleUser(gUser);
       setGoogleAccessToken(accessToken);
+      setGoogleLoginExpiresAt(expiresAt);
+      await syncGoogleServerSession(idToken, accessToken);
       await handleInspectColab(accessToken);
     } catch (err) {
       setColabAuthError(err instanceof Error ? err.message : 'Falha ao conectar conta Google.');
@@ -711,10 +783,17 @@ export default function App() {
     setColabAuthBusy(true);
     setColabAuthError(null);
     try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'FluxoFrame', ...authHeaders() },
+      }).catch(() => {});
       await googleColabSignOut();
       setGoogleUser(null);
       setGoogleAccessToken(null);
+      setGoogleLoginExpiresAt(null);
       setColabInspect(null);
+      setGuestSession(null);
+      setSessionRetryTick((t) => t + 1);
     } catch (err) {
       setColabAuthError(err instanceof Error ? err.message : 'Falha ao desconectar conta Google.');
     } finally {
@@ -1029,8 +1108,9 @@ export default function App() {
                   workerStatus={workerStatus}
                   googleUser={googleUser}
                   googleAccessToken={googleAccessToken}
+                  googleLoginExpiresAt={googleLoginExpiresAt}
                   colabBusy={colabAuthBusy}
-                  onGoogleConnect={handleGoogleConnect}
+                  onGoogleConnect={() => handleGoogleConnect()}
                   onUploadSource={handleUploadSource}
                   onCreateAndUpload={handleCreateAndUpload}
                   onSaveConfig={handleSaveConfig}
@@ -1090,10 +1170,12 @@ export default function App() {
         workerToken={effectiveWorkerToken}
         activeJob={activeJob}
         googleUser={googleUser}
+        googleLoginExpiresAt={googleLoginExpiresAt}
+        hasGoogleAccessToken={Boolean(googleAccessToken)}
         colabInspect={colabInspect}
         colabBusy={colabAuthBusy}
         colabError={colabAuthError}
-        onGoogleConnect={handleGoogleConnect}
+        onGoogleConnect={() => handleGoogleConnect()}
         onGoogleDisconnect={handleGoogleDisconnect}
         onInspectColab={() => handleInspectColab()}
         onSilentInspectColab={handleSilentInspectColab}

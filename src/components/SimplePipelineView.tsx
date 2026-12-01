@@ -60,6 +60,7 @@ interface SimplePipelineViewProps {
   workerStatus: WorkerStatus;
   googleUser?: GoogleUserInfo | null;
   googleAccessToken?: string | null;
+  googleLoginExpiresAt?: number | null;
   colabBusy?: boolean;
   onGoogleConnect?: () => Promise<void>;
   onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<void>;
@@ -122,6 +123,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   workerStatus,
   googleUser = null,
   googleAccessToken = null,
+  googleLoginExpiresAt = null,
   colabBusy = false,
   onGoogleConnect,
   onUploadSource,
@@ -653,9 +655,11 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   Upload do Vídeo
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  {googleUser
+                  {googleUser && googleAccessToken
                     ? 'Envio, Colab e download direto pelo seu Google Drive (sem gastar banda do servidor).'
-                    : 'Envie o arquivo pelo navegador ou conecte sua conta Google para enviar direto ao seu Drive.'}
+                    : googleUser
+                      ? 'Login Google salvo por 14 dias. Reative o acesso ao Drive/Colab em 1 clique quando quiser enviar ou processar.'
+                      : 'Envie o arquivo pelo navegador ou conecte sua conta Google para enviar direto ao seu Drive.'}
                 </p>
               </div>
             </div>
@@ -689,7 +693,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
           {/* Zero-bandwidth Google Drive Mode Bar */}
           <div className="mt-4">
-            {googleUser ? (
+            {googleUser && googleAccessToken ? (
               <div
                 data-testid="drive-mode-active"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/25 px-3.5 py-2.5 text-xs"
@@ -702,6 +706,32 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   </span>
                 </div>
                 <span className="font-mono text-[11px] text-emerald-300/90">0 MB no servidor</span>
+              </div>
+            ) : googleUser ? (
+              <div
+                data-testid="drive-mode-saved-login"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-950/20 px-3.5 py-2.5 text-xs text-slate-200"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Cloud className="h-4 w-4 shrink-0 text-amber-300" />
+                  <span>
+                    Conta Google salva (<strong className="text-white">{googleUser.email}</strong>) · login válido por 14 dias
+                    {googleLoginExpiresAt
+                      ? ` (até ${new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')})`
+                      : ''}
+                    .
+                  </span>
+                </div>
+                {onGoogleConnect && (
+                  <button
+                    type="button"
+                    disabled={colabBusy}
+                    onClick={() => void onGoogleConnect()}
+                    className="btn-indigo-glow rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {colabBusy ? 'Reativando...' : 'Reativar Google Drive / Colab'}
+                  </button>
+                )}
               </div>
             ) : (
               <div
@@ -962,7 +992,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
           {!workerStatus.connected && job.hasUploadedSource && job.status === 'waiting_colab' && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.08] pt-3.5 text-xs text-slate-300">
-              {googleUser ? (
+              {googleUser && googleAccessToken ? (
                 <>
                   <span className="text-emerald-300">
                     Google conectado ({googleUser.email}). Clique em <strong className="text-white">Interpolar no Colab</strong> para iniciar automaticamente na GPU.
@@ -974,6 +1004,31 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   >
                     Gerenciar Colab →
                   </button>
+                </>
+              ) : googleUser ? (
+                <>
+                  <span className="text-amber-200">
+                    Conta Google salva ({googleUser.email}). Reative o acesso do Colab em 1 clique para iniciar automaticamente na GPU.
+                  </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {onGoogleConnect && (
+                      <button
+                        type="button"
+                        disabled={colabBusy}
+                        onClick={() => void onGoogleConnect()}
+                        className="btn-indigo-glow rounded-xl px-3 py-1.5 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {colabBusy ? 'Reativando...' : 'Reativar acesso →'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenColabModal('auto')}
+                      className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
+                    >
+                      Gerenciar Colab →
+                    </button>
+                  </div>
                 </>
               ) : (
                 <>

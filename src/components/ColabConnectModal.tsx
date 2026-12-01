@@ -49,6 +49,8 @@ interface ColabConnectModalProps {
   workerToken: string;
   activeJob: VideoJob | null;
   googleUser: GoogleUserInfo | null;
+  googleLoginExpiresAt?: number | null;
+  hasGoogleAccessToken?: boolean;
   colabInspect: ColabInspectResult | null;
   colabBusy: boolean;
   colabError: string | null;
@@ -73,6 +75,8 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   workerToken,
   activeJob,
   googleUser,
+  googleLoginExpiresAt = null,
+  hasGoogleAccessToken = true,
   colabInspect,
   colabBusy,
   colabError,
@@ -97,7 +101,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   }, [open, initialTab]);
 
   useEffect(() => {
-    if (!open || !googleUser) return;
+    if (!open || !googleUser || !hasGoogleAccessToken) return;
     const pollFn = onSilentInspectColab || onInspectColab;
     const intervalMs = activeJob?.status === 'running' ? 4000 : 7000;
     const timer = setInterval(() => {
@@ -106,13 +110,13 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
       }
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [open, googleUser, colabBusy, activeJob?.status, onSilentInspectColab, onInspectColab]);
+  }, [open, googleUser, hasGoogleAccessToken, colabBusy, activeJob?.status, onSilentInspectColab, onInspectColab]);
 
   useEffect(() => {
-    if (!open || !googleUser) return;
+    if (!open || !googleUser || !hasGoogleAccessToken) return;
     const pollFn = onSilentInspectColab || onInspectColab;
     void pollFn();
-  }, [open, googleUser, activeJob?.status, activeJob?.stage, onSilentInspectColab, onInspectColab]);
+  }, [open, googleUser, hasGoogleAccessToken, activeJob?.status, activeJob?.stage, onSilentInspectColab, onInspectColab]);
 
   useEffect(() => {
     if (open && modalLogsRef.current) {
@@ -292,6 +296,15 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                           <p className="truncate text-[11px] text-slate-400">
                             {googleUser.email}
                           </p>
+                          {googleLoginExpiresAt && (
+                            <p
+                              data-testid="google-login-validity"
+                              className="mt-0.5 text-[11px] text-emerald-300/90"
+                            >
+                              Login salvo por 14 dias · válido até{' '}
+                              {new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -306,11 +319,31 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                       </button>
                     </div>
 
+                    {!hasGoogleAccessToken && (
+                      <div
+                        data-testid="colab-token-reactivate-banner"
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-950/25 p-3.5 text-xs text-amber-100"
+                      >
+                        <p className="min-w-0 flex-1 leading-relaxed text-slate-200">
+                          Seu login Google continua salvo, mas a permissão temporária de 1 hora do Colab/Drive expirou após atualização ou tempo inativo.
+                        </p>
+                        <button
+                          type="button"
+                          disabled={colabBusy}
+                          onClick={() => void onGoogleConnect()}
+                          className="btn-indigo-glow inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50 shrink-0"
+                        >
+                          <Zap className="h-3.5 w-3.5 text-sky-300" />
+                          {colabBusy ? 'Reativando...' : 'Reativar acesso Colab / Drive'}
+                        </button>
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2.5 border-t border-indigo-300/[0.08] pt-3.5">
                       <button
                         type="button"
                         disabled={colabBusy}
-                        onClick={() => void onInspectColab()}
+                        onClick={() => void (hasGoogleAccessToken ? onInspectColab() : onGoogleConnect())}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-50"
                       >
                         <RefreshCw className={`h-3.5 w-3.5 text-sky-400 ${colabBusy ? 'animate-spin' : ''}`} />
@@ -320,7 +353,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                       <button
                         type="button"
                         disabled={colabBusy}
-                        onClick={() => void onProvisionRuntime()}
+                        onClick={() => void (hasGoogleAccessToken ? onProvisionRuntime() : onGoogleConnect())}
                         className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50"
                       >
                         <Cpu className="h-3.5 w-3.5" />

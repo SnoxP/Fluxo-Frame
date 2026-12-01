@@ -1,8 +1,10 @@
 import { getApp, getApps, initializeApp, type FirebaseOptions } from 'firebase/app';
 import {
   GoogleAuthProvider,
+  browserLocalPersistence,
   getAuth,
   onAuthStateChanged,
+  setPersistence,
   signInWithPopup,
   type Auth,
   type User,
@@ -13,6 +15,86 @@ export const COLAB_SCOPES = [
   'https://www.googleapis.com/auth/colaboratory',
   'https://www.googleapis.com/auth/drive.file',
 ];
+
+export const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
+
+const AUTH_META_DB = 'fluxoframe_auth_meta';
+const AUTH_META_STORE = 'session';
+const AUTH_META_KEY = 'google_login_window';
+
+interface SavedGoogleLoginMeta {
+  uid: string;
+  email: string;
+  loginAt: number;
+  expiresAt: number;
+}
+
+function openAuthMetaDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(AUTH_META_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(AUTH_META_STORE)) {
+          db.createObjectStore(AUTH_META_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function readLoginMeta(): Promise<SavedGoogleLoginMeta | null> {
+  const db = await openAuthMetaDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(AUTH_META_STORE, 'readonly');
+      const store = tx.objectStore(AUTH_META_STORE);
+      const req = store.get(AUTH_META_KEY);
+      req.onsuccess = () => resolve((req.result as SavedGoogleLoginMeta | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writeLoginMeta(meta: SavedGoogleLoginMeta): Promise<void> {
+  const db = await openAuthMetaDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(AUTH_META_STORE, 'readwrite');
+      const store = tx.objectStore(AUTH_META_STORE);
+      store.put(meta, AUTH_META_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function clearLoginMeta(): Promise<void> {
+  const db = await openAuthMetaDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(AUTH_META_STORE, 'readwrite');
+      const store = tx.objectStore(AUTH_META_STORE);
+      store.delete(AUTH_META_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
 
 type FirebaseAppletConfig = FirebaseOptions & { oAuthClientId?: string };
 
@@ -57,20 +139,31 @@ function getFirebaseAuthInstance(): Auth | null {
   const config = resolveFirebaseConfig();
   if (!config) return null;
   const app = getApps().length > 0 ? getApp() : initializeApp(config);
-  cachedAuth = getAuth(app);
+  const auth = getAuth(app);
+  void setPersistence(auth, browserLocalPersistence).catch(() => {});
+  cachedAuth = auth;
   return cachedAuth;
 }
 
-const colabProvider = new GoogleAuthProvider();
-for (const scope of COLAB_SCOPES) {
-  colabProvider.addScope(scope);
+function buildColabProvider(loginHintEmail?: string): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  for (const scope of COLAB_SCOPES) {
+    provider.addScope(scope);
+  }
+  if (loginHintEmail && loginHintEmail.trim()) {
+    provider.setCustomParameters({
+      login_hint: loginHintEmail.trim(),
+    });
+  } else {
+    provider.setCustomParameters({
+      prompt: 'select_account',
+    });
+  }
+  return provider;
 }
-colabProvider.setCustomParameters({
-  prompt: 'select_account',
-});
 
 let isSigningIn = false;
-// Strictly held in memory (never stored in localStorage or sessionStorage)
+// Access token is kept strictly in memory (never in localStorage or sessionStorage)
 let cachedGoogleAccessToken: string | null = null;
 
 function mapFirebaseUser(user: User): GoogleUserInfo {
@@ -82,8 +175,15 @@ function mapFirebaseUser(user: User): GoogleUserInfo {
   };
 }
 
+export interface RestoredGoogleAuth {
+  user: GoogleUserInfo;
+  idToken: string;
+  accessToken: string | null;
+  expiresAt: number;
+}
+
 export function initGoogleAuth(
-  onAuthReady: (user: GoogleUserInfo, accessToken: string) => void,
+  onAuthRestored: (restored: RestoredGoogleAuth) => void,
   onAuthCleared: () => void
 ): () => void {
   const auth = getFirebaseAuthInstance();
@@ -91,21 +191,79 @@ export function initGoogleAuth(
     onAuthCleared();
     return () => {};
   }
-  return onAuthStateChanged(auth, (fbUser) => {
-    if (fbUser && cachedGoogleAccessToken) {
-      onAuthReady(mapFirebaseUser(fbUser), cachedGoogleAccessToken);
-      return;
-    }
-    if (!isSigningIn) {
-      cachedGoogleAccessToken = null;
-      onAuthCleared();
-    }
+  let cancelled = false;
+  const unsub = onAuthStateChanged(auth, (fbUser) => {
+    void (async () => {
+      if (cancelled) return;
+      if (!fbUser) {
+        if (!isSigningIn) {
+          cachedGoogleAccessToken = null;
+          await clearLoginMeta();
+          if (!cancelled) onAuthCleared();
+        }
+        return;
+      }
+
+      const now = Date.now();
+      const existingMeta = await readLoginMeta();
+      let expiresAt: number;
+      if (existingMeta && existingMeta.uid === fbUser.uid) {
+        expiresAt = existingMeta.expiresAt;
+      } else {
+        const lastSignInMs = fbUser.metadata.lastSignInTime
+          ? Date.parse(fbUser.metadata.lastSignInTime)
+          : NaN;
+        const baseTs = Number.isFinite(lastSignInMs) ? lastSignInMs : now;
+        expiresAt = baseTs + TWO_WEEKS_MS;
+        await writeLoginMeta({
+          uid: fbUser.uid,
+          email: fbUser.email || '',
+          loginAt: baseTs,
+          expiresAt,
+        });
+      }
+
+      if (expiresAt <= now) {
+        cachedGoogleAccessToken = null;
+        await clearLoginMeta();
+        try {
+          await auth.signOut();
+        } catch {
+          // Ignore signOut error during auto-expiry
+        }
+        if (!cancelled) onAuthCleared();
+        return;
+      }
+
+      try {
+        const idToken = await fbUser.getIdToken();
+        if (!cancelled) {
+          onAuthRestored({
+            user: mapFirebaseUser(fbUser),
+            idToken,
+            accessToken: cachedGoogleAccessToken,
+            expiresAt,
+          });
+        }
+      } catch {
+        if (!cancelled && !isSigningIn) {
+          cachedGoogleAccessToken = null;
+          onAuthCleared();
+        }
+      }
+    })();
   });
+  return () => {
+    cancelled = true;
+    unsub();
+  };
 }
 
-export async function googleColabSignIn(): Promise<{
+export async function googleColabSignIn(loginHintEmail?: string): Promise<{
   user: GoogleUserInfo;
   accessToken: string;
+  idToken: string;
+  expiresAt: number;
 }> {
   const auth = getFirebaseAuthInstance();
   if (!auth) {
@@ -115,15 +273,28 @@ export async function googleColabSignIn(): Promise<{
   }
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, colabProvider);
+    await setPersistence(auth, browserLocalPersistence).catch(() => {});
+    const provider = buildColabProvider(loginHintEmail);
+    const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Não foi possível obter o token de acesso do Google Colab.');
     }
     cachedGoogleAccessToken = credential.accessToken;
+    const now = Date.now();
+    const expiresAt = now + TWO_WEEKS_MS;
+    await writeLoginMeta({
+      uid: result.user.uid,
+      email: result.user.email || '',
+      loginAt: now,
+      expiresAt,
+    });
+    const idToken = await result.user.getIdToken();
     return {
       user: mapFirebaseUser(result.user),
       accessToken: cachedGoogleAccessToken,
+      idToken,
+      expiresAt,
     };
   } catch (err: unknown) {
     const code =
@@ -153,8 +324,13 @@ export async function getGoogleAccessToken(): Promise<string | null> {
   return cachedGoogleAccessToken;
 }
 
+export function setInMemoryGoogleAccessToken(token: string | null): void {
+  cachedGoogleAccessToken = token;
+}
+
 export async function googleColabSignOut(): Promise<void> {
   cachedGoogleAccessToken = null;
+  await clearLoginMeta();
   const auth = getFirebaseAuthInstance();
   if (auth) {
     await auth.signOut();
