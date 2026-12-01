@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Clock,
   Home,
-  Link2,
   Menu,
   Radio,
   Sparkles,
@@ -15,7 +14,6 @@ import type {
   ColabRuntimeInfo,
   CreateJobPayload,
   GoogleUserInfo,
-  UserAccount,
   VideoJob,
   WorkerStatus,
 } from './types/interpolation';
@@ -40,7 +38,6 @@ import { JobSidebar } from './components/JobSidebar';
 import { SimplePipelineView } from './components/SimplePipelineView';
 import { ColabConnectModal } from './components/ColabConnectModal';
 import { NewJobModal } from './components/NewJobModal';
-import { AuthModal } from './components/AuthModal';
 import { LegalPage } from './components/LegalPage';
 
 function normalizeAppPath(rawPath: string): '/' | '/privacidade' | '/termos' {
@@ -91,9 +88,6 @@ export default function App() {
   });
 
   // Held strictly in React memory (never persisted in localStorage/sessionStorage)
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [workerToken, setWorkerToken] = useState<string>('');
-  const [user, setUser] = useState<UserAccount | null>(null);
   const [guestSession, setGuestSession] = useState<{ token: string; workerToken: string } | null>(null);
   const [sessionRetryTick, setSessionRetryTick] = useState(0);
 
@@ -110,7 +104,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [colabModalOpen, setColabModalOpen] = useState(false);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [colabModalTab, setColabModalTab] = useState<'auto' | 'manual'>('auto');
   const [pendingDeleteDriveJob, setPendingDeleteDriveJob] = useState<VideoJob | null>(null);
   const [deletingDriveJob, setDeletingDriveJob] = useState(false);
   const [deleteDriveError, setDeleteDriveError] = useState<string | null>(null);
@@ -132,8 +126,8 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  const activeBearerToken = authToken ?? guestSession?.token ?? null;
-  const effectiveWorkerToken = authToken ? workerToken : (guestSession?.workerToken ?? '');
+  const activeBearerToken = guestSession?.token ?? null;
+  const effectiveWorkerToken = guestSession?.workerToken ?? '';
 
   const authHeaders = useCallback((): Record<string, string> => {
     return activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {};
@@ -186,7 +180,6 @@ export default function App() {
           publicBaseUrl?: string;
           knownBaseUrls?: string[];
           workerStatus?: WorkerStatus;
-          user?: UserAccount | null;
         };
         if (cfg.publicBaseUrl) setPublicBaseUrl(cfg.publicBaseUrl);
         if (Array.isArray(cfg.knownBaseUrls) && cfg.knownBaseUrls.length > 0) {
@@ -219,7 +212,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (authToken || guestSession) return;
+    if (guestSession) return;
     let cancelled = false;
     (async () => {
       try {
@@ -239,7 +232,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authToken, guestSession, sessionRetryTick]);
+  }, [guestSession, sessionRetryTick]);
 
   useEffect(() => {
     if (!activeBearerToken) return;
@@ -375,7 +368,7 @@ export default function App() {
     return {
       id: DRAFT_JOB_ID,
       token: '',
-      ownerId: user?.id ?? 'guest',
+      ownerId: 'guest',
       title: draftConfig.title,
       fileName: draftConfig.fileName || 'video_entrada.mp4',
       fileSizeBytes: draftConfig.fileSizeBytes ?? 0,
@@ -410,30 +403,25 @@ export default function App() {
       createdAt: now,
       updatedAt: now,
     };
-  }, [draftConfig, user?.id]);
+  }, [draftConfig]);
 
   const displayedJob = activeJob ?? draftJob;
   const isDraftJob = !activeJob;
 
-  const handleAuthSuccess = (nextToken: string, nextWorkerToken: string, nextUser: UserAccount) => {
-    setAuthToken(nextToken);
-    setWorkerToken(nextWorkerToken);
-    setUser(nextUser);
-    setGuestSession(null);
-    setJobs([]);
-    setActiveJobId(null);
-    setLoading(true);
-  };
+  const isColabActive =
+    workerStatus.connected ||
+    (Boolean(googleAccessToken) &&
+      !colabAuthError &&
+      Boolean(
+        colabInspect?.connected ||
+          colabInspect?.activeGpuRuntime ||
+          activeJob?.status === 'running'
+      ));
 
-  const handleLogout = () => {
-    setAuthToken(null);
-    setWorkerToken('');
-    setUser(null);
-    setGuestSession(null);
-    setJobs([]);
-    setActiveJobId(null);
-    setLoading(true);
-  };
+  const openColabModal = useCallback((tab: 'auto' | 'manual' = 'auto') => {
+    setColabModalTab(tab);
+    setColabModalOpen(true);
+  }, []);
 
   const handleRetryConnection = () => {
     setError(null);
@@ -673,6 +661,37 @@ export default function App() {
     [colabHeaders, googleAccessToken]
   );
 
+  const handleSilentInspectColab = useCallback(async () => {
+    try {
+      const workerRes = await fetch('/api/worker/status', {
+        headers: authHeaders(),
+        cache: 'no-store',
+      });
+      if (workerRes.ok) {
+        const st = (await workerRes.json()) as WorkerStatus;
+        setWorkerStatus(st);
+      }
+    } catch {
+      // Silent background worker status poll
+    }
+
+    if (!googleAccessToken) return;
+    try {
+      const res = await fetch('/api/colab/inspect', {
+        method: 'POST',
+        headers: colabHeaders(googleAccessToken),
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as ColabInspectResult | null;
+      if (data) {
+        setColabInspect(data);
+        setColabAuthError(null);
+      }
+    } catch {
+      // Silent background sync inside modal
+    }
+  }, [authHeaders, colabHeaders, googleAccessToken]);
+
   const handleGoogleConnect = async () => {
     setColabAuthBusy(true);
     setColabAuthError(null);
@@ -825,13 +844,10 @@ export default function App() {
         jobs={jobs}
         activeJobId={activeJobId}
         mobileOpen={mobileMenuOpen}
-        user={user}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectJob={(jobId) => setActiveJobId(jobId)}
         onDeleteJob={handleDeleteJob}
         onOpenNewModal={() => setNewModalOpen(true)}
-        onOpenAuth={() => setAuthModalOpen(true)}
-        onLogout={handleLogout}
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col studio-ambient-bg overflow-hidden">
@@ -896,25 +912,28 @@ export default function App() {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => setColabModalOpen(true)}
+              data-testid="colab-header-status-btn"
+              onClick={() => openColabModal('auto')}
               className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
-                workerStatus.connected || googleUser
+                isColabActive
                   ? 'border-emerald-400/45 bg-emerald-950/45 text-emerald-300 shadow-[0_0_20px_-6px_rgba(16,185,129,0.55)] hover:border-emerald-300/70'
-                  : 'border-indigo-300/[0.16] bg-[#0D1326]/90 text-slate-200 hover:border-indigo-400/60 hover:bg-[#131C36] hover:text-white'
+                  : 'border-rose-500/55 bg-rose-600/20 text-rose-200 shadow-[0_0_20px_-6px_rgba(244,63,94,0.5)] hover:border-rose-400/80 hover:bg-rose-600/30 hover:text-white'
               }`}
             >
-              {workerStatus.connected || googleUser ? (
+              {isColabActive ? (
                 <Radio className="h-3.5 w-3.5 text-emerald-400" />
               ) : (
-                <Link2 className="h-3.5 w-3.5 text-sky-400" />
+                <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
               )}
-              {workerStatus.connected
-                ? `Colab: ${workerStatus.gpuName || 'Conectado'}`
-                : colabInspect?.activeGpuRuntime
-                  ? `Colab Auto: ${colabInspect.activeGpuRuntime.accelerator || 'GPU'}`
-                  : googleUser
-                    ? `Colab Auto (${googleUser.name.split(' ')[0]})`
-                    : 'Conectar Google Colab'}
+              {!isColabActive
+                ? 'Desconectado do Colab'
+                : workerStatus.connected
+                  ? `Colab: ${workerStatus.gpuName || 'Conectado'}`
+                  : colabInspect?.activeGpuRuntime
+                    ? `Colab Auto: ${colabInspect.activeGpuRuntime.accelerator || 'GPU'}`
+                    : googleUser
+                      ? `Colab Auto (${googleUser.name.split(' ')[0]})`
+                      : 'Colab Conectado'}
             </button>
           </div>
         </header>
@@ -1006,6 +1025,7 @@ export default function App() {
                 <SimplePipelineView
                   job={displayedJob}
                   isDraft={isDraftJob}
+                  isColabActive={isColabActive}
                   workerStatus={workerStatus}
                   googleUser={googleUser}
                   googleAccessToken={googleAccessToken}
@@ -1018,7 +1038,7 @@ export default function App() {
                   onCancel={handleCancel}
                   onSimulate={handleSimulate}
                   onReset={handleReset}
-                  onOpenColabModal={() => setColabModalOpen(true)}
+                  onOpenColabModal={(tab) => openColabModal(tab ?? 'auto')}
                 />
               </div>
             )}
@@ -1059,6 +1079,8 @@ export default function App() {
 
       <ColabConnectModal
         open={colabModalOpen}
+        initialTab={colabModalTab}
+        isColabActive={isColabActive}
         onClose={() => setColabModalOpen(false)}
         publicBaseUrl={publicBaseUrl}
         knownBaseUrls={knownBaseUrls}
@@ -1074,14 +1096,9 @@ export default function App() {
         onGoogleConnect={handleGoogleConnect}
         onGoogleDisconnect={handleGoogleDisconnect}
         onInspectColab={() => handleInspectColab()}
+        onSilentInspectColab={handleSilentInspectColab}
         onProvisionRuntime={handleProvisionColabRuntime}
         onDeleteRuntime={handleDeleteColabRuntime}
-      />
-
-      <AuthModal
-        open={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        onAuthSuccess={handleAuthSuccess}
       />
 
       {pendingDeleteDriveJob && (

@@ -305,6 +305,7 @@ export class ColabMcpClient {
   private readonly projectId: string;
   private readonly fetchFn: typeof fetch;
   private sessionId: string | null = null;
+  private omitQuotaProject = false;
   private rpcId = 0;
 
   constructor(opts: { accessToken: string; projectId: string; fetchFn?: typeof fetch }) {
@@ -322,14 +323,17 @@ export class ColabMcpClient {
   private async postRpc(
     method: string,
     params?: Record<string, unknown>,
-    isNotification = false
+    isNotification = false,
+    allowQuotaHeaderFallback = true
   ): Promise<Record<string, unknown>> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
       Authorization: `Bearer ${this.accessToken}`,
-      'X-Goog-User-Project': this.projectId,
     };
+    if (!this.omitQuotaProject && this.projectId) {
+      headers['X-Goog-User-Project'] = this.projectId;
+    }
     if (this.sessionId) {
       headers['Mcp-Session-Id'] = this.sessionId;
     }
@@ -370,6 +374,20 @@ export class ColabMcpClient {
       } catch (e) {
         if (e instanceof ColabMcpError) detail = e.message;
       }
+
+      const lowerDetail = detail.toLowerCase();
+      if (
+        res.status === 403 &&
+        allowQuotaHeaderFallback &&
+        !this.omitQuotaProject &&
+        (lowerDetail.includes('serviceusage.services.use') ||
+          lowerDetail.includes('permission to use project') ||
+          lowerDetail.includes('caller does not have'))
+      ) {
+        this.omitQuotaProject = true;
+        return this.postRpc(method, params, isNotification, false);
+      }
+
       throw new ColabMcpError(
         translateColabErrorToPortuguese(`HTTP ${res.status}: ${detail}`),
         { status: res.status }

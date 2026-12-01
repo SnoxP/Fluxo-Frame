@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -12,6 +12,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Terminal,
   Trash2,
   X,
   Zap,
@@ -28,6 +29,8 @@ import {
   buildColabSnippet,
   buildColabWorkerNotebook,
   buildColabWorkerSnippet,
+  formatEta,
+  getStageLabel,
   isAiStudioUrl,
   normalizeWorkerBaseUrls,
 } from '../utils/interpolation';
@@ -35,6 +38,8 @@ import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface ColabConnectModalProps {
   open: boolean;
+  initialTab?: 'auto' | 'manual';
+  isColabActive: boolean;
   onClose: () => void;
   publicBaseUrl: string;
   knownBaseUrls?: string[];
@@ -50,12 +55,15 @@ interface ColabConnectModalProps {
   onGoogleConnect: () => Promise<void>;
   onGoogleDisconnect: () => Promise<void>;
   onInspectColab: () => Promise<void>;
+  onSilentInspectColab?: () => Promise<void>;
   onProvisionRuntime: () => Promise<void>;
   onDeleteRuntime: (runtimeName: string) => Promise<void>;
 }
 
 export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   open,
+  initialTab = 'auto',
+  isColabActive,
   onClose,
   publicBaseUrl,
   knownBaseUrls = [],
@@ -71,14 +79,46 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   onGoogleConnect,
   onGoogleDisconnect,
   onInspectColab,
+  onSilentInspectColab,
   onProvisionRuntime,
   onDeleteRuntime,
 }) => {
-  const [connectionTab, setConnectionTab] = useState<'auto' | 'manual'>('auto');
+  const [connectionTab, setConnectionTab] = useState<'auto' | 'manual'>(initialTab);
   const [manualMode, setManualMode] = useState<'worker' | 'single'>('worker');
   const [copied, setCopied] = useState(false);
   const [customUrlInput, setCustomUrlInput] = useState('');
   const [confirmDeleteRuntime, setConfirmDeleteRuntime] = useState<string | null>(null);
+  const modalLogsRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setConnectionTab(initialTab);
+    }
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open || !googleUser) return;
+    const pollFn = onSilentInspectColab || onInspectColab;
+    const intervalMs = activeJob?.status === 'running' ? 4000 : 7000;
+    const timer = setInterval(() => {
+      if (!colabBusy) {
+        void pollFn();
+      }
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [open, googleUser, colabBusy, activeJob?.status, onSilentInspectColab, onInspectColab]);
+
+  useEffect(() => {
+    if (!open || !googleUser) return;
+    const pollFn = onSilentInspectColab || onInspectColab;
+    void pollFn();
+  }, [open, googleUser, activeJob?.status, activeJob?.stage, onSilentInspectColab, onInspectColab]);
+
+  useEffect(() => {
+    if (open && modalLogsRef.current) {
+      modalLogsRef.current.scrollTop = modalLogsRef.current.scrollHeight;
+    }
+  }, [open, activeJob?.logs.length]);
 
   const combinedUrls = useMemo(
     () => normalizeWorkerBaseUrls(publicBaseUrl, [...knownBaseUrls, ...extraUrls]),
@@ -138,7 +178,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   };
 
   const activeRuntime = colabInspect?.activeGpuRuntime ?? null;
-  const headerConnected = workerStatus.connected || Boolean(googleUser);
+  const headerConnected = workerStatus.connected || isColabActive;
 
   return (
     <div
@@ -155,17 +195,25 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
             </h2>
             <span
               className={`inline-flex items-center gap-1.5 text-xs font-medium ${
-                headerConnected ? 'text-emerald-400' : 'text-slate-400'
+                activeJob?.status === 'running'
+                  ? 'text-sky-300'
+                  : headerConnected
+                    ? 'text-emerald-400'
+                    : 'text-rose-400'
               }`}
             >
-              <Radio className="h-3.5 w-3.5" />
-              {workerStatus.connected
-                ? `Conectado (${workerStatus.gpuName || 'GPU'})`
-                : activeRuntime
-                  ? `GPU Pronta (${activeRuntime.accelerator || 'Colab'})`
-                  : googleUser
-                    ? 'Google conectado'
-                    : 'Aguardando conexão'}
+              <Radio
+                className={`h-3.5 w-3.5 ${activeJob?.status === 'running' ? 'animate-pulse' : ''}`}
+              />
+              {activeJob?.status === 'running'
+                ? `Rodando no Colab (${activeJob.progressPercent.toFixed(0)}%)`
+                : workerStatus.connected
+                  ? `Conectado (${workerStatus.gpuName || 'GPU'})`
+                  : activeRuntime
+                    ? `GPU Pronta (${activeRuntime.accelerator || 'Colab'})`
+                    : headerConnected
+                      ? 'Colab Auto conectado'
+                      : 'Desconectado do Colab'}
             </span>
           </div>
           <button
@@ -367,6 +415,103 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {activeJob &&
+                (activeJob.status === 'running' ||
+                  activeJob.queuedForWorker ||
+                  activeJob.status === 'error' ||
+                  activeJob.logs.length > 1) && (
+                  <div
+                    data-testid="colab-modal-live-run"
+                    className="rounded-xl border border-sky-400/25 bg-[#070B1A]/95 p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Terminal className="h-4 w-4 shrink-0 text-sky-400" />
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-semibold text-white">
+                            Sincronização em tempo real · {activeJob.title}
+                          </p>
+                          <p className="truncate text-[11px] text-slate-400">
+                            {activeJob.status === 'error'
+                              ? activeJob.errorMessage || 'Erro na execução'
+                              : activeJob.queuedForWorker
+                                ? 'Aguardando o Worker do Colab assumir a tarefa...'
+                                : getStageLabel(activeJob.stage)}
+                          </p>
+                        </div>
+                      </div>
+                      <span className="font-mono text-xs font-semibold text-sky-300 tabular-nums">
+                        {activeJob.progressPercent.toFixed(1)}%
+                      </span>
+                    </div>
+
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#040712] ring-1 ring-indigo-300/[0.12]">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          activeJob.status === 'error'
+                            ? 'bg-rose-500'
+                            : activeJob.status === 'completed'
+                              ? 'bg-emerald-400'
+                              : 'bg-gradient-to-r from-indigo-500 via-sky-400 to-cyan-300'
+                        }`}
+                        style={{ width: `${Math.max(0, Math.min(100, activeJob.progressPercent))}%` }}
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-300 tabular-nums">
+                      <span>GPU: {activeJob.gpuName || activeRuntime?.accelerator || 'Aguardando'}</span>
+                      {activeJob.vramTotalMb ? (
+                        <span>
+                          VRAM: {activeJob.vramUsedMb ?? 0}/{activeJob.vramTotalMb} MB
+                        </span>
+                      ) : null}
+                      <span>
+                        Quadros: {activeJob.currentFrame.toLocaleString('pt-BR')}/
+                        {activeJob.totalTargetFrames.toLocaleString('pt-BR')}
+                      </span>
+                      <span>
+                        Velocidade: {activeJob.processingFps > 0 ? `${activeJob.processingFps.toFixed(1)} fps` : '—'}
+                      </span>
+                      <span>ETA: {formatEta(activeJob.etaSeconds)}</span>
+                    </div>
+
+                    <div
+                      ref={modalLogsRef}
+                      className="max-h-36 overflow-y-auto rounded-lg border border-indigo-300/[0.1] bg-[#040712] p-3 font-mono text-[11px] leading-relaxed"
+                    >
+                      {activeJob.logs.length === 0 ? (
+                        <p className="text-slate-500">Aguardando saída do Google Colab...</p>
+                      ) : (
+                        <ul className="space-y-1">
+                          {activeJob.logs.slice(-40).map((entry) => {
+                            const t = new Date(entry.timestamp).toLocaleTimeString('pt-BR', {
+                              hour12: false,
+                            });
+                            return (
+                              <li key={entry.id} className="flex items-start gap-2">
+                                <span className="shrink-0 text-slate-500 tabular-nums">{t}</span>
+                                <span
+                                  className={
+                                    entry.level === 'error'
+                                      ? 'text-rose-300'
+                                      : entry.level === 'warn'
+                                        ? 'text-amber-300'
+                                        : entry.level === 'success'
+                                          ? 'text-emerald-300'
+                                          : 'text-slate-300'
+                                  }
+                                >
+                                  {entry.message}
+                                </span>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                )}
 
               <div className="rounded-lg border border-white/[0.07] bg-[#080B11] p-3.5 space-y-2.5">
                 <div className="flex items-center gap-2 text-xs font-medium text-slate-200">

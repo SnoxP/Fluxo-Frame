@@ -445,7 +445,7 @@ function applyProgressUpdate(job: VideoJob, body: ProgressWebhookPayload): Video
 
   if (body.logMessage && body.logMessage.trim()) {
     const newEntry = createLog(body.logLevel || 'info', body.logMessage.trim(), now);
-    updated.logs = [...updated.logs.slice(-119), newEntry];
+    updated.logs = [...updated.logs.slice(-299), newEntry];
   }
 
   return updated;
@@ -598,7 +598,7 @@ async function startServer() {
         sourceUrl: `/api/jobs/${job.id}/source`,
         updatedAt: now,
         logs: [
-          ...job.logs.slice(-119),
+          ...job.logs.slice(-299),
           createLog(
             'info',
             `[${job.title} · ${nextFileName}] Vídeo recebido em ${totalChunks} parte(s) (${(totalBytes / (1024 * 1024)).toFixed(1)} MB). Pronto para o Colab.`,
@@ -678,7 +678,7 @@ async function startServer() {
         sourceUrl: `/api/jobs/${job.id}/source`,
         updatedAt: now,
         logs: [
-          ...job.logs.slice(-119),
+          ...job.logs.slice(-299),
           createLog(
             'info',
             `[${job.title} · ${nextFileName}] Vídeo recebido pelo servidor (${(bytes / (1024 * 1024)).toFixed(1)} MB). Pronto para o Colab.`,
@@ -757,7 +757,7 @@ async function startServer() {
         completedAt: job.completedAt || now,
         updatedAt: now,
         logs: [
-          ...job.logs.slice(-119),
+          ...job.logs.slice(-299),
           createLog(
             'success',
             `[${job.title} · ${job.fileName}] Arquivo interpolado recebido em ${totalChunks} parte(s) do Google Colab (${(totalBytes / (1024 * 1024)).toFixed(1)} MB) e finalizado.`,
@@ -820,7 +820,7 @@ async function startServer() {
         completedAt: job.completedAt || now,
         updatedAt: now,
         logs: [
-          ...job.logs.slice(-119),
+          ...job.logs.slice(-299),
           createLog(
             'success',
             `[${job.title} · ${job.fileName}] Arquivo interpolado recebido do Google Colab (${(bytes / (1024 * 1024)).toFixed(1)} MB) e finalizado.`,
@@ -921,7 +921,7 @@ async function startServer() {
       completedAt: undefined,
       updatedAt: now,
       logs: [
-        ...job.logs.slice(-119),
+        ...job.logs.slice(-299),
         createLog(
           'info',
           `[${job.title} · ${nextFileName}] Vídeo enviado direto para o seu Google Drive (0 MB usados no servidor). Pronto para o Colab.`,
@@ -995,7 +995,7 @@ async function startServer() {
       completedAt: job.completedAt || now,
       updatedAt: now,
       logs: [
-        ...job.logs.slice(-119),
+        ...job.logs.slice(-299),
         createLog(
           'success',
           `[${job.title} · ${job.fileName}] Salvo diretamente no seu Google Drive${sizeLabel} (0 MB usados no servidor).`,
@@ -1206,7 +1206,7 @@ async function startServer() {
       vramTotalMb: nextEntry.vramTotalMb ?? job.vramTotalMb,
       updatedAt: now,
       logs: [
-        ...job.logs.slice(-119),
+        ...job.logs.slice(-299),
         createLog(
           'info',
           `[${job.title} · ${job.fileName}] Colab conectado (${nextEntry.gpuName || 'GPU'}) assumiu a tarefa automaticamente.`,
@@ -1609,7 +1609,7 @@ async function startServer() {
       errorMessage: undefined,
       updatedAt: now,
       logs: [
-        ...job.logs.slice(-119),
+        ...job.logs.slice(-299),
         createLog(
           'info',
           `[${job.title} · ${job.fileName}] Conectando automaticamente à sua conta Google Colab via MCP...`,
@@ -1985,7 +1985,7 @@ async function startServer() {
       errorMessage: undefined,
       updatedAt: now,
       logs: [
-        ...job.logs.slice(-119),
+        ...job.logs.slice(-299),
         createLog('info', `[${job.title} · ${job.fileName}] Tarefa enviada para a fila do Worker Contínuo do Colab.`, now),
       ],
     };
@@ -2023,7 +2023,7 @@ async function startServer() {
       etaSeconds: null,
       errorMessage: undefined,
       updatedAt: now,
-      logs: [...job.logs.slice(-119), createLog('warn', logMsg, now)],
+      logs: [...job.logs.slice(-299), createLog('warn', logMsg, now)],
     };
     jobs[idx] = updated;
     saveJobs(jobs);

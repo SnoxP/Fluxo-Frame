@@ -20,6 +20,7 @@ import {
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  Terminal,
   Upload,
   X,
 } from 'lucide-react';
@@ -55,6 +56,7 @@ import {
 interface SimplePipelineViewProps {
   job: VideoJob;
   isDraft?: boolean;
+  isColabActive?: boolean;
   workerStatus: WorkerStatus;
   googleUser?: GoogleUserInfo | null;
   googleAccessToken?: string | null;
@@ -71,7 +73,7 @@ interface SimplePipelineViewProps {
   onCancel: (jobId: string) => Promise<void>;
   onSimulate: (jobId: string) => Promise<void>;
   onReset: (jobId: string) => Promise<void>;
-  onOpenColabModal: () => void;
+  onOpenColabModal: (tab?: 'auto' | 'manual') => void;
 }
 
 function formatVideoClock(sec: number): string {
@@ -116,6 +118,7 @@ const CODEC_LABELS: Record<OutputCodec, string> = {
 export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   job,
   isDraft = false,
+  isColabActive = false,
   workerStatus,
   googleUser = null,
   googleAccessToken = null,
@@ -131,6 +134,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   onOpenColabModal,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const progressSectionRef = useRef<HTMLElement>(null);
   const logsRef = useRef<HTMLDivElement>(null);
   const origVideoRef = useRef<HTMLVideoElement>(null);
   const interpVideoRef = useRef<HTMLVideoElement>(null);
@@ -138,6 +142,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const compareBoxRef = useRef<HTMLDivElement>(null);
   const draggingSplitRef = useRef(false);
   const uploadingRef = useRef(false);
+  const prevJobIdRef = useRef(job.id);
+  const prevStatusRef = useRef(job.status);
+  const prevQueuedRef = useRef(Boolean(job.queuedForWorker));
 
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
@@ -223,6 +230,24 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       setFpsInspectNote(null);
     }
   }, [job.id, job.title]);
+
+  useEffect(() => {
+    const isSameJob = prevJobIdRef.current === job.id;
+    const statusStarted = prevStatusRef.current !== 'running' && job.status === 'running';
+    const queuedStarted = !prevQueuedRef.current && Boolean(job.queuedForWorker);
+
+    if (job.status === 'running' || job.queuedForWorker || job.status === 'error') {
+      setShowLogs(true);
+    }
+
+    if ((isSameJob && (statusStarted || queuedStarted)) || (job.status === 'running' && statusStarted)) {
+      progressSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    prevJobIdRef.current = job.id;
+    prevStatusRef.current = job.status;
+    prevQueuedRef.current = Boolean(job.queuedForWorker);
+  }, [job.id, job.status, job.queuedForWorker]);
 
   useEffect(() => {
     if (showLogs && logsRef.current) {
@@ -571,7 +596,13 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
   const handleStartColab = async () => {
     setStartErr(null);
+    if (!isColabActive) {
+      onOpenColabModal('auto');
+      return;
+    }
     setStarting(true);
+    setShowLogs(true);
+    progressSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     try {
       await onQueueForWorker(job.id);
     } catch (err) {
@@ -827,7 +858,14 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={!job.hasUploadedSource || starting}
+                disabled={starting || (isColabActive && !job.hasUploadedSource)}
+                title={
+                  !isColabActive
+                    ? 'Conectar GPU no Colab Auto antes de interpolar'
+                    : !job.hasUploadedSource
+                      ? 'Envie um vídeo primeiro para iniciar'
+                      : undefined
+                }
                 onClick={handleStartColab}
                 className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"
               >
@@ -931,7 +969,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={onOpenColabModal}
+                    onClick={() => onOpenColabModal('auto')}
                     className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
                   >
                     Gerenciar Colab →
@@ -954,7 +992,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={onOpenColabModal}
+                      onClick={() => onOpenColabModal('manual')}
                       className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
                     >
                       Conectar manualmente →
@@ -1047,22 +1085,62 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         </section>
 
         {/* 2. PROGRESSO DA INTERPOLAÇÃO */}
-        <section className="studio-surface rounded-2xl p-6">
+        <section
+          ref={progressSectionRef}
+          data-testid="quadro-2-progresso"
+          className="studio-surface scroll-mt-6 rounded-2xl p-6"
+        >
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-center gap-2.5">
-              {job.status === 'running' && (
-                <span className="h-2.5 w-2.5 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
-              )}
-              {job.status === 'completed' && (
-                <CheckCircle2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
-              )}
-              {job.status === 'error' && (
-                <AlertCircle className="h-4 w-4 text-rose-400" aria-hidden="true" />
-              )}
-              <div>
-                <h2 className="font-display text-base font-semibold tracking-tight text-white">
-                  2. Progresso da Interpolação
-                </h2>
+            <div className="flex items-start gap-3">
+              <span
+                aria-hidden="true"
+                className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-violet-500 to-indigo-600 text-xs font-bold text-white shadow-[0_0_16px_rgba(124,58,237,0.5)] ring-1 ring-white/20"
+              >
+                2
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-display text-base font-semibold tracking-tight text-white">
+                    2. Progresso da Interpolação
+                  </h2>
+                  <span
+                    data-testid="quadro-2-status-span"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
+                      job.status === 'running'
+                        ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+                        : job.status === 'completed'
+                          ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                          : job.status === 'error'
+                            ? 'border-rose-400/45 bg-rose-500/15 text-rose-200'
+                            : job.queuedForWorker
+                              ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                              : isColabActive
+                                ? 'border-emerald-400/35 bg-emerald-950/35 text-emerald-300'
+                                : 'border-rose-500/45 bg-rose-600/20 text-rose-200'
+                    }`}
+                  >
+                    {job.status === 'running' && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
+                    )}
+                    {job.status === 'completed' && (
+                      <CheckCircle2 className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                    )}
+                    {job.status === 'error' && (
+                      <AlertCircle className="h-3 w-3 text-rose-400" aria-hidden="true" />
+                    )}
+                    {job.status === 'running'
+                      ? `Colab ao vivo · ${job.progressPercent.toFixed(0)}%`
+                      : job.status === 'completed'
+                        ? 'Concluído'
+                        : job.status === 'error'
+                          ? 'Erro no Colab'
+                          : job.queuedForWorker
+                            ? 'Na fila do Colab'
+                            : isColabActive
+                              ? 'Colab conectado'
+                              : 'Desconectado do Colab'}
+                  </span>
+                </div>
                 <p className={`mt-0.5 text-xs ${job.status === 'error' ? 'font-medium text-rose-400' : 'text-slate-400'}`}>
                   {job.status === 'waiting_colab' && job.queuedForWorker
                     ? 'Na fila aguardando o Google Colab iniciar...'
@@ -1235,34 +1313,52 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             </div>
           </div>
 
-          {/* Optional Logs Toggle */}
+          {/* Live Colab Log Stream (Synced with Colab UI) */}
           <div className="mt-4 border-t border-indigo-300/[0.08] pt-3.5">
-            <button
-              type="button"
-              onClick={() => setShowLogs((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 transition-colors hover:text-white"
-            >
-              {showLogs ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-              Ver registro de eventos ({job.logs.length})
-            </button>
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowLogs((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300 transition-colors hover:text-white"
+              >
+                <Terminal className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />
+                {showLogs ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                Logs do Colab em tempo real ({job.logs.length})
+              </button>
+              {job.status === 'running' && (
+                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-sky-300">
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
+                  Sincronizado
+                </span>
+              )}
+            </div>
 
             {showLogs && (
               <div
                 ref={logsRef}
-                className="mt-3 max-h-48 overflow-y-auto rounded-xl border border-indigo-300/[0.1] bg-[#060916] p-3.5 font-mono text-[11px] leading-relaxed"
+                data-testid="quadro-2-live-logs"
+                className="mt-3 max-h-56 overflow-y-auto rounded-xl border border-indigo-300/[0.12] bg-[#060916] p-3.5 font-mono text-[11px] leading-relaxed"
               >
                 {job.logs.length === 0 ? (
-                  <p className="text-slate-500">Nenhum evento registrado ainda.</p>
+                  <p className="text-slate-500">Nenhum evento registrado ainda. Ao iniciar no Colab, os logs aparecerão aqui em tempo real.</p>
                 ) : (
                   <ul className="space-y-1.5">
                     {job.logs.map((entry) => {
                       const time = new Date(entry.timestamp).toLocaleTimeString('pt-BR', {
                         hour12: false,
                       });
+                      const levelCls =
+                        entry.level === 'error'
+                          ? 'text-rose-300'
+                          : entry.level === 'warn'
+                            ? 'text-amber-300'
+                            : entry.level === 'success'
+                              ? 'text-emerald-300'
+                              : 'text-slate-200';
                       return (
                         <li key={entry.id} className="flex items-start gap-2.5">
-                          <span className="shrink-0 text-slate-500 tabular-nums">{time}</span>
-                          <span className="text-slate-300">{entry.message}</span>
+                          <span className="shrink-0 text-slate-500 tabular-nums">[{time}]</span>
+                          <span className={levelCls}>{entry.message}</span>
                         </li>
                       );
                     })}

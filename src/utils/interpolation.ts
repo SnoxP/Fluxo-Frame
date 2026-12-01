@@ -851,6 +851,9 @@ OUTPUT_CODEC = "${targetCodec}"
 TARGET_CRF = ${targetCrf}
 OUTPUT_VIDEO = f"output_interpolated.{OUTPUT_EXT}"
 _last_ui_draw = 0.0
+_last_progress_log_ts = 0.0
+_last_sent_log_line = ""
+_colab_log_history = []
 _cached_colab_drive_token = None
 
 def get_drive_token():
@@ -1158,12 +1161,17 @@ def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_n
     print(f"  Etapa : {stage_label}{part_txt}")
     print(f"  [{bar}] {pct:5.1f}%")
     print(f"  Quadros: {cur_frame:,} / {tot_frames:,}  |  Velocidade: {fps_now:.1f} fps  |  ETA: {eta_txt}")
+    if _colab_log_history:
+        print("-" * 72)
+        for ln in _colab_log_history[-14:]:
+            print(f"  {ln}")
     print("=" * 72)
 
 class JobCanceledError(Exception):
     pass
 
 def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
+    global _last_progress_log_ts, _last_sent_log_line
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
         "connecting_gpu": "Conectando GPU",
@@ -1176,9 +1184,26 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
         "completed": "Concluído!",
         "error": "Erro no processamento",
     }
+    stage_label = stage_names.get(stage, stage)
+    part_txt = f" (Parte {cur_part}/{tot_parts})" if (tot_parts and tot_parts > 1) else ""
+    eta_txt = f"{eta}s" if eta is not None else "—"
+    vram_txt = f"{vram_used}/{vram_total} MB" if vram_total > 0 else "N/A"
+    now_ts = time.time()
+    effective_log = log
+    if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+        effective_log = f"[{JOB_TITLE} · {ORIG_FILENAME}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
+        _last_progress_log_ts = now_ts
+    if effective_log and effective_log != _last_sent_log_line:
+        _last_sent_log_line = effective_log
+        stamp = time.strftime("%H:%M:%S")
+        _colab_log_history.append(f"{stamp} {effective_log}")
+        if len(_colab_log_history) > 120:
+            del _colab_log_history[:-120]
+    else:
+        effective_log = None
     render_colab_ui(
-        stage_names.get(stage, stage), pct, current_frame, total_frames, proc_fps, eta,
-        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(log)
+        stage_label, pct, current_frame, total_frames, proc_fps, eta,
+        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(effective_log)
     )
     payload = {
         "token": JOB_TOKEN,
@@ -1201,8 +1226,8 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
         payload["totalParts"] = int(tot_parts)
     if error_message:
         payload["errorMessage"] = str(error_message)[:400]
-    if log:
-        payload["logMessage"] = log
+    if effective_log:
+        payload["logMessage"] = effective_log
         payload["logLevel"] = level
     max_attempts = 3 if status in ("completed", "error") else 1
     req_timeout = 20 if status in ("completed", "error") else 10
@@ -1628,6 +1653,9 @@ ${apiBasesPython}
 WORKER_TOKEN = "${escapedToken}"
 UPLOAD_CHUNK_BYTES = ${UPLOAD_CHUNK_BYTES}
 _last_ui_draw = 0.0
+_last_progress_log_ts = 0.0
+_last_sent_log_line = ""
+_colab_log_history = []
 _cached_colab_drive_token = None
 
 def get_drive_token():
@@ -1929,6 +1957,10 @@ def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_fra
     print(f"  Etapa : {stage_label}{part_txt}")
     print(f"  [{bar}] {pct:5.1f}%")
     print(f"  Quadros: {cur_frame:,} / {tot_frames:,}  |  Velocidade: {fps_now:.1f} fps  |  ETA: {eta_txt}")
+    if _colab_log_history:
+        print("-" * 72)
+        for ln in _colab_log_history[-14:]:
+            print(f"  {ln}")
     print("=" * 72)
 
 print("1/3 Preparando Practical-RIFE, scikit-video e pesos do modelo...")
@@ -1971,6 +2003,7 @@ class JobCanceledError(Exception):
     pass
 
 def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_frame=0, total_frames=1, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
+    global _last_progress_log_ts, _last_sent_log_line
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
         "downloading_source": "Baixando vídeo do site",
@@ -1981,9 +2014,26 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
         "completed": "Concluído!",
         "error": "Erro no processamento",
     }
+    stage_label = stage_names.get(stage, stage)
+    part_txt = f" (Parte {cur_part}/{tot_parts})" if (tot_parts and tot_parts > 1) else ""
+    eta_txt = f"{eta}s" if eta is not None else "—"
+    vram_txt = f"{vram_used}/{vram_total} MB" if vram_total > 0 else "N/A"
+    now_ts = time.time()
+    effective_log = log
+    if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+        effective_log = f"[{video_title} · {orig_name}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
+        _last_progress_log_ts = now_ts
+    if effective_log and effective_log != _last_sent_log_line:
+        _last_sent_log_line = effective_log
+        stamp = time.strftime("%H:%M:%S")
+        _colab_log_history.append(f"{stamp} {effective_log}")
+        if len(_colab_log_history) > 120:
+            del _colab_log_history[:-120]
+    else:
+        effective_log = None
     render_colab_ui(
-        video_title, orig_name, stage_names.get(stage, stage), pct, current_frame, total_frames, proc_fps, eta,
-        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(log)
+        video_title, orig_name, stage_label, pct, current_frame, total_frames, proc_fps, eta,
+        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(effective_log)
     )
     payload = {
         "token": token,
@@ -2006,8 +2056,8 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
         payload["totalParts"] = int(tot_parts)
     if error_message:
         payload["errorMessage"] = str(error_message)[:400]
-    if log:
-        payload["logMessage"] = log
+    if effective_log:
+        payload["logMessage"] = effective_log
         payload["logLevel"] = level
     max_attempts = 3 if status in ("completed", "error") else 1
     req_timeout = 20 if status in ("completed", "error") else 10

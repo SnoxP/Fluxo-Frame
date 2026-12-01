@@ -617,3 +617,16 @@ test('buildColabSnippet and buildColabWorkerSnippet support zero-bandwidth Googl
   assert.match(workerPy, /\/api\/jobs\/\{job_id\}\/result\/drive/);
   assert.doesNotMatch(workerPy, /DRIVE_ACCESS_TOKEN/);
 });
+
+test('Colab snippets mirror identical real-time logs between Colab UI and FluxoFrame API', () => {
+  const singlePy = buildColabSnippet(sampleJob, 'https://fluxo-frame.onrender.com');
+  const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_sync');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /_colab_log_history/);
+    assert.match(py, /_last_progress_log_ts/);
+    assert.match(py, /_last_sent_log_line/);
+    assert.match(py, /payload\["logMessage"\] = effective_log/);
+    assert.match(py, /_colab_log_history\.append\(/);
+  }
+});

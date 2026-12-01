@@ -135,3 +135,39 @@ test('URL validation and error translation helpers behave safely', () => {
     /marcar a permissão/i
   );
 });
+
+test('ColabMcpClient retries without X-Goog-User-Project when serviceusage.services.use is denied', async () => {
+  const seenHeaders: Array<Record<string, string>> = [];
+  const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const headers = (init?.headers || {}) as Record<string, string>;
+    seenHeaders.push(headers);
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+
+    if (headers['X-Goog-User-Project']) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            message: 'Caller does not have required permission to use project gen-lang-client-0994562923 (serviceusage.services.use)',
+          },
+        }),
+        { status: 403 }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }),
+      { status: 200 }
+    );
+  }) as typeof fetch;
+
+  const client = new ColabMcpClient({
+    accessToken: 'ya29.external-user',
+    projectId: 'gen-lang-client-0994562923',
+    fetchFn: fakeFetch,
+  });
+
+  await client.initialize();
+  assert.equal(seenHeaders[0]['X-Goog-User-Project'], 'gen-lang-client-0994562923');
+  assert.equal(seenHeaders[1]['X-Goog-User-Project'], undefined);
+});
