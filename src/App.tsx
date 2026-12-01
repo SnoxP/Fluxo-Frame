@@ -98,6 +98,7 @@ export default function App() {
   const [googleUser, setGoogleUser] = useState<GoogleUserInfo | null>(null);
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
   const [googleLoginExpiresAt, setGoogleLoginExpiresAt] = useState<number | null>(null);
+  const [restoringGoogleOAuth, setRestoringGoogleOAuth] = useState(false);
   const [colabInspect, setColabInspect] = useState<ColabInspectResult | null>(null);
   const [colabGpuDetails, setColabGpuDetails] = useState<ColabGpuHardwareDetails | null>(null);
   const [inspectingGpuHardware, setInspectingGpuHardware] = useState(false);
@@ -161,6 +162,9 @@ export default function App() {
 
   const syncGoogleServerSession = useCallback(
     async (idToken: string, accessToken: string | null) => {
+      if (!accessToken) {
+        setRestoringGoogleOAuth(true);
+      }
       try {
         const prevBearer = activeBearerTokenRef.current;
         const res = await fetch('/api/auth/google-session', {
@@ -192,6 +196,8 @@ export default function App() {
         }
       } catch {
         // Silent fallback; client auth state stays intact and can retry on next action
+      } finally {
+        setRestoringGoogleOAuth(false);
       }
     },
     []
@@ -205,8 +211,6 @@ export default function App() {
         if (restored.accessToken) {
           setGoogleAccessToken(restored.accessToken);
           void handleInspectColabRef.current?.(restored.accessToken);
-        } else {
-          setGoogleAccessToken(null);
         }
         void syncGoogleServerSession(restored.idToken, restored.accessToken);
       },
@@ -214,6 +218,7 @@ export default function App() {
         setGoogleUser(null);
         setGoogleAccessToken(null);
         setGoogleLoginExpiresAt(null);
+        setRestoringGoogleOAuth(false);
         setColabInspect(null);
         setColabGpuDetails(null);
         setInspectGpuError(null);
@@ -1031,7 +1036,24 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            {googleUser && (
+              <button
+                type="button"
+                data-testid="header-google-user-badge"
+                onClick={() => openColabModal('auto')}
+                title={`Logado como ${googleUser.email}${
+                  googleLoginExpiresAt
+                    ? ` · sessão salva até ${new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')}`
+                    : ''
+                }`}
+                className="hidden md:inline-flex items-center gap-2 rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/50 hover:text-white whitespace-nowrap shrink-0"
+              >
+                <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                <span className="max-w-[160px] truncate">{googleUser.name.split(' ')[0]}</span>
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="colab-header-status-btn"
@@ -1152,6 +1174,7 @@ export default function App() {
                   googleUser={googleUser}
                   googleAccessToken={googleAccessToken}
                   googleLoginExpiresAt={googleLoginExpiresAt}
+                  restoringGoogleOAuth={restoringGoogleOAuth}
                   colabBusy={colabAuthBusy}
                   onGoogleConnect={() => handleGoogleConnect()}
                   onUploadSource={handleUploadSource}

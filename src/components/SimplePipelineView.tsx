@@ -61,6 +61,7 @@ interface SimplePipelineViewProps {
   googleUser?: GoogleUserInfo | null;
   googleAccessToken?: string | null;
   googleLoginExpiresAt?: number | null;
+  restoringGoogleOAuth?: boolean;
   colabBusy?: boolean;
   onGoogleConnect?: () => Promise<void>;
   onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<void>;
@@ -124,6 +125,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   googleUser = null,
   googleAccessToken = null,
   googleLoginExpiresAt = null,
+  restoringGoogleOAuth = false,
   colabBusy = false,
   onGoogleConnect,
   onUploadSource,
@@ -707,19 +709,31 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 </div>
                 <span className="font-mono text-[11px] text-emerald-300/90">0 MB no servidor</span>
               </div>
+            ) : googleUser && restoringGoogleOAuth ? (
+              <div
+                data-testid="drive-mode-restoring"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-400/30 bg-indigo-950/25 px-3.5 py-2.5 text-xs text-slate-200"
+              >
+                <div className="flex items-center gap-2">
+                  <Cloud className="h-4 w-4 shrink-0 text-sky-400 animate-pulse" />
+                  <span>
+                    Logado como <strong className="text-white">{googleUser.email}</strong> · restaurando acesso ao Google Drive e Colab...
+                  </span>
+                </div>
+              </div>
             ) : googleUser ? (
               <div
                 data-testid="drive-mode-saved-login"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-950/20 px-3.5 py-2.5 text-xs text-slate-200"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-400/30 bg-[#0B1228] px-3.5 py-2.5 text-xs text-slate-200"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <Cloud className="h-4 w-4 shrink-0 text-amber-300" />
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                   <span>
-                    Conta Google salva (<strong className="text-white">{googleUser.email}</strong>) · login válido por 14 dias
+                    <strong className="text-emerald-300">Logado</strong> como <strong className="text-white">{googleUser.email}</strong>
                     {googleLoginExpiresAt
-                      ? ` (até ${new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')})`
+                      ? ` (salvo até ${new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')})`
                       : ''}
-                    .
+                    {' '}— a permissão temporária de 1h do Drive/Colab expirou.
                   </span>
                 </div>
                 {onGoogleConnect && (
@@ -729,7 +743,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     onClick={() => void onGoogleConnect()}
                     className="btn-indigo-glow rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
-                    {colabBusy ? 'Reativando...' : 'Reativar Google Drive / Colab'}
+                    {colabBusy ? 'Reativando...' : 'Renovar Drive / Colab (1 clique)'}
                   </button>
                 )}
               </div>

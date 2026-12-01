@@ -72,12 +72,30 @@ const OAUTH_COOKIE_TTL_SEC = 55 * 60;
 const SESSION_COOKIE_NAME = 'ff_session';
 const OAUTH_COOKIE_NAME = 'ff_oauth';
 
+const AUTH_SECRET_FILE = path.join(DATA_DIR, '.auth_secret');
+
 function loadAuthSecret(): string {
   const fromEnv = process.env.AUTH_SECRET?.trim();
   if (fromEnv && fromEnv.length >= 32) {
     return fromEnv;
   }
-  return crypto.randomBytes(32).toString('hex');
+  try {
+    if (fs.existsSync(AUTH_SECRET_FILE)) {
+      const existing = fs.readFileSync(AUTH_SECRET_FILE, 'utf-8').trim();
+      if (existing.length >= 32) {
+        return existing;
+      }
+    }
+  } catch {
+    // Fall through to generate a new secret
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(AUTH_SECRET_FILE, generated, { encoding: 'utf-8', mode: 0o600 });
+  } catch {
+    // Ignore read-only filesystem errors
+  }
+  return generated;
 }
 
 const AUTH_SECRET = loadAuthSecret();
