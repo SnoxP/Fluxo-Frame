@@ -41,6 +41,14 @@ import { SimplePipelineView } from './components/SimplePipelineView';
 import { ColabConnectModal } from './components/ColabConnectModal';
 import { NewJobModal } from './components/NewJobModal';
 import { AuthModal } from './components/AuthModal';
+import { LegalPage } from './components/LegalPage';
+
+function normalizeAppPath(rawPath: string): '/' | '/privacidade' | '/termos' {
+  const clean = rawPath.replace(/\/+$/, '') || '/';
+  if (clean === '/privacidade' || clean === '/privacy') return '/privacidade';
+  if (clean === '/termos' || clean === '/terms') return '/termos';
+  return '/';
+}
 
 const DRAFT_JOB_ID = '__draft__';
 
@@ -64,6 +72,9 @@ const DEFAULT_DRAFT_CONFIG: CreateJobPayload = {
 };
 
 export default function App() {
+  const [routePath, setRoutePath] = useState<'/' | '/privacidade' | '/termos'>(() =>
+    normalizeAppPath(window.location.pathname)
+  );
   const [jobs, setJobs] = useState<VideoJob[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [publicBaseUrl, setPublicBaseUrl] = useState<string>(
@@ -104,6 +115,22 @@ export default function App() {
   const [deletingDriveJob, setDeletingDriveJob] = useState(false);
   const [deleteDriveError, setDeleteDriveError] = useState<string | null>(null);
   const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
+
+  const navigateTo = useCallback((nextPath: '/' | '/privacidade' | '/termos') => {
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setRoutePath(nextPath);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setRoutePath(normalizeAppPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const activeBearerToken = authToken ?? guestSession?.token ?? null;
   const effectiveWorkerToken = authToken ? workerToken : (guestSession?.workerToken ?? '');
@@ -784,6 +811,14 @@ export default function App() {
     }
   };
 
+  if (routePath === '/privacidade') {
+    return <LegalPage mode="privacy" onNavigate={navigateTo} />;
+  }
+
+  if (routePath === '/termos') {
+    return <LegalPage mode="terms" onNavigate={navigateTo} />;
+  }
+
   return (
     <div className="flex h-screen overflow-hidden bg-[#050712] text-slate-100">
       <JobSidebar
@@ -987,6 +1022,31 @@ export default function App() {
                 />
               </div>
             )}
+            <footer className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.1] pt-4 text-xs text-slate-500">
+              <span>FluxoFrame · Interpolação de vídeos com Google Colab e Google Drive</span>
+              <div className="flex items-center gap-4">
+                <a
+                  href="/privacidade"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateTo('/privacidade');
+                  }}
+                  className="text-slate-400 transition-colors hover:text-sky-300"
+                >
+                  Política de Privacidade
+                </a>
+                <a
+                  href="/termos"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateTo('/termos');
+                  }}
+                  className="text-slate-400 transition-colors hover:text-sky-300"
+                >
+                  Termos de Uso
+                </a>
+              </div>
+            </footer>
           </div>
         </main>
       </div>
