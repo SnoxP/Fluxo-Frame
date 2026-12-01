@@ -122,4 +122,16 @@ test('URL validation and error translation helpers behave safely', () => {
   assert.equal(isAiStudioOrPrivateUrl('https://fluxo-frame.onrender.com'), false);
   assert.equal(isReusableDeadlineOrTransientError('DEADLINE_EXCEEDED waiting for kernel'), true);
   assert.match(translateColabErrorToPortuguese('FAILED_PRECONDITION: no capacity'), /GPU T4/i);
+  assert.match(
+    translateColabErrorToPortuguese('HTTP 403: Colaboratory API has not been used in project 662285182948 before or it is disabled.'),
+    /colaboratory\.googleapis\.com/i
+  );
+  assert.match(
+    translateColabErrorToPortuguese('HTTP 403: Permission serviceusage.services.use denied on resource project gen-lang-client-0994562923'),
+    /Consumidor de Uso de Serviço|cota/i
+  );
+  assert.match(
+    translateColabErrorToPortuguese('HTTP 403: Request had insufficient authentication scopes.'),
+    /marcar a permissão/i
+  );
 });

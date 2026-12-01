@@ -229,17 +229,35 @@ export function selectGpuSpecs(specs: ColabRuntimeSpec[]): ColabRuntimeSpec[] {
 
 export function translateColabErrorToPortuguese(rawMessage: string): string {
   const lower = rawMessage.toLowerCase();
+  const compactDetail = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 220);
+
   if (lower.includes('401') || lower.includes('unauthenticated') || lower.includes('invalid authentication')) {
     return 'Token Google expirado ou inválido. Reconecte sua conta Google em "Conectar Google Colab".';
   }
-  if (lower.includes('quota project') || lower.includes('x-goog-user-project')) {
-    return 'Projeto de cota do Google Cloud não autorizado ou API Colaboratory não habilitada.';
+  if (
+    lower.includes('has not been used in project') ||
+    lower.includes('service_disabled') ||
+    lower.includes('api_disabled') ||
+    lower.includes('is disabled')
+  ) {
+    return `A API do Google Colab (colaboratory.googleapis.com) ainda não está ativada neste projeto Google Cloud. Ative-a no Console do Google Cloud e tente novamente. (${compactDetail})`;
+  }
+  if (
+    lower.includes('serviceusage.services.use') ||
+    lower.includes('quota project') ||
+    lower.includes('x-goog-user-project') ||
+    lower.includes('permission to use project')
+  ) {
+    return `A conta Google conectada não tem permissão de uso do projeto de cota do app no Google Cloud (ou o projeto não está liberado). Use a conta dona do projeto, conceda o papel "Consumidor de Uso de Serviço" no IAM ou utilize o Worker Manual no Colab. (${compactDetail})`;
+  }
+  if (lower.includes('insufficient') || lower.includes('scope')) {
+    return 'Faltou marcar a permissão do Google Colab na tela de login do Google. Desconecte e conecte novamente marcando todas as caixas de permissão.';
   }
   if (lower.includes('failed_precondition') || lower.includes('capacity') || lower.includes('resource_exhausted')) {
     return 'O Google Colab está sem GPU T4 livre nesta conta/região no momento. Tente novamente em instantes ou use o Worker Manual.';
   }
-  if (lower.includes('permission_denied') || lower.includes('403') || lower.includes('insufficient')) {
-    return 'Sua conta Google não autorizou o acesso ao Google Colab ou o escopo Colaboratory ainda precisa ser aprovado.';
+  if (lower.includes('permission_denied') || lower.includes('403')) {
+    return `Acesso ao Google Colab recusado pelo Google (${compactDetail}). Verifique se a API Colaboratory está ativada no projeto e se todas as permissões foram marcadas no login.`;
   }
   return rawMessage;
 }
