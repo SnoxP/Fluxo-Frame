@@ -247,7 +247,7 @@ export function translateColabErrorToPortuguese(rawMessage: string): string {
 export async function verifyGoogleOAuthToken(
   accessToken: string,
   fetchFn: typeof fetch = fetch
-): Promise<{ email?: string; sub?: string; scopes: string[] }> {
+): Promise<{ email?: string; sub?: string; scopes: string[]; hasDriveScope: boolean }> {
   const token = accessToken.trim();
   if (!token) {
     throw new ColabMcpError('Token OAuth do Google ausente.', { status: 401 });
@@ -278,7 +278,8 @@ export async function verifyGoogleOAuthToken(
       { status: 403 }
     );
   }
-  return { email: info.email, sub: info.sub, scopes };
+  const hasDriveScope = scopes.some((s) => s.includes('drive'));
+  return { email: info.email, sub: info.sub, scopes, hasDriveScope };
 }
 
 export class ColabMcpClient {

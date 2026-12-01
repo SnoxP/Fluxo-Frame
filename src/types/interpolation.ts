@@ -47,6 +47,12 @@ export interface VideoJob {
   fileSizeBytes: number;
   hasUploadedSource: boolean;
   hasUploadedResult: boolean;
+  storageMode?: 'server' | 'google_drive';
+  driveFolderId?: string;
+  sourceDriveFileId?: string;
+  resultDriveFileId?: string;
+  resultFileName?: string;
+  resultSizeBytes?: number;
   sourceUrl?: string;
   resultUrl?: string;
   isDemo?: boolean;

@@ -586,3 +586,34 @@ test('calculateInterpolationSteps computes numbered 1-4 stages and individual 0-
   assert.equal(errored[2].state, 'error');
   assert.equal(errored[3].state, 'pending');
 });
+
+test('buildColabSnippet and buildColabWorkerSnippet support zero-bandwidth Google Drive transfer', () => {
+  const driveJob: VideoJob = {
+    ...sampleJob,
+    storageMode: 'google_drive',
+    driveFolderId: '1AbCdEfGhIjKlMnOpQr',
+    sourceDriveFileId: '1XyZaBcDeFgHiJkLmNo',
+    sourceUrl: undefined,
+  };
+
+  const snippetNoToken = buildColabSnippet(driveJob, 'https://fluxo-frame.onrender.com');
+  assert.match(snippetNoToken, /SOURCE_DRIVE_FILE_ID = "1XyZaBcDeFgHiJkLmNo"/);
+  assert.match(snippetNoToken, /DRIVE_FOLDER_ID = "1AbCdEfGhIjKlMnOpQr"/);
+  assert.match(snippetNoToken, /DRIVE_ACCESS_TOKEN = ""/);
+  assert.match(snippetNoToken, /download_drive_file\(SOURCE_DRIVE_FILE_ID, RAW_INPUT, get_drive_token\(\)\)/);
+  assert.match(snippetNoToken, /upload_drive_file\(OUTPUT_VIDEO, drive_out_name, DRIVE_FOLDER_ID, get_drive_token\(\)/);
+  assert.match(snippetNoToken, /\/api\/jobs\/\{JOB_ID\}\/result\/drive/);
+  assert.match(snippetNoToken, /chunk_sz = 16 \* 1024 \* 1024/);
+  assert.doesNotMatch(snippetNoToken, /requests\.get\(SOURCE_URL/);
+
+  const snippetWithToken = buildColabSnippet(driveJob, 'https://fluxo-frame.onrender.com', {
+    driveAccessToken: 'ya29.test-token-123',
+  });
+  assert.match(snippetWithToken, /DRIVE_ACCESS_TOKEN = "ya29\.test-token-123"/);
+
+  const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_drive');
+  assert.match(workerPy, /def download_drive_file/);
+  assert.match(workerPy, /def upload_drive_file/);
+  assert.match(workerPy, /\/api\/jobs\/\{job_id\}\/result\/drive/);
+  assert.doesNotMatch(workerPy, /DRIVE_ACCESS_TOKEN/);
+});

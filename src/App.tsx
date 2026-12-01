@@ -8,6 +8,7 @@ import {
   Menu,
   Radio,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import type {
   ColabInspectResult,
@@ -30,6 +31,11 @@ import {
   googleColabSignOut,
   initGoogleAuth,
 } from './utils/googleAuth';
+import {
+  deleteDriveFile,
+  ensureFluxoFrameDriveFolder,
+  uploadVideoToDrive,
+} from './utils/googleDrive';
 import { JobSidebar } from './components/JobSidebar';
 import { SimplePipelineView } from './components/SimplePipelineView';
 import { ColabConnectModal } from './components/ColabConnectModal';
@@ -94,6 +100,9 @@ export default function App() {
   const [newModalOpen, setNewModalOpen] = useState(false);
   const [colabModalOpen, setColabModalOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [pendingDeleteDriveJob, setPendingDeleteDriveJob] = useState<VideoJob | null>(null);
+  const [deletingDriveJob, setDeletingDriveJob] = useState(false);
+  const [deleteDriveError, setDeleteDriveError] = useState<string | null>(null);
   const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
 
   const activeBearerToken = authToken ?? guestSession?.token ?? null;
@@ -414,6 +423,34 @@ export default function App() {
     file: File,
     onProgress: (pct: number) => void
   ): Promise<void> => {
+    if (googleAccessToken) {
+      const folderId = await ensureFluxoFrameDriveFolder(googleAccessToken);
+      const { fileId } = await uploadVideoToDrive({
+        accessToken: googleAccessToken,
+        file,
+        folderId,
+        onProgress,
+      });
+
+      const regRes = await fetch(`/api/jobs/${jobId}/drive-source`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({
+          driveFileId: fileId,
+          driveFolderId: folderId,
+          fileName: file.name,
+          fileSizeBytes: file.size,
+        }),
+      });
+      if (!regRes.ok) {
+        const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Não foi possível vincular o vídeo do Google Drive à tarefa.');
+      }
+      const updated = (await regRes.json()) as VideoJob;
+      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      return;
+    }
+
     const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
     let uploadedBytes = 0;
 
@@ -525,19 +562,54 @@ export default function App() {
     setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
   };
 
-  const handleDeleteJob = async (jobId: string) => {
-    const res = await fetch(`/api/jobs/${jobId}`, {
-      method: 'DELETE',
-      headers: authHeaders(),
-    });
-    if (!res.ok) return;
-    setJobs((prev) => {
-      const next = prev.filter((j) => j.id !== jobId);
-      if (activeJobId === jobId) {
-        setActiveJobId(next[0]?.id ?? null);
+  const performDeleteJob = async (targetJob: VideoJob, alsoDeleteFromDrive: boolean) => {
+    setDeletingDriveJob(true);
+    setDeleteDriveError(null);
+    try {
+      if (alsoDeleteFromDrive && googleAccessToken) {
+        const driveIds = Array.from(
+          new Set([targetJob.sourceDriveFileId, targetJob.resultDriveFileId].filter(Boolean) as string[])
+        );
+        for (const fid of driveIds) {
+          await deleteDriveFile(fid, googleAccessToken);
+        }
       }
-      return next;
-    });
+
+      const res = await fetch(`/api/jobs/${targetJob.id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Não foi possível excluir a tarefa.');
+      }
+
+      setJobs((prev) => {
+        const next = prev.filter((j) => j.id !== targetJob.id);
+        if (activeJobId === targetJob.id) {
+          setActiveJobId(next[0]?.id ?? null);
+        }
+        return next;
+      });
+      setPendingDeleteDriveJob(null);
+    } catch (err) {
+      setDeleteDriveError(
+        err instanceof Error ? err.message : 'Erro ao excluir arquivos do Google Drive.'
+      );
+    } finally {
+      setDeletingDriveJob(false);
+    }
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    const targetJob = jobs.find((j) => j.id === jobId);
+    if (!targetJob) return;
+    if (targetJob.sourceDriveFileId || targetJob.resultDriveFileId) {
+      setDeleteDriveError(null);
+      setPendingDeleteDriveJob(targetJob);
+      return;
+    }
+    await performDeleteJob(targetJob, false);
   };
 
   const handleSimulate = async (jobId: string) => {
@@ -901,6 +973,7 @@ export default function App() {
                   isDraft={isDraftJob}
                   workerStatus={workerStatus}
                   googleUser={googleUser}
+                  googleAccessToken={googleAccessToken}
                   colabBusy={colabAuthBusy}
                   onGoogleConnect={handleGoogleConnect}
                   onUploadSource={handleUploadSource}
@@ -950,6 +1023,83 @@ export default function App() {
         onClose={() => setAuthModalOpen(false)}
         onAuthSuccess={handleAuthSuccess}
       />
+
+      {pendingDeleteDriveJob && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-delete-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-indigo-300/[0.18] bg-[#0B1022] p-6 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-rose-400/35 bg-rose-500/15 text-rose-300">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 id="drive-delete-title" className="font-display text-base font-semibold text-white">
+                  Excluir tarefa vinculada ao Google Drive
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                  Esta tarefa possui arquivo(s) armazenado(s) na pasta <strong className="text-white">FluxoFrame</strong> do seu Google Drive:
+                </p>
+              </div>
+            </div>
+
+            <ul className="mt-4 space-y-1.5 rounded-xl border border-indigo-300/[0.1] bg-[#070B1A] p-3 text-xs text-slate-300">
+              {pendingDeleteDriveJob.sourceDriveFileId && (
+                <li className="truncate">
+                  • Entrada: <span className="font-medium text-white">{pendingDeleteDriveJob.fileName}</span>
+                </li>
+              )}
+              {pendingDeleteDriveJob.resultDriveFileId && (
+                <li className="truncate">
+                  • Saída interpolada:{' '}
+                  <span className="font-medium text-emerald-300">
+                    {pendingDeleteDriveJob.resultFileName || `${pendingDeleteDriveJob.title} (${pendingDeleteDriveJob.targetFps} fps)`}
+                  </span>
+                </li>
+              )}
+            </ul>
+
+            {deleteDriveError && (
+              <p className="mt-3 text-xs font-medium text-rose-400">{deleteDriveError}</p>
+            )}
+
+            <div className="mt-5 flex flex-col gap-2">
+              {googleAccessToken && (
+                <button
+                  type="button"
+                  disabled={deletingDriveJob}
+                  onClick={() => void performDeleteJob(pendingDeleteDriveJob, true)}
+                  className="btn-danger-glow w-full rounded-xl px-4 py-2.5 text-xs font-semibold text-white transition-all disabled:opacity-50"
+                >
+                  {deletingDriveJob ? 'Excluindo...' : 'Excluir do histórico e do Google Drive'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={deletingDriveJob}
+                onClick={() => void performDeleteJob(pendingDeleteDriveJob, false)}
+                className="w-full rounded-xl border border-indigo-300/[0.18] bg-[#121933] px-4 py-2.5 text-xs font-semibold text-slate-200 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-50"
+              >
+                Remover só do histórico (manter arquivos no Drive)
+              </button>
+              <button
+                type="button"
+                disabled={deletingDriveJob}
+                onClick={() => {
+                  setPendingDeleteDriveJob(null);
+                  setDeleteDriveError(null);
+                }}
+                className="w-full rounded-xl px-4 py-2 text-xs font-medium text-slate-400 transition-colors hover:text-white disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

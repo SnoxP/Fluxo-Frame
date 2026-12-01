@@ -34,7 +34,9 @@ import {
 } from './src/utils/colabMcp.ts';
 
 function loadGoogleCloudProjectId(): string {
-  const envProject = process.env.GOOGLE_CLOUD_PROJECT?.trim();
+  const envProject =
+    process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
+    process.env.VITE_FIREBASE_PROJECT_ID?.trim();
   if (envProject) return envProject;
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
@@ -45,7 +47,7 @@ function loadGoogleCloudProjectId(): string {
   } catch {
     // Ignore read errors
   }
-  return 'gen-lang-client-0530995029';
+  return '';
 }
 
 const GOOGLE_CLOUD_PROJECT_ID = loadGoogleCloudProjectId();
@@ -54,25 +56,18 @@ const DATA_DIR = path.resolve(process.cwd(), '.data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
-const AUTH_SECRET_FILE = path.join(DATA_DIR, '.auth_secret');
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-function loadOrCreateAuthSecret(): string {
-  try {
-    if (fs.existsSync(AUTH_SECRET_FILE)) {
-      const existing = fs.readFileSync(AUTH_SECRET_FILE, 'utf-8').trim();
-      if (existing.length >= 32) return existing;
-    }
-    const generated = crypto.randomBytes(32).toString('hex');
-    fs.writeFileSync(AUTH_SECRET_FILE, generated, { encoding: 'utf-8', mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString('hex');
+function loadAuthSecret(): string {
+  const fromEnv = process.env.AUTH_SECRET?.trim();
+  if (fromEnv && fromEnv.length >= 32) {
+    return fromEnv;
   }
+  return crypto.randomBytes(32).toString('hex');
 }
 
-const AUTH_SECRET = loadOrCreateAuthSecret();
+const AUTH_SECRET = loadAuthSecret();
 
 interface StoredUser {
   id: string;
@@ -242,6 +237,10 @@ function getWorkerStatus(ownerId: string): WorkerStatus {
 
 function isValidJobId(id: string): boolean {
   return /^job_[a-zA-Z0-9_-]{3,48}$/.test(id);
+}
+
+function isValidDriveId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{8,140}$/.test(id.trim());
 }
 
 function resolveUploadPath(fileName: string): string {
@@ -575,6 +574,12 @@ async function startServer() {
         ...job,
         fileName: nextFileName,
         fileSizeBytes: totalBytes,
+        storageMode: 'server',
+        driveFolderId: undefined,
+        sourceDriveFileId: undefined,
+        resultDriveFileId: undefined,
+        resultFileName: undefined,
+        resultSizeBytes: undefined,
         hasUploadedSource: true,
         hasUploadedResult: false,
         resultUrl: undefined,
@@ -649,6 +654,12 @@ async function startServer() {
         ...job,
         fileName: nextFileName,
         fileSizeBytes: bytes,
+        storageMode: 'server',
+        driveFolderId: undefined,
+        sourceDriveFileId: undefined,
+        resultDriveFileId: undefined,
+        resultFileName: undefined,
+        resultSizeBytes: undefined,
         hasUploadedSource: true,
         hasUploadedResult: false,
         resultUrl: undefined,
@@ -832,6 +843,171 @@ async function startServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, jobsCount: jobs.length });
+  });
+
+  // Zero-bandwidth Google Drive source/result registration (metadata JSON only; video bytes stay in Google Drive)
+  app.post('/api/jobs/:id/drive-source', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    const job = jobs[idx];
+    if (!canAccessJob(req, job)) return res.status(403).json({ error: 'Acesso negado.' });
+
+    const body = (req.body || {}) as {
+      driveFileId?: string;
+      driveFolderId?: string;
+      fileName?: string;
+      fileSizeBytes?: number;
+    };
+
+    if (!isValidDriveId(body.driveFileId)) {
+      return res.status(400).json({ error: 'ID do arquivo no Google Drive inválido.' });
+    }
+    const driveFileId = body.driveFileId.trim();
+    const driveFolderId =
+      typeof body.driveFolderId === 'string' && body.driveFolderId.trim()
+        ? isValidDriveId(body.driveFolderId)
+          ? body.driveFolderId.trim()
+          : null
+        : undefined;
+    if (driveFolderId === null) {
+      return res.status(400).json({ error: 'ID da pasta no Google Drive inválido.' });
+    }
+
+    for (const suffix of ['source.mp4', 'result.mp4']) {
+      try {
+        const oldPath = resolveUploadPath(`${job.id}_${suffix}`);
+        if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    const now = new Date().toISOString();
+    const nextFileName =
+      typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName.trim() : job.fileName;
+    const nextSize =
+      typeof body.fileSizeBytes === 'number' && Number.isFinite(body.fileSizeBytes) && body.fileSizeBytes >= 0
+        ? Math.round(body.fileSizeBytes)
+        : job.fileSizeBytes;
+
+    stopSimulation(job.id);
+    canceledJobIds.delete(job.id);
+    const updated: VideoJob = {
+      ...job,
+      fileName: nextFileName,
+      fileSizeBytes: nextSize,
+      storageMode: 'google_drive',
+      driveFolderId,
+      sourceDriveFileId: driveFileId,
+      resultDriveFileId: undefined,
+      resultFileName: undefined,
+      resultSizeBytes: undefined,
+      hasUploadedSource: true,
+      hasUploadedResult: false,
+      sourceUrl: undefined,
+      resultUrl: undefined,
+      isDemo: false,
+      queuedForWorker: false,
+      status: 'waiting_colab',
+      stage: 'idle',
+      progressPercent: 0,
+      currentFrame: 0,
+      processingFps: 0,
+      etaSeconds: null,
+      currentPart: undefined,
+      totalParts: undefined,
+      errorMessage: undefined,
+      completedAt: undefined,
+      updatedAt: now,
+      logs: [
+        ...job.logs.slice(-119),
+        createLog(
+          'info',
+          `[${job.title} · ${nextFileName}] Vídeo enviado direto para o seu Google Drive (0 MB usados no servidor). Pronto para o Colab.`,
+          now
+        ),
+      ],
+    };
+
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+    return res.json(updated);
+  });
+
+  app.post('/api/jobs/:id/result/drive', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    const job = jobs[idx];
+
+    const body = (req.body || {}) as {
+      token?: string;
+      driveFileId?: string;
+      fileName?: string;
+      fileSizeBytes?: number;
+    };
+    const token =
+      (typeof body.token === 'string' && body.token) ||
+      (req.query.token as string | undefined) ||
+      req.header('x-job-token');
+    if (!safeTokenEquals(token, job.token)) {
+      return res.status(401).json({ error: 'Token inválido para esta tarefa.' });
+    }
+    if (canceledJobIds.has(job.id)) {
+      return res.status(409).json({ error: 'Tarefa cancelada pelo usuário.', canceled: true });
+    }
+    if (!isValidDriveId(body.driveFileId)) {
+      return res.status(400).json({ error: 'ID do vídeo final no Google Drive inválido.' });
+    }
+
+    stopSimulation(job.id);
+    const now = new Date().toISOString();
+    const resultDriveFileId = body.driveFileId.trim();
+    const resultFileName =
+      typeof body.fileName === 'string' && body.fileName.trim() ? body.fileName.trim() : undefined;
+    const resultSizeBytes =
+      typeof body.fileSizeBytes === 'number' && Number.isFinite(body.fileSizeBytes) && body.fileSizeBytes >= 0
+        ? Math.round(body.fileSizeBytes)
+        : undefined;
+
+    const sizeLabel =
+      typeof resultSizeBytes === 'number' && resultSizeBytes > 0
+        ? ` (${(resultSizeBytes / (1024 * 1024)).toFixed(1)} MB)`
+        : '';
+
+    const updated: VideoJob = {
+      ...job,
+      storageMode: 'google_drive',
+      hasUploadedResult: true,
+      resultDriveFileId,
+      resultFileName,
+      resultSizeBytes,
+      resultUrl: undefined,
+      queuedForWorker: false,
+      status: 'completed',
+      stage: 'completed',
+      progressPercent: 100,
+      currentFrame: job.totalTargetFrames,
+      processingFps: 0,
+      etaSeconds: 0,
+      completedAt: job.completedAt || now,
+      updatedAt: now,
+      logs: [
+        ...job.logs.slice(-119),
+        createLog(
+          'success',
+          `[${job.title} · ${job.fileName}] Salvo diretamente no seu Google Drive${sizeLabel} (0 MB usados no servidor).`,
+          now
+        ),
+      ],
+    };
+
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+    return res.json(updated);
   });
 
   // Authentication routes (scrypt password hashing + HMAC-signed Bearer tokens)
@@ -1162,7 +1338,9 @@ async function startServer() {
       const latestJob = isJobStillActive();
       if (!latestJob) return;
 
-      const pythonCode = buildColabSnippet(latestJob, resolvedApiBase);
+      const pythonCode = buildColabSnippet(latestJob, resolvedApiBase, {
+        driveAccessToken: googleToken,
+      });
       const executionId = crypto.randomUUID();
       updateJobState({
         status: 'running',
@@ -1391,7 +1569,13 @@ async function startServer() {
     }
 
     try {
-      await verifyGoogleOAuthToken(googleToken);
+      const tokenInfo = await verifyGoogleOAuthToken(googleToken);
+      if (job.sourceDriveFileId && !tokenInfo.hasDriveScope) {
+        return res.status(403).json({
+          error:
+            'Permissão do Google Drive não concedida. Reconecte com o Google marcando o acesso ao Google Drive.',
+        });
+      }
     } catch (err) {
       const status = err instanceof ColabMcpError && err.status ? err.status : 401;
       const message =

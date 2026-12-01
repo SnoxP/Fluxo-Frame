@@ -768,7 +768,11 @@ export function isAiStudioUrl(url: string): boolean {
   return /^https?:\/\/ais-(?:dev|pre)-[^/]+/i.test(url.trim());
 }
 
-export function buildColabSnippet(job: VideoJob, appBaseUrl: string): string {
+export function buildColabSnippet(
+  job: VideoJob,
+  appBaseUrl: string,
+  options?: { driveAccessToken?: string }
+): string {
   const rawBase = appBaseUrl.trim().replace(/\/+$/, '');
   const cleanBase = !rawBase || isAiStudioUrl(rawBase) ? DEFAULT_PRODUCTION_URL : rawBase;
   const exp = job.multiplier === 2 ? 1 : job.multiplier === 4 ? 2 : 3;
@@ -779,9 +783,15 @@ export function buildColabSnippet(job: VideoJob, appBaseUrl: string): string {
 
   const escapedTitle = job.title.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const escapedFileName = job.fileName.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escapedSourceDriveId = (job.sourceDriveFileId || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escapedDriveFolderId = (job.driveFolderId || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escapedDriveToken = (options?.driveAccessToken || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 
-  const sourceStep = job.hasUploadedSource
-    ? `SOURCE_URL = f"{API_BASE}/api/jobs/{JOB_ID}/source?token={JOB_TOKEN}"
+  const sourceStep = job.sourceDriveFileId
+    ? `report("downloading_source", 12, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Baixando vídeo direto do seu Google Drive (0 MB no servidor)...")
+download_drive_file(SOURCE_DRIVE_FILE_ID, RAW_INPUT, get_drive_token())`
+    : job.hasUploadedSource
+      ? `SOURCE_URL = f"{API_BASE}/api/jobs/{JOB_ID}/source?token={JOB_TOKEN}"
 report("downloading_source", 12, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Baixando vídeo em partes (Range HTTP) do servidor...")
 head = requests.head(SOURCE_URL, timeout=30)
 total_size = int(head.headers.get("Content-Length", "0"))
@@ -800,7 +810,7 @@ else:
             for chunk in r.iter_content(chunk_size=1024 * 1024):
                 if chunk:
                     f.write(chunk)`
-    : `from google.colab import files
+      : `from google.colab import files
 report("downloading_source", 10, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aguardando upload do vídeo no Colab...")
 uploaded = files.upload()
 local_name = next(iter(uploaded.keys()))
@@ -821,6 +831,9 @@ JOB_ID = "${job.id}"
 JOB_TOKEN = "${job.token}"
 JOB_TITLE = "${escapedTitle}"
 ORIG_FILENAME = "${escapedFileName}"
+SOURCE_DRIVE_FILE_ID = "${escapedSourceDriveId}"
+DRIVE_FOLDER_ID = "${escapedDriveFolderId}"
+DRIVE_ACCESS_TOKEN = "${escapedDriveToken}"
 FALLBACK_FPS = ${job.sourceFps}
 TARGET_FPS = ${job.targetFps}
 EXP_FACTOR = ${exp}  # 2^${exp} = ${job.multiplier}x
@@ -838,6 +851,84 @@ OUTPUT_CODEC = "${targetCodec}"
 TARGET_CRF = ${targetCrf}
 OUTPUT_VIDEO = f"output_interpolated.{OUTPUT_EXT}"
 _last_ui_draw = 0.0
+_cached_colab_drive_token = None
+
+def get_drive_token():
+    global _cached_colab_drive_token
+    if DRIVE_ACCESS_TOKEN:
+        return DRIVE_ACCESS_TOKEN
+    if _cached_colab_drive_token:
+        return _cached_colab_drive_token
+    from google.colab import auth
+    auth.authenticate_user()
+    import google.auth
+    import google.auth.transport.requests
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive.file"])
+    creds.refresh(google.auth.transport.requests.Request())
+    _cached_colab_drive_token = creds.token
+    return _cached_colab_drive_token
+
+def download_drive_file(file_id, dest_path, drive_token):
+    url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
+    with requests.get(url, headers={"Authorization": f"Bearer {drive_token}"}, stream=True, timeout=180) as r:
+        if r.status_code in (401, 403):
+            raise RuntimeError("Sessão do Google Drive expirou ou sem permissão. Reconecte sua conta Google no site.")
+        r.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for ch in r.iter_content(chunk_size=1024 * 1024):
+                if ch:
+                    f.write(ch)
+
+def upload_drive_file(local_path, out_filename, folder_id, drive_token, progress_cb=None):
+    total_bytes = os.path.getsize(local_path)
+    mime_map = {"mp4": "video/mp4", "mov": "video/quicktime", "gif": "image/gif"}
+    mime_type = mime_map.get(OUTPUT_EXT, "video/mp4")
+    meta_body = {"name": out_filename}
+    if folder_id:
+        meta_body["parents"] = [folder_id]
+    init_res = requests.post(
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size",
+        headers={
+            "Authorization": f"Bearer {drive_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime_type,
+            "X-Upload-Content-Length": str(total_bytes),
+        },
+        json=meta_body,
+        timeout=60,
+    )
+    if init_res.status_code in (401, 403):
+        raise RuntimeError("Sessão do Google Drive expirou antes de salvar o resultado. Reconecte sua conta Google no site.")
+    init_res.raise_for_status()
+    upload_url = init_res.headers.get("Location") or init_res.headers.get("location")
+    if not upload_url:
+        raise RuntimeError("Google Drive não retornou URL de upload resumable.")
+    chunk_sz = 16 * 1024 * 1024
+    sent = 0
+    res_json = {}
+    with open(local_path, "rb") as f:
+        while sent < total_bytes:
+            chunk = f.read(chunk_sz)
+            if not chunk:
+                break
+            end = sent + len(chunk) - 1
+            put_res = requests.put(
+                upload_url,
+                headers={
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {sent}-{end}/{total_bytes}",
+                },
+                data=chunk,
+                timeout=180,
+            )
+            if put_res.status_code not in (200, 201, 308):
+                put_res.raise_for_status()
+            sent += len(chunk)
+            if progress_cb:
+                progress_cb(sent / max(1, total_bytes))
+            if put_res.status_code in (200, 201):
+                res_json = put_res.json()
+    return res_json.get("id"), int(res_json.get("size") or total_bytes)
 
 def has_nvidia_gpu():
     try:
@@ -1390,21 +1481,41 @@ try:
         raise last_enc_err or RuntimeError("Falha ao codificar vídeo final.")
 
     file_size = os.path.getsize(OUTPUT_VIDEO)
-    upload_chunks = max(1, math.ceil(file_size / UPLOAD_CHUNK_BYTES))
-    report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Enviando vídeo pronto em {upload_chunks} parte(s)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+    if SOURCE_DRIVE_FILE_ID:
+        drive_out_name = f"{os.path.splitext(ORIG_FILENAME)[0]}_{TARGET_FPS}fps.{OUTPUT_EXT}"
+        report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Salvando vídeo interpolado direto no seu Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        def _on_drive_up(frac):
+            report("uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)
+        drive_res_id, drive_res_bytes = upload_drive_file(OUTPUT_VIDEO, drive_out_name, DRIVE_FOLDER_ID, get_drive_token(), _on_drive_up)
+        if not drive_res_id:
+            raise RuntimeError("Google Drive não retornou o ID do vídeo final salvo.")
+        reg = requests.post(
+            f"{API_BASE}/api/jobs/{JOB_ID}/result/drive",
+            json={
+                "token": JOB_TOKEN,
+                "driveFileId": drive_res_id,
+                "fileName": drive_out_name,
+                "fileSizeBytes": drive_res_bytes,
+            },
+            timeout=30,
+        )
+        reg.raise_for_status()
+    else:
+        upload_chunks = max(1, math.ceil(file_size / UPLOAD_CHUNK_BYTES))
+        report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Enviando vídeo pronto em {upload_chunks} parte(s)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
 
-    with open(OUTPUT_VIDEO, "rb") as f:
-        for chunk_idx in range(upload_chunks):
-            chunk_data = f.read(UPLOAD_CHUNK_BYTES)
-            up = requests.post(
-                f"{API_BASE}/api/jobs/{JOB_ID}/result/chunk?token={JOB_TOKEN}&index={chunk_idx}&total={upload_chunks}",
-                data=chunk_data,
-                headers={"Content-Type": "application/octet-stream", "X-Filename": OUTPUT_VIDEO},
-                timeout=120
-            )
-            up.raise_for_status()
-            up_pct = 92 + ((chunk_idx + 1) / upload_chunks) * 7
-            report("uploading_result", up_pct, total_out_frames, total_out_frames, cur_part=chunk_idx + 1, tot_parts=upload_chunks)
+        with open(OUTPUT_VIDEO, "rb") as f:
+            for chunk_idx in range(upload_chunks):
+                chunk_data = f.read(UPLOAD_CHUNK_BYTES)
+                up = requests.post(
+                    f"{API_BASE}/api/jobs/{JOB_ID}/result/chunk?token={JOB_TOKEN}&index={chunk_idx}&total={upload_chunks}",
+                    data=chunk_data,
+                    headers={"Content-Type": "application/octet-stream", "X-Filename": OUTPUT_VIDEO},
+                    timeout=120
+                )
+                up.raise_for_status()
+                up_pct = 92 + ((chunk_idx + 1) / upload_chunks) * 7
+                report("uploading_result", up_pct, total_out_frames, total_out_frames, cur_part=chunk_idx + 1, tot_parts=upload_chunks)
 
     report("completed", 100, total_out_frames, total_out_frames, 0, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Concluído! Disponível no site para baixar.", level="success", status="completed", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
 except JobCanceledError as c_err:
@@ -1517,6 +1628,78 @@ ${apiBasesPython}
 WORKER_TOKEN = "${escapedToken}"
 UPLOAD_CHUNK_BYTES = ${UPLOAD_CHUNK_BYTES}
 _last_ui_draw = 0.0
+_cached_colab_drive_token = None
+
+def get_drive_token():
+    global _cached_colab_drive_token
+    if _cached_colab_drive_token:
+        return _cached_colab_drive_token
+    from google.colab import auth
+    auth.authenticate_user()
+    import google.auth
+    import google.auth.transport.requests
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive.file"])
+    creds.refresh(google.auth.transport.requests.Request())
+    _cached_colab_drive_token = creds.token
+    return _cached_colab_drive_token
+
+def download_drive_file(file_id, dest_path, drive_token):
+    url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
+    with requests.get(url, headers={"Authorization": f"Bearer {drive_token}"}, stream=True, timeout=180) as r:
+        r.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for ch in r.iter_content(chunk_size=1024 * 1024):
+                if ch:
+                    f.write(ch)
+
+def upload_drive_file(local_path, out_filename, out_ext, folder_id, drive_token, progress_cb=None):
+    total_bytes = os.path.getsize(local_path)
+    mime_map = {"mp4": "video/mp4", "mov": "video/quicktime", "gif": "image/gif"}
+    mime_type = mime_map.get(out_ext, "video/mp4")
+    meta_body = {"name": out_filename}
+    if folder_id:
+        meta_body["parents"] = [folder_id]
+    init_res = requests.post(
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size",
+        headers={
+            "Authorization": f"Bearer {drive_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": mime_type,
+            "X-Upload-Content-Length": str(total_bytes),
+        },
+        json=meta_body,
+        timeout=60,
+    )
+    init_res.raise_for_status()
+    upload_url = init_res.headers.get("Location") or init_res.headers.get("location")
+    if not upload_url:
+        raise RuntimeError("Google Drive não retornou URL de upload resumable.")
+    chunk_sz = 16 * 1024 * 1024
+    sent = 0
+    res_json = {}
+    with open(local_path, "rb") as f:
+        while sent < total_bytes:
+            chunk = f.read(chunk_sz)
+            if not chunk:
+                break
+            end = sent + len(chunk) - 1
+            put_res = requests.put(
+                upload_url,
+                headers={
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {sent}-{end}/{total_bytes}",
+                },
+                data=chunk,
+                timeout=180,
+            )
+            if put_res.status_code not in (200, 201, 308):
+                put_res.raise_for_status()
+            sent += len(chunk)
+            if progress_cb:
+                progress_cb(sent / max(1, total_bytes))
+            if put_res.status_code in (200, 201):
+                res_json = put_res.json()
+    return res_json.get("id"), int(res_json.get("size") or total_bytes)
 
 def has_nvidia_gpu():
     try:
@@ -1868,24 +2051,30 @@ def process_job(job, api_base=API_BASE):
 
     try:
         total_out_est = max(1, int(job.get("totalTargetFrames", 240)))
-        report(api_base, job_id, token, video_title, orig_name, "downloading_source", 10, 0, total_out_est, log=f"[{video_title} · {orig_name}] Baixando vídeo do site em blocos de até 15 MB...", force_ui=True)
-        source_url = f"{api_base}/api/jobs/{job_id}/source?token={token}"
-        head = requests.head(source_url, timeout=30)
-        total_size = int(head.headers.get("Content-Length", "0"))
-        if total_size > 0:
-            with open(raw_input, "wb") as f:
-                for start in range(0, total_size, UPLOAD_CHUNK_BYTES):
-                    end = min(total_size - 1, start + UPLOAD_CHUNK_BYTES - 1)
-                    r = requests.get(source_url, headers={"Range": f"bytes={start}-{end}"}, timeout=120)
-                    r.raise_for_status()
-                    f.write(r.content)
+        source_drive_id = job.get("sourceDriveFileId") or ""
+        drive_folder_id = job.get("driveFolderId") or ""
+        if source_drive_id:
+            report(api_base, job_id, token, video_title, orig_name, "downloading_source", 10, 0, total_out_est, log=f"[{video_title} · {orig_name}] Baixando vídeo direto do Google Drive (0 MB no servidor)...", force_ui=True)
+            download_drive_file(source_drive_id, raw_input, get_drive_token())
         else:
-            with requests.get(source_url, stream=True, timeout=120) as r:
-                r.raise_for_status()
+            report(api_base, job_id, token, video_title, orig_name, "downloading_source", 10, 0, total_out_est, log=f"[{video_title} · {orig_name}] Baixando vídeo do site em blocos de até 15 MB...", force_ui=True)
+            source_url = f"{api_base}/api/jobs/{job_id}/source?token={token}"
+            head = requests.head(source_url, timeout=30)
+            total_size = int(head.headers.get("Content-Length", "0"))
+            if total_size > 0:
                 with open(raw_input, "wb") as f:
-                    for ch in r.iter_content(chunk_size=1024 * 1024):
-                        if ch:
-                            f.write(ch)
+                    for start in range(0, total_size, UPLOAD_CHUNK_BYTES):
+                        end = min(total_size - 1, start + UPLOAD_CHUNK_BYTES - 1)
+                        r = requests.get(source_url, headers={"Range": f"bytes={start}-{end}"}, timeout=120)
+                        r.raise_for_status()
+                        f.write(r.content)
+            else:
+                with requests.get(source_url, stream=True, timeout=120) as r:
+                    r.raise_for_status()
+                    with open(raw_input, "wb") as f:
+                        for ch in r.iter_content(chunk_size=1024 * 1024):
+                            if ch:
+                                f.write(ch)
 
         meta = probe_media(raw_input)
         r_fps_safe = None if (orig_ext == ".gif" and not meta["avg_fps"] and meta["r_fps"] and meta["r_fps"] >= 99.0) else meta["r_fps"]
@@ -2103,21 +2292,41 @@ def process_job(job, api_base=API_BASE):
             raise last_enc_err or RuntimeError("Falha ao codificar vídeo final.")
 
         file_size = os.path.getsize(output_video)
-        upload_chunks = max(1, math.ceil(file_size / UPLOAD_CHUNK_BYTES))
-        report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Enviando vídeo pronto em {upload_chunks} parte(s)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        if source_drive_id:
+            drive_out_name = f"{os.path.splitext(orig_name)[0]}_{job.get('targetFps', 60)}fps.{output_ext}"
+            report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Salvando vídeo interpolado direto no Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+            def _on_worker_drive_up(frac):
+                report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)
+            drive_res_id, drive_res_bytes = upload_drive_file(output_video, drive_out_name, output_ext, drive_folder_id, get_drive_token(), _on_worker_drive_up)
+            if not drive_res_id:
+                raise RuntimeError("Google Drive não retornou o ID do vídeo final salvo.")
+            reg = requests.post(
+                f"{api_base}/api/jobs/{job_id}/result/drive",
+                json={
+                    "token": token,
+                    "driveFileId": drive_res_id,
+                    "fileName": drive_out_name,
+                    "fileSizeBytes": drive_res_bytes,
+                },
+                timeout=30,
+            )
+            reg.raise_for_status()
+        else:
+            upload_chunks = max(1, math.ceil(file_size / UPLOAD_CHUNK_BYTES))
+            report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Enviando vídeo pronto em {upload_chunks} parte(s)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
 
-        with open(output_video, "rb") as f:
-            for chunk_idx in range(upload_chunks):
-                chunk_data = f.read(UPLOAD_CHUNK_BYTES)
-                up = requests.post(
-                    f"{api_base}/api/jobs/{job_id}/result/chunk?token={token}&index={chunk_idx}&total={upload_chunks}",
-                    data=chunk_data,
-                    headers={"Content-Type": "application/octet-stream", "X-Filename": output_video},
-                    timeout=120
-                )
-                up.raise_for_status()
-                up_pct = 92 + ((chunk_idx + 1) / upload_chunks) * 7
-                report(api_base, job_id, token, video_title, orig_name, "uploading_result", up_pct, total_out_frames, total_out_frames, cur_part=chunk_idx + 1, tot_parts=upload_chunks)
+            with open(output_video, "rb") as f:
+                for chunk_idx in range(upload_chunks):
+                    chunk_data = f.read(UPLOAD_CHUNK_BYTES)
+                    up = requests.post(
+                        f"{api_base}/api/jobs/{job_id}/result/chunk?token={token}&index={chunk_idx}&total={upload_chunks}",
+                        data=chunk_data,
+                        headers={"Content-Type": "application/octet-stream", "X-Filename": output_video},
+                        timeout=120
+                    )
+                    up.raise_for_status()
+                    up_pct = 92 + ((chunk_idx + 1) / upload_chunks) * 7
+                    report(api_base, job_id, token, video_title, orig_name, "uploading_result", up_pct, total_out_frames, total_out_frames, cur_part=chunk_idx + 1, tot_parts=upload_chunks)
 
         report(api_base, job_id, token, video_title, orig_name, "completed", 100, total_out_frames, total_out_frames, 0, 0, log=f"[{video_title} · {orig_name}] Concluído! Disponível no site para baixar.", level="success", status="completed", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
         print(f"\\n[{video_title} · {orig_name}] Finalizado! Aguardando próximo vídeo do site...")

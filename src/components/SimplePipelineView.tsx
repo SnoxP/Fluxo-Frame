@@ -4,8 +4,10 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cloud,
   Cpu,
   Download,
+  ExternalLink,
   FileVideo,
   Film,
   Layers,
@@ -31,6 +33,7 @@ import type {
   WorkerStatus,
 } from '../types/interpolation';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
@@ -42,6 +45,7 @@ import {
   formatDuration,
   formatEta,
   getDefaultCodecForFileName,
+  getOutputExtensionForCodec,
   getQualityAssuranceRecommendation,
   getStageLabel,
   inspectVideoFile,
@@ -53,6 +57,7 @@ interface SimplePipelineViewProps {
   isDraft?: boolean;
   workerStatus: WorkerStatus;
   googleUser?: GoogleUserInfo | null;
+  googleAccessToken?: string | null;
   colabBusy?: boolean;
   onGoogleConnect?: () => Promise<void>;
   onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<void>;
@@ -113,6 +118,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   isDraft = false,
   workerStatus,
   googleUser = null,
+  googleAccessToken = null,
   colabBusy = false,
   onGoogleConnect,
   onUploadSource,
@@ -154,6 +160,11 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const [compareDuration, setCompareDuration] = useState(job.durationSec);
   const [isBuffering, setIsBuffering] = useState(false);
   const [syncDriftMs, setSyncDriftMs] = useState(0);
+  const [driveSourceBlobUrl, setDriveSourceBlobUrl] = useState<string | null>(null);
+  const [driveResultBlobUrl, setDriveResultBlobUrl] = useState<string | null>(null);
+  const [driveMediaLoading, setDriveMediaLoading] = useState(false);
+  const [driveMediaError, setDriveMediaError] = useState<string | null>(null);
+  const [driveReloadTick, setDriveReloadTick] = useState(0);
 
   const isCompareFullscreen = isNativeFullscreen || isOverlayFullscreen;
 
@@ -223,6 +234,77 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const securedResultUrl = job.resultUrl ? `${job.resultUrl}?${tokenQuery}` : undefined;
   const securedSourceUrl = job.sourceUrl ? `${job.sourceUrl}?${tokenQuery}` : undefined;
 
+  useEffect(() => {
+    let active = true;
+    let createdSourceUrl: string | null = null;
+    let createdResultUrl: string | null = null;
+
+    const needsSourceDrive = Boolean(job.sourceDriveFileId && !securedSourceUrl);
+    const needsResultDrive = Boolean(job.hasUploadedResult && job.resultDriveFileId && !securedResultUrl);
+
+    if (!googleAccessToken || (!needsSourceDrive && !needsResultDrive)) {
+      setDriveSourceBlobUrl(null);
+      setDriveResultBlobUrl(null);
+      setDriveMediaLoading(false);
+      setDriveMediaError(null);
+      return () => {};
+    }
+
+    setDriveMediaLoading(true);
+    setDriveMediaError(null);
+
+    (async () => {
+      try {
+        const [srcUrl, resUrl] = await Promise.all([
+          needsSourceDrive && job.sourceDriveFileId
+            ? fetchDriveFileBlobUrl(job.sourceDriveFileId, googleAccessToken)
+            : Promise.resolve(null),
+          needsResultDrive && job.resultDriveFileId
+            ? fetchDriveFileBlobUrl(job.resultDriveFileId, googleAccessToken)
+            : Promise.resolve(null),
+        ]);
+        if (!active) {
+          if (srcUrl) URL.revokeObjectURL(srcUrl);
+          if (resUrl) URL.revokeObjectURL(resUrl);
+          return;
+        }
+        createdSourceUrl = srcUrl;
+        createdResultUrl = resUrl;
+        setDriveSourceBlobUrl(srcUrl);
+        setDriveResultBlobUrl(resUrl);
+      } catch (err) {
+        if (active) {
+          setDriveMediaError(
+            err instanceof Error ? err.message : 'Erro ao carregar vídeo do Google Drive.'
+          );
+          setDriveSourceBlobUrl(null);
+          setDriveResultBlobUrl(null);
+        }
+      } finally {
+        if (active) {
+          setDriveMediaLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (createdSourceUrl) URL.revokeObjectURL(createdSourceUrl);
+      if (createdResultUrl) URL.revokeObjectURL(createdResultUrl);
+    };
+  }, [
+    googleAccessToken,
+    job.sourceDriveFileId,
+    job.resultDriveFileId,
+    job.hasUploadedResult,
+    securedSourceUrl,
+    securedResultUrl,
+    driveReloadTick,
+  ]);
+
+  const effectiveResultUrl = securedResultUrl ?? driveResultBlobUrl ?? undefined;
+  const effectiveSourceUrl = securedSourceUrl ?? driveSourceBlobUrl ?? undefined;
+
   const syncPlayState = useCallback(async (shouldPlay: boolean) => {
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
@@ -275,7 +357,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         void syncPlayState(true);
       }
     }
-  }, [compareMode, job.id, securedResultUrl, playing, syncPlayState]);
+  }, [compareMode, job.id, effectiveResultUrl, playing, syncPlayState]);
 
   useEffect(() => {
     if (!compareMode || !playing) return;
@@ -366,11 +448,19 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   };
 
   const chunkPlan = calculateChunkPlan(job.durationSec, job.chunkDurationSec, job.fileSizeBytes);
-  const hasRealResult = Boolean(job.hasUploadedResult && securedResultUrl);
+  const hasRealResult = Boolean(job.hasUploadedResult && effectiveResultUrl);
+  const hasPendingDriveAuth = Boolean(
+    !googleAccessToken &&
+      ((job.hasUploadedResult && job.resultDriveFileId && !effectiveResultUrl) ||
+        (job.hasUploadedSource && job.sourceDriveFileId && !effectiveSourceUrl && !job.hasUploadedResult))
+  );
+  const driveDownloadName =
+    job.resultFileName ||
+    `${job.fileName.replace(/\.[^.]+$/, '')}_${job.targetFps}fps.${getOutputExtensionForCodec(job.codec)}`;
   const sourceIsGif = isGifFileName(job.fileName);
   const resultIsGif = job.codec === 'gif';
   const canCompareVideos = Boolean(
-    hasRealResult && job.hasUploadedSource && securedSourceUrl && !sourceIsGif && !resultIsGif
+    hasRealResult && job.hasUploadedSource && effectiveSourceUrl && !sourceIsGif && !resultIsGif
   );
   const conversionInfo = describeFormatConversion(job.fileName, job.codec);
   const qa = getQualityAssuranceRecommendation({
@@ -379,7 +469,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     targetFps: job.targetFps,
     codec: job.codec,
     crf: job.crf,
-    hasUploadedResult: hasRealResult,
+    hasUploadedResult: Boolean(job.hasUploadedResult && (effectiveResultUrl || job.resultDriveFileId)),
   });
   const estimatedInputFrames = Math.max(1, Math.round(job.sourceFps * job.durationSec));
 
@@ -532,7 +622,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   Upload do Vídeo
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  Envie o arquivo pelo navegador (blocos de 15 MB) e escolha o multiplicador de quadros.
+                  {googleUser
+                    ? 'Envio, Colab e download direto pelo seu Google Drive (sem gastar banda do servidor).'
+                    : 'Envie o arquivo pelo navegador ou conecte sua conta Google para enviar direto ao seu Drive.'}
                 </p>
               </div>
             </div>
@@ -562,6 +654,44 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   ? 'Trocar Vídeo'
                   : 'Enviar Vídeo'}
             </button>
+          </div>
+
+          {/* Zero-bandwidth Google Drive Mode Bar */}
+          <div className="mt-4">
+            {googleUser ? (
+              <div
+                data-testid="drive-mode-active"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/25 px-3.5 py-2.5 text-xs"
+              >
+                <div className="flex items-center gap-2 text-emerald-300">
+                  <Cloud className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span>
+                    <strong className="font-semibold text-emerald-200">Modo Zero-Banda · Google Drive</strong>{' '}
+                    — pasta <span className="font-mono text-emerald-100">FluxoFrame</span> ({googleUser.email})
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-emerald-300/90">0 MB no servidor</span>
+              </div>
+            ) : (
+              <div
+                data-testid="drive-mode-prompt"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/25 bg-[#081126] px-3.5 py-2.5 text-xs text-slate-300"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Cloud className="h-4 w-4 shrink-0 text-sky-400" />
+                  <span>
+                    Conecte com o Google antes de enviar para usar seu <strong className="text-white">Google Drive</strong> e economizar 100% da banda do servidor.
+                  </span>
+                </div>
+                {onGoogleConnect && (
+                  <GoogleSignInButton
+                    onClick={() => void onGoogleConnect()}
+                    disabled={colabBusy}
+                    label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
+                  />
+                )}
+              </div>
+            )}
           </div>
 
           {/* Drag-and-drop Upload / Selected File Surface */}
@@ -630,7 +760,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   }`}
                 >
                   {job.hasUploadedSource
-                    ? 'Arquivo pronto para o Colab processar'
+                    ? job.sourceDriveFileId
+                      ? 'Arquivo no seu Google Drive (0 MB no servidor) · Pronto para o Colab'
+                      : 'Arquivo pronto para o Colab processar'
                     : 'Nenhum vídeo enviado ainda'}
                 </p>
               </div>
@@ -639,7 +771,11 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             {uploading && (
               <div className="mt-4 border-t border-indigo-300/[0.1] pt-3">
                 <div className="mb-1 flex items-center justify-between text-[11px] text-slate-300 tabular-nums">
-                  <span>Enviando arquivo em partes...</span>
+                  <span>
+                    {googleAccessToken
+                      ? 'Enviando vídeo direto para o seu Google Drive...'
+                      : 'Enviando arquivo em partes...'}
+                  </span>
                   <span className="font-mono text-sky-300">{uploadPct}%</span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
@@ -1162,7 +1298,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             </div>
           </div>
 
-          {(hasRealResult || (job.hasUploadedSource && securedSourceUrl)) && (
+          {(hasRealResult || (job.hasUploadedSource && effectiveSourceUrl) || job.resultDriveFileId) && (
             <div className="flex flex-wrap items-center gap-2 pt-1">
               {canCompareVideos && (
                 <button
@@ -1174,9 +1310,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 </button>
               )}
 
-              {hasRealResult && job.resultUrl && (
+              {hasRealResult && effectiveResultUrl && (
                 <a
-                  href={`${job.resultUrl}?download=1&${tokenQuery}`}
+                  href={job.resultDriveFileId ? effectiveResultUrl : `${job.resultUrl}?download=1&${tokenQuery}`}
+                  download={job.resultDriveFileId ? driveDownloadName : undefined}
                   className="btn-emerald-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0"
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -1185,14 +1322,26 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     : `Baixar Vídeo (${job.targetFps} fps)`}
                 </a>
               )}
+
+              {job.resultDriveFileId && (
+                <a
+                  href={`https://drive.google.com/file/d/${encodeURIComponent(job.resultDriveFileId)}/view`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/60 hover:text-white whitespace-nowrap"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 text-emerald-400" />
+                  Abrir no Drive
+                </a>
+              )}
             </div>
           )}
         </div>
 
         {/* 16:9 Cinema Monitor Viewport */}
         <div className="mt-5 overflow-hidden rounded-xl border border-indigo-300/[0.16] bg-[#050814]">
-          {hasRealResult && securedResultUrl ? (
-            compareMode && canCompareVideos && securedSourceUrl ? (
+          {hasRealResult && effectiveResultUrl ? (
+            compareMode && canCompareVideos && effectiveSourceUrl ? (
               <div
                 ref={compareContainerRef}
                 data-testid="video-compare-container"
@@ -1223,7 +1372,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 >
                   <video
                     ref={interpVideoRef}
-                    src={securedResultUrl}
+                    src={effectiveResultUrl}
                     muted
                     playsInline
                     preload="auto"
@@ -1239,7 +1388,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   >
                     <video
                       ref={origVideoRef}
-                      src={securedSourceUrl}
+                      src={effectiveSourceUrl}
                       muted
                       playsInline
                       preload="auto"
@@ -1350,8 +1499,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             ) : resultIsGif ? (
               <div className="relative bg-black">
                 <img
-                  key={securedResultUrl}
-                  src={securedResultUrl}
+                  key={effectiveResultUrl}
+                  src={effectiveResultUrl}
                   alt={job.title}
                   className="aspect-video w-full bg-black object-contain"
                 />
@@ -1361,26 +1510,83 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               </div>
             ) : (
               <video
-                key={securedResultUrl}
-                src={securedResultUrl}
+                key={effectiveResultUrl}
+                src={effectiveResultUrl}
                 controls
                 playsInline
                 className="aspect-video w-full bg-black object-contain"
               />
             )
-          ) : job.hasUploadedSource && securedSourceUrl ? (
+          ) : driveMediaLoading ? (
+            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/12 text-sky-300 animate-pulse">
+                <Cloud className="h-5 w-5" />
+              </div>
+              <p className="mt-3.5 font-display text-sm font-semibold text-white">
+                Carregando vídeo direto do seu Google Drive...
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-slate-400 leading-relaxed">
+                Transferência direta navegador ↔ Google Drive sem passar pelo servidor.
+              </p>
+            </div>
+          ) : driveMediaError ? (
+            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
+              <AlertCircle className="h-8 w-8 text-rose-400" />
+              <p className="mt-3 font-display text-sm font-semibold text-white">
+                Não foi possível ler o vídeo do Google Drive
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-rose-300 leading-relaxed">{driveMediaError}</p>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDriveReloadTick((t) => t + 1)}
+                  className="rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-white hover:border-sky-400/60"
+                >
+                  Tentar carregar novamente
+                </button>
+                {onGoogleConnect && (
+                  <GoogleSignInButton
+                    onClick={() => void onGoogleConnect()}
+                    disabled={colabBusy}
+                    label={colabBusy ? 'Conectando...' : 'Reconectar com Google'}
+                  />
+                )}
+              </div>
+            </div>
+          ) : hasPendingDriveAuth ? (
+            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-emerald-400/35 bg-emerald-500/12 text-emerald-300">
+                <Cloud className="h-5 w-5" />
+              </div>
+              <p className="mt-3.5 font-display text-sm font-semibold text-white">
+                {job.hasUploadedResult ? 'Vídeo salvo no seu Google Drive' : 'Vídeo de entrada no Google Drive'}
+              </p>
+              <p className="mt-1 max-w-xs text-xs text-slate-300 leading-relaxed">
+                Conecte sua conta Google para assistir e baixar direto do Drive (0 MB no servidor).
+              </p>
+              {onGoogleConnect && (
+                <div className="mt-4">
+                  <GoogleSignInButton
+                    onClick={() => void onGoogleConnect()}
+                    disabled={colabBusy}
+                    label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
+                  />
+                </div>
+              )}
+            </div>
+          ) : job.hasUploadedSource && effectiveSourceUrl ? (
             <div className="relative bg-black">
               {sourceIsGif ? (
                 <img
-                  key={securedSourceUrl}
-                  src={securedSourceUrl}
+                  key={effectiveSourceUrl}
+                  src={effectiveSourceUrl}
                   alt={job.title}
                   className="aspect-video w-full bg-black object-contain"
                 />
               ) : (
                 <video
-                  key={securedSourceUrl}
-                  src={securedSourceUrl}
+                  key={effectiveSourceUrl}
+                  src={effectiveSourceUrl}
                   controls
                   playsInline
                   className="aspect-video w-full bg-black object-contain"
