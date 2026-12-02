@@ -2086,7 +2086,7 @@ def process_job(job, api_base=API_BASE):
     orig_name = job.get("fileName", "video.mp4")
     mult = int(job.get("multiplier", 2))
     exp = 1 if mult == 2 else 2 if mult == 4 else 3
-    chunk_sec = int(job.get("chunkDurationSec", 15))
+    chunk_sec = int(job.get("chunkDurationSec", 0))
     codec = job.get("codec", "h264")
     crf = int(job.get("crf", 16))
     audio_copy = job.get("audioMode", "copy") == "copy"

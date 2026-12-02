@@ -96,7 +96,10 @@ async function clearLoginMeta(): Promise<void> {
   });
 }
 
-type FirebaseAppletConfig = FirebaseOptions & { oAuthClientId?: string };
+type FirebaseAppletConfig = FirebaseOptions & {
+  oAuthClientId?: string;
+  firestoreDatabaseId?: string;
+};
 
 const localConfigModules = import.meta.glob<
   FirebaseAppletConfig | { default?: FirebaseAppletConfig }
@@ -132,17 +135,48 @@ function resolveFirebaseConfig(): FirebaseOptions | null {
   };
 }
 
+function resolveFirestoreDatabaseId(): string {
+  const localMod = localConfigModules['/firebase-applet-config.json'];
+  const rawLocal =
+    localMod && 'default' in localMod && localMod.default
+      ? localMod.default
+      : (localMod as FirebaseAppletConfig | undefined);
+
+  return (
+    import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
+    rawLocal?.firestoreDatabaseId ||
+    ''
+  );
+}
+
+let cachedApp: ReturnType<typeof initializeApp> | null = null;
 let cachedAuth: Auth | null = null;
 
-function getFirebaseAuthInstance(): Auth | null {
-  if (cachedAuth) return cachedAuth;
+export function getResolvedFirestoreDatabaseId(): string {
+  return resolveFirestoreDatabaseId();
+}
+
+export function getSharedFirebaseApp(): ReturnType<typeof initializeApp> | null {
+  if (cachedApp) return cachedApp;
   const config = resolveFirebaseConfig();
   if (!config) return null;
   const app = getApps().length > 0 ? getApp() : initializeApp(config);
+  cachedApp = app;
+  return cachedApp;
+}
+
+function getFirebaseAuthInstance(): Auth | null {
+  if (cachedAuth) return cachedAuth;
+  const app = getSharedFirebaseApp();
+  if (!app) return null;
   const auth = getAuth(app);
   void setPersistence(auth, browserLocalPersistence).catch(() => {});
   cachedAuth = auth;
   return cachedAuth;
+}
+
+export function getSharedFirebaseAuth(): Auth | null {
+  return getFirebaseAuthInstance();
 }
 
 function buildColabProvider(loginHintEmail?: string): GoogleAuthProvider {

@@ -1,0 +1,265 @@
+{
+  "entities": {
+    "LogEntry": {
+      "title": "LogEntry",
+      "description": "Structured real-time execution log item stored inside a video interpolation job.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "timestamp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "level": {
+          "type": "string",
+          "enum": ["info", "warn", "error", "success"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        }
+      },
+      "required": ["id", "timestamp", "level", "message"]
+    },
+    "VideoJob": {
+      "title": "VideoJob",
+      "description": "User-owned video interpolation job synchronized across Google Colab runs and devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^job_[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "token": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "fileSizeBytes": {
+          "type": "number"
+        },
+        "hasUploadedSource": {
+          "type": "boolean"
+        },
+        "hasUploadedResult": {
+          "type": "boolean"
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": ["server", "google_drive"]
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "sourceDriveFileId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "resultDriveFileId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "resultFileName": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "resultSizeBytes": {
+          "type": "number"
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "resultUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "sourceFps": {
+          "type": "number"
+        },
+        "multiplier": {
+          "type": "integer",
+          "enum": [2, 4, 8]
+        },
+        "targetFps": {
+          "type": "number"
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["rife-v4.25", "rife-v4.6", "film-net"]
+        },
+        "uhdMode": {
+          "type": "boolean"
+        },
+        "sceneDetection": {
+          "type": "boolean"
+        },
+        "sceneThreshold": {
+          "type": "number"
+        },
+        "codec": {
+          "type": "string",
+          "enum": ["h264", "hevc", "mov", "prores", "gif"]
+        },
+        "crf": {
+          "type": "integer"
+        },
+        "audioMode": {
+          "type": "string",
+          "enum": ["copy", "mute"]
+        },
+        "chunkDurationSec": {
+          "type": "number"
+        },
+        "queuedForWorker": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting_colab", "running", "completed", "error"]
+        },
+        "stage": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "connecting_gpu",
+            "downloading_source",
+            "installing_rife",
+            "extracting_frames",
+            "interpolating",
+            "encoding_video",
+            "uploading_result",
+            "completed",
+            "error"
+          ]
+        },
+        "progressPercent": {
+          "type": "number"
+        },
+        "currentFrame": {
+          "type": "integer"
+        },
+        "totalTargetFrames": {
+          "type": "integer"
+        },
+        "currentPart": {
+          "type": "integer"
+        },
+        "totalParts": {
+          "type": "integer"
+        },
+        "processingFps": {
+          "type": "number"
+        },
+        "etaSeconds": {
+          "type": "number"
+        },
+        "gpuName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "vramUsedMb": {
+          "type": "number"
+        },
+        "vramTotalMb": {
+          "type": "number"
+        },
+        "logs": {
+          "type": "array"
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "completedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "token",
+        "title",
+        "fileName",
+        "fileSizeBytes",
+        "hasUploadedSource",
+        "hasUploadedResult",
+        "width",
+        "height",
+        "durationSec",
+        "sourceFps",
+        "multiplier",
+        "targetFps",
+        "engine",
+        "uhdMode",
+        "sceneDetection",
+        "sceneThreshold",
+        "codec",
+        "crf",
+        "audioMode",
+        "chunkDurationSec",
+        "status",
+        "stage",
+        "progressPercent",
+        "currentFrame",
+        "totalTargetFrames",
+        "processingFps",
+        "logs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/jobs/{jobId}": {
+      "schema": {
+        "$ref": "#/entities/VideoJob"
+      },
+      "description": "Private video interpolation history records strictly owned by the signed-in Google user UID."
+    }
+  }
+}

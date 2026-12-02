@@ -5,6 +5,7 @@ import {
   Clock,
   Film,
   History,
+  Lock,
   Plus,
   Search,
   Trash2,
@@ -16,11 +17,14 @@ import { getStatusLabel } from '../utils/interpolation';
 interface JobSidebarProps {
   jobs: VideoJob[];
   activeJobId: string | null;
+  isLoggedIn: boolean;
+  authResolved?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onSelectJob: (jobId: string) => void;
   onDeleteJob: (jobId: string) => Promise<void>;
   onOpenNewModal: () => void;
+  onGoogleConnect: () => void;
 }
 
 type StatusFilter = 'all' | 'active' | 'completed';
@@ -28,11 +32,14 @@ type StatusFilter = 'all' | 'active' | 'completed';
 export const JobSidebar: React.FC<JobSidebarProps> = ({
   jobs,
   activeJobId,
+  isLoggedIn,
+  authResolved = true,
   mobileOpen,
   onCloseMobile,
   onSelectJob,
   onDeleteJob,
   onOpenNewModal,
+  onGoogleConnect,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<StatusFilter>('all');
@@ -89,65 +96,102 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
           <span className="text-xs font-semibold tracking-tight text-slate-200">
             Histórico · Vídeos Recentes
           </span>
-          <span className="inline-flex items-center gap-1 font-mono text-xs text-indigo-300/80 tabular-nums">
-            <History className="h-3.5 w-3.5 text-indigo-400/80" aria-hidden="true" />
-            {jobs.length}
-          </span>
+          {isLoggedIn && (
+            <span className="inline-flex items-center gap-1 font-mono text-xs text-indigo-300/80 tabular-nums">
+              <History className="h-3.5 w-3.5 text-indigo-400/80" aria-hidden="true" />
+              {jobs.length}
+            </span>
+          )}
         </div>
 
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
-          <label htmlFor="sidebar-search" className="sr-only">
-            Buscar vídeo no histórico
-          </label>
-          <input
-            id="sidebar-search"
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Buscar no histórico..."
-            className="w-full rounded-xl border border-indigo-300/[0.12] bg-[#0B1022]/85 py-2 pl-8.5 pr-3 text-xs text-slate-100 placeholder:text-slate-500 transition-colors focus:border-indigo-400/70 focus:outline-none"
-          />
-        </div>
+        {isLoggedIn && (
+          <>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+              <label htmlFor="sidebar-search" className="sr-only">
+                Buscar vídeo no histórico
+              </label>
+              <input
+                id="sidebar-search"
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Buscar no histórico..."
+                className="w-full rounded-xl border border-indigo-300/[0.12] bg-[#0B1022]/85 py-2 pl-8.5 pr-3 text-xs text-slate-100 placeholder:text-slate-500 transition-colors focus:border-indigo-400/70 focus:outline-none"
+              />
+            </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
-          {(
-            [
-              { key: 'all', label: 'Todos' },
-              { key: 'active', label: 'Ativos' },
-              { key: 'completed', label: 'Prontos' },
-            ] as const
-          ).map((tab) => (
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { key: 'all', label: 'Todos' },
+                  { key: 'active', label: 'Ativos' },
+                  { key: 'completed', label: 'Prontos' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setFilter(tab.key)}
+                  className={`rounded-full py-1.5 text-[11px] font-semibold transition-all whitespace-nowrap ${
+                    filter === tab.key
+                      ? 'btn-indigo-glow text-white'
+                      : 'border border-indigo-300/[0.12] bg-white/[0.03] text-slate-300 hover:border-indigo-300/30 hover:text-white'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
             <button
-              key={tab.key}
               type="button"
-              onClick={() => setFilter(tab.key)}
-              className={`rounded-full py-1.5 text-[11px] font-semibold transition-all whitespace-nowrap ${
-                filter === tab.key
-                  ? 'btn-indigo-glow text-white'
-                  : 'border border-indigo-300/[0.12] bg-white/[0.03] text-slate-300 hover:border-indigo-300/30 hover:text-white'
-              }`}
+              onClick={() => {
+                onOpenNewModal();
+                onCloseMobile();
+              }}
+              className="btn-indigo-glow inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap focus-visible:outline-2 focus-visible:outline-indigo-400"
             >
-              {tab.label}
+              <Plus className="h-3.5 w-3.5" />
+              Novo Vídeo
             </button>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            onOpenNewModal();
-            onCloseMobile();
-          }}
-          className="btn-indigo-glow inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap focus-visible:outline-2 focus-visible:outline-indigo-400"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Novo Vídeo
-        </button>
+          </>
+        )}
       </div>
 
       <nav aria-label="Histórico de vídeos recentes" className="flex-1 overflow-y-auto p-3.5 space-y-2">
-        {filteredJobs.length === 0 ? (
+        {!authResolved ? (
+          <div className="space-y-2.5">
+            <div className="h-16 rounded-2xl border border-indigo-300/[0.08] bg-[#0B1022]/60 animate-pulse" />
+            <div className="h-16 rounded-2xl border border-indigo-300/[0.08] bg-[#0B1022]/40 animate-pulse" />
+          </div>
+        ) : !isLoggedIn ? (
+          <div
+            data-testid="sidebar-login-required"
+            className="flex flex-col items-center justify-center rounded-2xl border border-indigo-300/[0.12] bg-[#0B1022]/70 px-4 py-10 text-center"
+          >
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-500/12 border border-indigo-400/25 text-indigo-300 shadow-[0_0_24px_-6px_rgba(99,102,241,0.55)]">
+              <Lock className="h-5 w-5" />
+            </div>
+            <p className="mt-4 text-xs font-semibold text-white">
+              Entre para ver seu histórico
+            </p>
+            <p className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
+              O histórico de vídeos aparece apenas quando você está conectado na sua conta Google.
+            </p>
+            <button
+              type="button"
+              data-testid="sidebar-google-login-btn"
+              onClick={() => {
+                onCloseMobile();
+                onGoogleConnect();
+              }}
+              className="btn-indigo-glow mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white transition-all whitespace-nowrap"
+            >
+              Conectar com Google
+            </button>
+          </div>
+        ) : filteredJobs.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-2xl border border-indigo-300/[0.1] bg-[#0B1022]/65 px-4 py-10 text-center">
             <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-500/12 border border-indigo-400/25 text-indigo-300 shadow-[0_0_24px_-6px_rgba(99,102,241,0.55)]">
               <Film className="h-5 w-5" />

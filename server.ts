@@ -455,7 +455,7 @@ function loadJobs(): VideoJob[] {
           .map((j) => ({
             ...j,
             ownerId: String(j.ownerId),
-            chunkDurationSec: typeof j.chunkDurationSec === 'number' ? j.chunkDurationSec : 15,
+            chunkDurationSec: typeof j.chunkDurationSec === 'number' ? j.chunkDurationSec : 0,
           }));
         if (persistentOnly.length !== parsed.length) {
           saveJobs(persistentOnly);
@@ -1226,7 +1226,7 @@ async function startServer() {
     const existingCookie = parseCookies(req)[SESSION_COOKIE_NAME];
     const existingPayload = existingCookie ? verifyToken(existingCookie, 'session') : null;
     const ownerId =
-      existingPayload && (existingPayload.sub.startsWith('guest_') || existingPayload.sub.startsWith('google_'))
+      existingPayload && existingPayload.sub.startsWith('guest_')
         ? existingPayload.sub
         : `guest_${crypto.randomBytes(8).toString('hex')}`;
     const exp = Date.now() + TWO_WEEKS_MS;
@@ -1983,7 +1983,10 @@ async function startServer() {
 
     const clientEntry = { res, ownerId };
     sseClients.add(clientEntry);
-    const ownerJobs = ownerId === 'unauth' ? [] : jobs.filter((j) => j.ownerId === ownerId);
+    const ownerJobs =
+      ownerId === 'unauth' || isGuestOwner(ownerId)
+        ? []
+        : jobs.filter((j) => j.ownerId === ownerId);
     res.write(`event: jobs_snapshot\ndata: ${JSON.stringify(ownerJobs)}\n\n`);
     res.write(`event: worker_status\ndata: ${JSON.stringify(getWorkerStatus(ownerId))}\n\n`);
 
@@ -2002,9 +2005,128 @@ async function startServer() {
   });
 
   app.get('/api/jobs', (req: Request, res: Response) => {
-    const ownerId = resolveOwnerId(req);
-    if (!ownerId) return res.json([]);
-    res.json(jobs.filter((j) => j.ownerId === ownerId));
+    const identity = getSessionIdentity(req);
+    if (!identity || identity.isGuest) return res.json([]);
+    res.json(jobs.filter((j) => j.ownerId === identity.ownerId));
+  });
+
+  app.post('/api/jobs/hydrate', (req: Request, res: Response) => {
+    const identity = getSessionIdentity(req);
+    if (!identity || identity.isGuest) {
+      return res.status(401).json({ error: 'Faça login com o Google para sincronizar o histórico.' });
+    }
+    const raw = (req.body || {}) as Partial<VideoJob>;
+    const jobId = typeof raw.id === 'string' ? raw.id.trim() : '';
+    if (!isValidJobId(jobId)) {
+      return res.status(400).json({ error: 'ID da tarefa inválido.' });
+    }
+    const existing = jobs.find((j) => j.id === jobId);
+    if (existing) {
+      if (existing.ownerId !== identity.ownerId) {
+        return res.status(403).json({ error: 'Acesso negado.' });
+      }
+      return res.json(existing);
+    }
+
+    const now = new Date().toISOString();
+    const token =
+      typeof raw.token === 'string' && raw.token.trim().length >= 8
+        ? raw.token.trim()
+        : `tok_${crypto.randomBytes(8).toString('hex')}`;
+    const sourceFps = Math.max(1, Math.min(480, Number(raw.sourceFps) || 30));
+    const multiplier = raw.multiplier === 4 || raw.multiplier === 8 ? raw.multiplier : 2;
+    const durationSec = Math.max(1, Math.min(86400, Number(raw.durationSec) || 12));
+    const width = Math.max(128, Math.min(16384, Number(raw.width) || 1920));
+    const height = Math.max(128, Math.min(16384, Number(raw.height) || 1080));
+    const engine =
+      raw.engine === 'rife-v4.6' || raw.engine === 'film-net' ? raw.engine : 'rife-v4.25';
+    const codec =
+      raw.codec === 'hevc' || raw.codec === 'mov' || raw.codec === 'prores' || raw.codec === 'gif'
+        ? raw.codec
+        : 'h264';
+    const crf = Math.max(0, Math.min(51, Number(raw.crf) || 16));
+    const specs = calculateTargetSpecs({
+      sourceFps,
+      multiplier,
+      durationSec,
+      width,
+      height,
+      engine,
+      codec,
+      crf,
+    });
+
+    const hydrated: VideoJob = {
+      id: jobId,
+      token,
+      ownerId: identity.ownerId,
+      title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 200) : 'Vídeo Salvo',
+      fileName: typeof raw.fileName === 'string' && raw.fileName.trim() ? raw.fileName.trim().slice(0, 300) : 'video.mp4',
+      fileSizeBytes: Math.max(0, Number(raw.fileSizeBytes) || 0),
+      hasUploadedSource: Boolean(raw.hasUploadedSource),
+      hasUploadedResult: Boolean(raw.hasUploadedResult),
+      storageMode: raw.storageMode === 'google_drive' ? 'google_drive' : raw.storageMode === 'server' ? 'server' : undefined,
+      driveFolderId: isValidDriveId(raw.driveFolderId) ? raw.driveFolderId.trim() : undefined,
+      sourceDriveFileId: isValidDriveId(raw.sourceDriveFileId) ? raw.sourceDriveFileId.trim() : undefined,
+      resultDriveFileId: isValidDriveId(raw.resultDriveFileId) ? raw.resultDriveFileId.trim() : undefined,
+      resultFileName: typeof raw.resultFileName === 'string' ? raw.resultFileName.slice(0, 300) : undefined,
+      resultSizeBytes: typeof raw.resultSizeBytes === 'number' && raw.resultSizeBytes >= 0 ? raw.resultSizeBytes : undefined,
+      sourceUrl: typeof raw.sourceUrl === 'string' ? raw.sourceUrl : undefined,
+      resultUrl: typeof raw.resultUrl === 'string' ? raw.resultUrl : undefined,
+      isDemo: false,
+      width,
+      height,
+      durationSec,
+      sourceFps,
+      multiplier,
+      targetFps: typeof raw.targetFps === 'number' && raw.targetFps > 0 ? raw.targetFps : specs.targetFps,
+      engine,
+      uhdMode: Boolean(raw.uhdMode),
+      sceneDetection: raw.sceneDetection !== false,
+      sceneThreshold: typeof raw.sceneThreshold === 'number' ? raw.sceneThreshold : 0.3,
+      codec,
+      crf,
+      audioMode: raw.audioMode === 'mute' ? 'mute' : 'copy',
+      chunkDurationSec: typeof raw.chunkDurationSec === 'number' ? Math.max(0, raw.chunkDurationSec) : 0,
+      queuedForWorker: false,
+      status:
+        raw.status === 'completed' || raw.status === 'error'
+          ? raw.status
+          : 'waiting_colab',
+      stage:
+        raw.status === 'completed'
+          ? 'completed'
+          : raw.status === 'error'
+            ? 'error'
+            : 'idle',
+      progressPercent:
+        raw.status === 'completed'
+          ? 100
+          : typeof raw.progressPercent === 'number'
+            ? Math.max(0, Math.min(100, raw.progressPercent))
+            : 0,
+      currentFrame: typeof raw.currentFrame === 'number' ? Math.max(0, Math.round(raw.currentFrame)) : 0,
+      totalTargetFrames:
+        typeof raw.totalTargetFrames === 'number' && raw.totalTargetFrames >= 1
+          ? Math.round(raw.totalTargetFrames)
+          : specs.outputFrames,
+      currentPart: typeof raw.currentPart === 'number' ? raw.currentPart : undefined,
+      totalParts: typeof raw.totalParts === 'number' ? raw.totalParts : undefined,
+      processingFps: typeof raw.processingFps === 'number' ? raw.processingFps : 0,
+      etaSeconds: typeof raw.etaSeconds === 'number' ? raw.etaSeconds : null,
+      gpuName: typeof raw.gpuName === 'string' ? raw.gpuName : null,
+      vramUsedMb: typeof raw.vramUsedMb === 'number' ? raw.vramUsedMb : null,
+      vramTotalMb: typeof raw.vramTotalMb === 'number' ? raw.vramTotalMb : null,
+      logs: Array.isArray(raw.logs) ? raw.logs.slice(-100) : [],
+      errorMessage: typeof raw.errorMessage === 'string' ? raw.errorMessage : undefined,
+      createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : now,
+      updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : now,
+      completedAt: typeof raw.completedAt === 'string' ? raw.completedAt : undefined,
+    };
+
+    jobs = [hydrated, ...jobs];
+    saveJobs(jobs);
+    return res.json(hydrated);
   });
 
   app.post('/api/jobs', (req: Request, res: Response) => {
@@ -2065,7 +2187,7 @@ async function startServer() {
       codec,
       crf,
       audioMode: body.audioMode === 'mute' ? 'mute' : 'copy',
-      chunkDurationSec: typeof body.chunkDurationSec === 'number' ? Math.max(0, body.chunkDurationSec) : 15,
+      chunkDurationSec: typeof body.chunkDurationSec === 'number' ? Math.max(0, body.chunkDurationSec) : 0,
       status: 'waiting_colab',
       stage: 'idle',
       progressPercent: 0,
@@ -2175,6 +2297,10 @@ async function startServer() {
     if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
     const idx = jobs.findIndex((j) => j.id === req.params.id);
     if (idx === -1) {
+      const identity = getSessionIdentity(req);
+      if (identity && !identity.isGuest) {
+        return res.json({ deleted: true, id: req.params.id });
+      }
       return res.status(404).json({ error: 'Tarefa não encontrada.' });
     }
     if (!canAccessJob(req, jobs[idx])) {

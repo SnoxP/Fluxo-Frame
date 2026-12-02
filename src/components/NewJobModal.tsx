@@ -108,7 +108,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
           codec,
           crf: 16,
           audioMode,
-          chunkDurationSec: 15,
+          chunkDurationSec: 0,
         },
         selectedFile
       );

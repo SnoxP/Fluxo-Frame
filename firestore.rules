@@ -1,0 +1,311 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidJobId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 64 && id.matches('^job_[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidLogItem(entry) {
+      return entry is map
+        && entry.keys().hasAll(['id', 'timestamp', 'level', 'message'])
+        && entry.keys().hasOnly(['id', 'timestamp', 'level', 'message'])
+        && isValidId(entry.id)
+        && entry.timestamp is string && entry.timestamp.size() >= 1 && entry.timestamp.size() <= 64
+        && entry.level in ['info', 'warn', 'error', 'success']
+        && entry.message is string && entry.message.size() >= 1 && entry.message.size() <= 600;
+    }
+
+    function isValidVideoJob(data) {
+      return data.keys().hasAll([
+          'id',
+          'ownerUid',
+          'token',
+          'title',
+          'fileName',
+          'fileSizeBytes',
+          'hasUploadedSource',
+          'hasUploadedResult',
+          'width',
+          'height',
+          'durationSec',
+          'sourceFps',
+          'multiplier',
+          'targetFps',
+          'engine',
+          'uhdMode',
+          'sceneDetection',
+          'sceneThreshold',
+          'codec',
+          'crf',
+          'audioMode',
+          'chunkDurationSec',
+          'status',
+          'stage',
+          'progressPercent',
+          'currentFrame',
+          'totalTargetFrames',
+          'processingFps',
+          'logs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'ownerUid',
+          'token',
+          'title',
+          'fileName',
+          'fileSizeBytes',
+          'hasUploadedSource',
+          'hasUploadedResult',
+          'storageMode',
+          'driveFolderId',
+          'sourceDriveFileId',
+          'resultDriveFileId',
+          'resultFileName',
+          'resultSizeBytes',
+          'sourceUrl',
+          'resultUrl',
+          'width',
+          'height',
+          'durationSec',
+          'sourceFps',
+          'multiplier',
+          'targetFps',
+          'engine',
+          'uhdMode',
+          'sceneDetection',
+          'sceneThreshold',
+          'codec',
+          'crf',
+          'audioMode',
+          'chunkDurationSec',
+          'queuedForWorker',
+          'status',
+          'stage',
+          'progressPercent',
+          'currentFrame',
+          'totalTargetFrames',
+          'currentPart',
+          'totalParts',
+          'processingFps',
+          'etaSeconds',
+          'gpuName',
+          'vramUsedMb',
+          'vramTotalMb',
+          'logs',
+          'errorMessage',
+          'completedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidJobId(data.id)
+        && data.ownerUid is string && data.ownerUid == request.auth.uid && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.token is string && data.token.size() >= 1 && data.token.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 300
+        && data.fileSizeBytes is number && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 1099511627776
+        && data.hasUploadedSource is bool
+        && data.hasUploadedResult is bool
+        && (!('storageMode' in data) || data.storageMode in ['server', 'google_drive'])
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 200))
+        && (!('sourceDriveFileId' in data) || (data.sourceDriveFileId is string && data.sourceDriveFileId.size() <= 200))
+        && (!('resultDriveFileId' in data) || (data.resultDriveFileId is string && data.resultDriveFileId.size() <= 200))
+        && (!('resultFileName' in data) || (data.resultFileName is string && data.resultFileName.size() <= 300))
+        && (!('resultSizeBytes' in data) || (data.resultSizeBytes is number && data.resultSizeBytes >= 0 && data.resultSizeBytes <= 1099511627776))
+        && (!('sourceUrl' in data) || (data.sourceUrl is string && data.sourceUrl.size() <= 500))
+        && (!('resultUrl' in data) || (data.resultUrl is string && data.resultUrl.size() <= 500))
+        && data.width is int && data.width >= 1 && data.width <= 16384
+        && data.height is int && data.height >= 1 && data.height <= 16384
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 86400
+        && data.sourceFps is number && data.sourceFps >= 1 && data.sourceFps <= 480
+        && data.multiplier in [2, 4, 8]
+        && data.targetFps is number && data.targetFps >= 1 && data.targetFps <= 3840
+        && data.engine in ['rife-v4.25', 'rife-v4.6', 'film-net']
+        && data.uhdMode is bool
+        && data.sceneDetection is bool
+        && data.sceneThreshold is number && data.sceneThreshold >= 0 && data.sceneThreshold <= 1
+        && data.codec in ['h264', 'hevc', 'mov', 'prores', 'gif']
+        && data.crf is int && data.crf >= 0 && data.crf <= 51
+        && data.audioMode in ['copy', 'mute']
+        && data.chunkDurationSec is number && data.chunkDurationSec >= 0 && data.chunkDurationSec <= 3600
+        && (!('queuedForWorker' in data) || data.queuedForWorker is bool)
+        && data.status in ['waiting_colab', 'running', 'completed', 'error']
+        && data.stage in [
+          'idle',
+          'connecting_gpu',
+          'downloading_source',
+          'installing_rife',
+          'extracting_frames',
+          'interpolating',
+          'encoding_video',
+          'uploading_result',
+          'completed',
+          'error'
+        ]
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && data.currentFrame is int && data.currentFrame >= 0
+        && data.totalTargetFrames is int && data.totalTargetFrames >= 1
+        && (!('currentPart' in data) || (data.currentPart is int && data.currentPart >= 1))
+        && (!('totalParts' in data) || (data.totalParts is int && data.totalParts >= 1))
+        && data.processingFps is number && data.processingFps >= 0
+        && (!('etaSeconds' in data) || data.etaSeconds == null || (data.etaSeconds is number && data.etaSeconds >= 0))
+        && (!('gpuName' in data) || data.gpuName == null || (data.gpuName is string && data.gpuName.size() <= 160))
+        && (!('vramUsedMb' in data) || data.vramUsedMb == null || (data.vramUsedMb is number && data.vramUsedMb >= 0))
+        && (!('vramTotalMb' in data) || data.vramTotalMb == null || (data.vramTotalMb is number && data.vramTotalMb >= 0))
+        && data.logs is list && data.logs.size() <= 60
+        && (data.logs.size() == 0 || isValidLogItem(data.logs[0]))
+        && (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 1000))
+        && (!('completedAt' in data) || (data.completedAt is string && data.completedAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isJobConfigOrProgressUpdate() {
+      return existing().status != 'completed'
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'fileName',
+          'fileSizeBytes',
+          'hasUploadedSource',
+          'hasUploadedResult',
+          'storageMode',
+          'driveFolderId',
+          'sourceDriveFileId',
+          'resultDriveFileId',
+          'resultFileName',
+          'resultSizeBytes',
+          'sourceUrl',
+          'resultUrl',
+          'width',
+          'height',
+          'durationSec',
+          'sourceFps',
+          'multiplier',
+          'targetFps',
+          'engine',
+          'uhdMode',
+          'sceneDetection',
+          'sceneThreshold',
+          'codec',
+          'crf',
+          'audioMode',
+          'chunkDurationSec',
+          'queuedForWorker',
+          'status',
+          'stage',
+          'progressPercent',
+          'currentFrame',
+          'totalTargetFrames',
+          'currentPart',
+          'totalParts',
+          'processingFps',
+          'etaSeconds',
+          'gpuName',
+          'vramUsedMb',
+          'vramTotalMb',
+          'logs',
+          'errorMessage',
+          'completedAt',
+          'updatedAt'
+        ]);
+    }
+
+    function isJobResetOrReplaceAction() {
+      return existing().status == 'completed'
+        && incoming().status == 'waiting_colab'
+        && incoming().stage == 'idle'
+        && incoming().progressPercent == 0
+        && incoming().hasUploadedResult == false
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'fileName',
+          'fileSizeBytes',
+          'hasUploadedSource',
+          'hasUploadedResult',
+          'storageMode',
+          'driveFolderId',
+          'sourceDriveFileId',
+          'resultDriveFileId',
+          'resultFileName',
+          'resultSizeBytes',
+          'sourceUrl',
+          'resultUrl',
+          'width',
+          'height',
+          'durationSec',
+          'sourceFps',
+          'multiplier',
+          'targetFps',
+          'codec',
+          'uhdMode',
+          'totalTargetFrames',
+          'queuedForWorker',
+          'status',
+          'stage',
+          'progressPercent',
+          'currentFrame',
+          'processingFps',
+          'etaSeconds',
+          'currentPart',
+          'totalParts',
+          'errorMessage',
+          'completedAt',
+          'logs',
+          'updatedAt'
+        ]);
+    }
+
+    match /jobs/{jobId} {
+      allow get: if isVerifiedUser()
+        && isValidJobId(jobId)
+        && resource != null
+        && existing().ownerUid == request.auth.uid;
+      allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidJobId(jobId)
+        && isValidVideoJob(incoming())
+        && incoming().id == jobId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidJobId(jobId)
+        && isValidVideoJob(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().id == existing().id
+        && incoming().token == existing().token
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (isJobConfigOrProgressUpdate() || isJobResetOrReplaceAction());
+      allow delete: if isVerifiedUser()
+        && isValidJobId(jobId)
+        && existing().ownerUid == request.auth.uid;
+    }
+  }
+}

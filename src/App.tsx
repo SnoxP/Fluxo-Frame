@@ -37,6 +37,14 @@ import {
   ensureFluxoFrameDriveFolder,
   uploadVideoToDrive,
 } from './utils/googleDrive';
+import {
+  createJobInFirestore,
+  deleteJobFromFirestore,
+  sortJobsNewestFirst,
+  subscribeUserJobs,
+  testFirestoreConnection,
+  updateJobInFirestore,
+} from './utils/firestoreHistory';
 import { JobSidebar } from './components/JobSidebar';
 import { SimplePipelineView } from './components/SimplePipelineView';
 import { ColabConnectModal } from './components/ColabConnectModal';
@@ -68,7 +76,7 @@ const DEFAULT_DRAFT_CONFIG: CreateJobPayload = {
   codec: 'h264',
   crf: 16,
   audioMode: 'copy',
-  chunkDurationSec: 15,
+  chunkDurationSec: 0,
 };
 
 export default function App() {
@@ -77,6 +85,7 @@ export default function App() {
   );
   const [jobs, setJobs] = useState<VideoJob[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [transientGuestJob, setTransientGuestJob] = useState<VideoJob | null>(null);
   const [publicBaseUrl, setPublicBaseUrl] = useState<string>(
     () => normalizeWorkerBaseUrls(window.location.origin, ['https://fluxo-frame.onrender.com'])[0]
   );
@@ -95,6 +104,7 @@ export default function App() {
   const [sessionRetryTick, setSessionRetryTick] = useState(0);
 
   // Google Colab OAuth state (access token strictly in memory; 14-day identity persisted in IndexedDB + HttpOnly cookie)
+  const [authResolved, setAuthResolved] = useState(false);
   const [googleUser, setGoogleUser] = useState<GoogleUserInfo | null>(null);
   const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
   const [googleLoginExpiresAt, setGoogleLoginExpiresAt] = useState<number | null>(null);
@@ -109,6 +119,13 @@ export default function App() {
 
   const activeBearerTokenRef = useRef<string | null>(null);
   const handleInspectColabRef = useRef<((tokenOverride?: string) => Promise<void>) | null>(null);
+  const googleUserRef = useRef<GoogleUserInfo | null>(null);
+  googleUserRef.current = googleUser;
+  const jobsRef = useRef<VideoJob[]>([]);
+  jobsRef.current = jobs;
+  const recentlyCreatedIdsRef = useRef<Map<string, number>>(new Map());
+  const hydratedServerIdsRef = useRef<Set<string>>(new Set());
+  const firestoreSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -203,11 +220,68 @@ export default function App() {
     []
   );
 
+  const scheduleFirestoreSync = useCallback((job: VideoJob, immediate = false) => {
+    const uid = googleUserRef.current?.uid;
+    if (!uid || job.isDemo) return;
+    const prevTimer = firestoreSyncTimersRef.current.get(job.id);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      firestoreSyncTimersRef.current.delete(job.id);
+    }
+    const pushNow = () => {
+      const activeUid = googleUserRef.current?.uid;
+      if (!activeUid) return;
+      void updateJobInFirestore(activeUid, job).catch((err) => {
+        console.error('Erro ao sincronizar histórico com Firestore:', err);
+      });
+    };
+    if (immediate || job.status !== 'running') {
+      pushNow();
+    } else {
+      const timer = setTimeout(() => {
+        firestoreSyncTimersRef.current.delete(job.id);
+        pushNow();
+      }, 2200);
+      firestoreSyncTimersRef.current.set(job.id, timer);
+    }
+  }, []);
+
+  const ensureJobHydratedOnServer = useCallback(
+    async (jobId: string): Promise<void> => {
+      if (!googleUserRef.current || !activeBearerTokenRef.current) return;
+      if (hydratedServerIdsRef.current.has(jobId)) return;
+      const target = jobsRef.current.find((j) => j.id === jobId);
+      if (!target) return;
+      try {
+        const res = await fetch('/api/jobs/hydrate', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeBearerTokenRef.current}`,
+          },
+          body: JSON.stringify(target),
+        });
+        if (res.ok) {
+          hydratedServerIdsRef.current.add(jobId);
+        }
+      } catch {
+        // Server mutation will handle or retry
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void testFirestoreConnection();
+  }, []);
+
   useEffect(() => {
     return initGoogleAuth(
       (restored: RestoredGoogleAuth) => {
         setGoogleUser(restored.user);
         setGoogleLoginExpiresAt(restored.expiresAt);
+        setTransientGuestJob(null);
+        setAuthResolved(true);
         if (restored.accessToken) {
           setGoogleAccessToken(restored.accessToken);
           void handleInspectColabRef.current?.(restored.accessToken);
@@ -219,25 +293,115 @@ export default function App() {
         setGoogleAccessToken(null);
         setGoogleLoginExpiresAt(null);
         setRestoringGoogleOAuth(false);
+        setJobs([]);
+        setActiveJobId(null);
+        setTransientGuestJob(null);
+        hydratedServerIdsRef.current.clear();
         setColabInspect(null);
         setColabGpuDetails(null);
         setInspectGpuError(null);
+        setAuthResolved(true);
       }
     );
   }, [syncGoogleServerSession]);
+
+  // Live Firestore subscription strictly for the logged-in Google user
+  useEffect(() => {
+    const uid = googleUser?.uid;
+    if (!uid) {
+      setJobs([]);
+      setActiveJobId(null);
+      return;
+    }
+    const unsub = subscribeUserJobs(
+      uid,
+      (cloudJobs) => {
+        const now = Date.now();
+        setJobs((prev) => {
+          const merged = cloudJobs.map((cloudJob) => {
+            const local = prev.find((p) => p.id === cloudJob.id);
+            if (
+              local &&
+              local.status === 'running' &&
+              cloudJob.status !== 'completed' &&
+              Date.parse(local.updatedAt) > Date.parse(cloudJob.updatedAt)
+            ) {
+              return local;
+            }
+            return cloudJob;
+          });
+          for (const local of prev) {
+            const createdTs = recentlyCreatedIdsRef.current.get(local.id);
+            if (
+              createdTs &&
+              now - createdTs < 15000 &&
+              !merged.some((m) => m.id === local.id)
+            ) {
+              merged.unshift(local);
+            }
+          }
+          return sortJobsNewestFirst(merged);
+        });
+        setActiveJobId((prev) =>
+          prev && cloudJobs.some((j) => j.id === prev) ? prev : cloudJobs[0]?.id ?? null
+        );
+      },
+      (err) => {
+        console.error('Erro na assinatura do Firestore:', err);
+      }
+    );
+    return () => {
+      unsub();
+    };
+  }, [googleUser?.uid]);
+
+  const mergeServerJobsIfLoggedIn = useCallback(
+    (serverList: VideoJob[]) => {
+      const uid = googleUserRef.current?.uid;
+      if (!uid) {
+        setJobs([]);
+        return;
+      }
+      for (const sJob of serverList) {
+        hydratedServerIdsRef.current.add(sJob.id);
+      }
+      setJobs((prev) => {
+        const byId = new Map<string, VideoJob>();
+        for (const p of prev) byId.set(p.id, p);
+        for (const sJob of serverList) {
+          const existing = byId.get(sJob.id);
+          if (!existing) {
+            byId.set(sJob.id, sJob);
+            // Persist migrated/server-only job into Firestore
+            void createJobInFirestore(uid, sJob).catch(() => {});
+          } else if (
+            sJob.status === 'running' ||
+            Date.parse(sJob.updatedAt) > Date.parse(existing.updatedAt)
+          ) {
+            byId.set(sJob.id, sJob);
+          }
+        }
+        return sortJobsNewestFirst(Array.from(byId.values()));
+      });
+    },
+    []
+  );
 
   const loadInitialData = useCallback(async () => {
     try {
       setError(null);
       const headers = authHeaders();
       const [jobsRes, cfgRes] = await Promise.all([
-        fetch('/api/jobs', { headers }),
+        googleUserRef.current ? fetch('/api/jobs', { headers }) : Promise.resolve(null),
         fetch('/api/config', { headers }),
       ]);
-      if (!jobsRes.ok) throw new Error('Falha ao carregar histórico de vídeos.');
-      const list = (await jobsRes.json()) as VideoJob[];
-      setJobs(list);
-      setActiveJobId((prev) => (prev && list.some((j) => j.id === prev) ? prev : list[0]?.id ?? null));
+      if (jobsRes) {
+        if (!jobsRes.ok) throw new Error('Falha ao carregar histórico de vídeos.');
+        const list = (await jobsRes.json()) as VideoJob[];
+        mergeServerJobsIfLoggedIn(list);
+      } else {
+        setJobs([]);
+      }
 
       if (cfgRes.ok) {
         const cfg = (await cfgRes.json()) as {
@@ -256,27 +420,29 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [authHeaders]);
+  }, [authHeaders, mergeServerJobsIfLoggedIn]);
 
   const syncJobsFromServer = useCallback(async () => {
+    if (!googleUserRef.current) return;
     try {
       const res = await fetch('/api/jobs', { headers: authHeaders(), cache: 'no-store' });
       if (!res.ok) return;
       const list = (await res.json()) as VideoJob[];
-      setJobs(list);
-      setActiveJobId((prev) => (prev && list.some((j) => j.id === prev) ? prev : list[0]?.id ?? null));
+      mergeServerJobsIfLoggedIn(list);
     } catch {
       // Silent retry on next tick
     }
-  }, [authHeaders]);
+  }, [authHeaders, mergeServerJobsIfLoggedIn]);
 
   const hasActiveOrQueuedJobs = useMemo(
-    () => jobs.some((j) => j.status === 'running' || j.queuedForWorker),
-    [jobs]
+    () =>
+      jobs.some((j) => j.status === 'running' || j.queuedForWorker) ||
+      Boolean(transientGuestJob && (transientGuestJob.status === 'running' || transientGuestJob.queuedForWorker)),
+    [jobs, transientGuestJob]
   );
 
   useEffect(() => {
-    if (guestSession) return;
+    if (!authResolved || googleUser || guestSession) return;
     let cancelled = false;
     (async () => {
       try {
@@ -299,7 +465,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [guestSession, sessionRetryTick]);
+  }, [authResolved, googleUser, guestSession, sessionRetryTick]);
 
   useEffect(() => {
     if (!activeBearerToken) return;
@@ -330,12 +496,12 @@ export default function App() {
       });
       sse.addEventListener('jobs_snapshot', (ev) => {
         try {
+          if (!googleUserRef.current) {
+            setJobs([]);
+            return;
+          }
           const snapshot = JSON.parse((ev as MessageEvent).data) as VideoJob[];
-          setJobs(snapshot);
-          setActiveJobId((prev) => {
-            if (prev && snapshot.some((j) => j.id === prev)) return prev;
-            return snapshot[0]?.id ?? null;
-          });
+          mergeServerJobsIfLoggedIn(snapshot);
         } catch {
           // Ignore parse errors
         }
@@ -344,13 +510,19 @@ export default function App() {
       sse.addEventListener('job_updated', (ev) => {
         try {
           const updated = JSON.parse((ev as MessageEvent).data) as VideoJob;
+          if (!googleUserRef.current) {
+            setTransientGuestJob((prev) => (prev && prev.id === updated.id ? updated : prev));
+            return;
+          }
+          hydratedServerIdsRef.current.add(updated.id);
           setJobs((prev) => {
             const exists = prev.some((j) => j.id === updated.id);
             if (exists) {
               return prev.map((j) => (j.id === updated.id ? updated : j));
             }
-            return [updated, ...prev];
+            return sortJobsNewestFirst([updated, ...prev]);
           });
+          scheduleFirestoreSync(updated, updated.status !== 'running');
         } catch {
           // Ignore parse errors
         }
@@ -359,6 +531,7 @@ export default function App() {
       sse.addEventListener('job_deleted', (ev) => {
         try {
           const { id } = JSON.parse((ev as MessageEvent).data) as { id: string };
+          setTransientGuestJob((prev) => (prev && prev.id === id ? null : prev));
           setJobs((prev) => {
             const next = prev.filter((j) => j.id !== id);
             setActiveJobId((curr) => (curr === id ? next[0]?.id ?? null : curr));
@@ -405,7 +578,7 @@ export default function App() {
       clearInterval(workerPoll);
       sse?.close();
     };
-  }, [activeBearerToken, authHeaders, loadInitialData, syncJobsFromServer]);
+  }, [activeBearerToken, authHeaders, loadInitialData, mergeServerJobsIfLoggedIn, scheduleFirestoreSync, syncJobsFromServer]);
 
   useEffect(() => {
     if (!hasActiveOrQueuedJobs) return;
@@ -416,8 +589,8 @@ export default function App() {
   }, [hasActiveOrQueuedJobs, syncJobsFromServer]);
 
   const activeJob = useMemo(
-    () => jobs.find((j) => j.id === activeJobId) ?? null,
-    [jobs, activeJobId]
+    () => (googleUser ? jobs.find((j) => j.id === activeJobId) ?? null : transientGuestJob),
+    [googleUser, jobs, activeJobId, transientGuestJob]
   );
 
   const draftJob = useMemo<VideoJob>(() => {
@@ -455,7 +628,7 @@ export default function App() {
       codec: draftConfig.codec,
       crf: draftConfig.crf,
       audioMode: draftConfig.audioMode,
-      chunkDurationSec: draftConfig.chunkDurationSec ?? 15,
+      chunkDurationSec: draftConfig.chunkDurationSec ?? 0,
       status: 'waiting_colab',
       stage: 'idle',
       progressPercent: 0,
@@ -500,11 +673,30 @@ export default function App() {
     }
   };
 
+  const applyUpdatedJobState = useCallback(
+    (updated: VideoJob, syncCloud = true) => {
+      if (!googleUserRef.current) {
+        setTransientGuestJob(updated);
+        return;
+      }
+      hydratedServerIdsRef.current.add(updated.id);
+      setJobs((prev) => {
+        const exists = prev.some((j) => j.id === updated.id);
+        return exists ? prev.map((j) => (j.id === updated.id ? updated : j)) : [updated, ...prev];
+      });
+      if (syncCloud) {
+        scheduleFirestoreSync(updated, true);
+      }
+    },
+    [scheduleFirestoreSync]
+  );
+
   const handleUploadSource = async (
     jobId: string,
     file: File,
     onProgress: (pct: number) => void
   ): Promise<void> => {
+    await ensureJobHydratedOnServer(jobId);
     if (googleAccessToken) {
       const folderId = await ensureFluxoFrameDriveFolder(googleAccessToken);
       const { fileId } = await uploadVideoToDrive({
@@ -529,7 +721,7 @@ export default function App() {
         throw new Error(errBody.error || 'Não foi possível vincular o vídeo do Google Drive à tarefa.');
       }
       const updated = (await regRes.json()) as VideoJob;
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      applyUpdatedJobState(updated);
       return;
     }
 
@@ -563,7 +755,7 @@ export default function App() {
             if (idx === totalChunks - 1) {
               try {
                 const updated = JSON.parse(xhr.responseText) as VideoJob;
-                setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+                applyUpdatedJobState(updated);
               } catch {
                 // SSE will also update
               }
@@ -591,11 +783,18 @@ export default function App() {
       throw new Error(errBody.error || 'Não foi possível criar a tarefa.');
     }
     const created = (await res.json()) as VideoJob;
-    setJobs((prev) => {
-      if (prev.some((j) => j.id === created.id)) return prev;
-      return [created, ...prev];
-    });
-    setActiveJobId(created.id);
+    if (googleUserRef.current) {
+      recentlyCreatedIdsRef.current.set(created.id, Date.now());
+      hydratedServerIdsRef.current.add(created.id);
+      setJobs((prev) => {
+        if (prev.some((j) => j.id === created.id)) return prev;
+        return [created, ...prev];
+      });
+      setActiveJobId(created.id);
+      await createJobInFirestore(googleUserRef.current.uid, created);
+    } else {
+      setTransientGuestJob(created);
+    }
 
     if (file) {
       await handleUploadSource(created.id, file, () => {});
@@ -617,11 +816,18 @@ export default function App() {
       throw new Error(errBody.error || 'Não foi possível criar a tarefa.');
     }
     const created = (await res.json()) as VideoJob;
-    setJobs((prev) => {
-      if (prev.some((j) => j.id === created.id)) return prev;
-      return [created, ...prev];
-    });
-    setActiveJobId(created.id);
+    if (googleUserRef.current) {
+      recentlyCreatedIdsRef.current.set(created.id, Date.now());
+      hydratedServerIdsRef.current.add(created.id);
+      setJobs((prev) => {
+        if (prev.some((j) => j.id === created.id)) return prev;
+        return [created, ...prev];
+      });
+      setActiveJobId(created.id);
+      await createJobInFirestore(googleUserRef.current.uid, created);
+    } else {
+      setTransientGuestJob(created);
+    }
     setDraftConfig(DEFAULT_DRAFT_CONFIG);
     await handleUploadSource(created.id, file, onProgress);
   };
@@ -631,6 +837,7 @@ export default function App() {
       setDraftConfig((prev) => ({ ...prev, ...patch }));
       return;
     }
+    await ensureJobHydratedOnServer(jobId);
     const res = await fetch(`/api/jobs/${jobId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -641,7 +848,7 @@ export default function App() {
       throw new Error(errBody.error || 'Não foi possível atualizar as configurações do vídeo.');
     }
     const updated = (await res.json()) as VideoJob;
-    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+    applyUpdatedJobState(updated);
   };
 
   const performDeleteJob = async (targetJob: VideoJob, alsoDeleteFromDrive: boolean) => {
@@ -666,6 +873,11 @@ export default function App() {
         throw new Error(errBody.error || 'Não foi possível excluir a tarefa.');
       }
 
+      if (googleUserRef.current) {
+        await deleteJobFromFirestore(googleUserRef.current.uid, targetJob.id);
+      }
+
+      hydratedServerIdsRef.current.delete(targetJob.id);
       setJobs((prev) => {
         const next = prev.filter((j) => j.id !== targetJob.id);
         if (activeJobId === targetJob.id) {
@@ -695,6 +907,7 @@ export default function App() {
   };
 
   const handleSimulate = async (jobId: string) => {
+    await ensureJobHydratedOnServer(jobId);
     await fetch(`/api/jobs/${jobId}/simulate`, {
       method: 'POST',
       headers: authHeaders(),
@@ -802,6 +1015,10 @@ export default function App() {
       setGoogleUser(null);
       setGoogleAccessToken(null);
       setGoogleLoginExpiresAt(null);
+      setJobs([]);
+      setActiveJobId(null);
+      setTransientGuestJob(null);
+      hydratedServerIdsRef.current.clear();
       setColabInspect(null);
       setColabGpuDetails(null);
       setInspectGpuError(null);
@@ -900,6 +1117,7 @@ export default function App() {
   };
 
   const handleQueueForWorker = async (jobId: string) => {
+    await ensureJobHydratedOnServer(jobId);
     if (googleAccessToken && !workerStatus.connected) {
       const customPublicUrl = extraColabUrls.find((u) => !isAiStudioUrl(u));
       const res = await fetch('/api/colab/run', {
@@ -917,7 +1135,7 @@ export default function App() {
         );
       }
       const updated = (await res.json()) as VideoJob;
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      applyUpdatedJobState(updated);
       return;
     }
 
@@ -930,10 +1148,11 @@ export default function App() {
       throw new Error(errBody.error || 'Não foi possível enviar a tarefa para o Colab.');
     }
     const updated = (await res.json()) as VideoJob;
-    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+    applyUpdatedJobState(updated);
   };
 
   const handleCancel = async (jobId: string) => {
+    await ensureJobHydratedOnServer(jobId);
     const res = await fetch(`/api/jobs/${jobId}/cancel`, {
       method: 'POST',
       headers: authHeaders(),
@@ -943,17 +1162,18 @@ export default function App() {
       throw new Error(errBody.error || 'Não foi possível cancelar a interpolação.');
     }
     const updated = (await res.json()) as VideoJob;
-    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+    applyUpdatedJobState(updated);
   };
 
   const handleReset = async (jobId: string) => {
+    await ensureJobHydratedOnServer(jobId);
     const res = await fetch(`/api/jobs/${jobId}/reset`, {
       method: 'POST',
       headers: authHeaders(),
     });
     if (res.ok) {
       const updated = (await res.json()) as VideoJob;
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+      applyUpdatedJobState(updated);
     }
   };
 
@@ -968,13 +1188,16 @@ export default function App() {
   return (
     <div className="flex h-screen overflow-hidden bg-[#050712] text-slate-100">
       <JobSidebar
-        jobs={jobs}
+        jobs={googleUser ? jobs : []}
         activeJobId={activeJobId}
+        isLoggedIn={Boolean(googleUser)}
+        authResolved={authResolved}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectJob={(jobId) => setActiveJobId(jobId)}
         onDeleteJob={handleDeleteJob}
         onOpenNewModal={() => setNewModalOpen(true)}
+        onGoogleConnect={() => void handleGoogleConnect()}
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col studio-ambient-bg overflow-hidden">

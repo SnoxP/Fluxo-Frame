@@ -1137,6 +1137,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     onChange={(e) => onSaveConfig(job.id, { chunkDurationSec: Number(e.target.value) })}
                     className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
                   >
+                    <option value={0}>Nenhum (sem dividir)</option>
                     <option value={15}>
                       {(() => {
                         const parts = calculateChunkPlan(job.durationSec, 15).totalParts;
@@ -1145,7 +1146,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     </option>
                     <option value={30}>Partes de 30s</option>
                     <option value={60}>Partes de 60s</option>
-                    <option value={0}>Sem dividir</option>
                   </select>
                 </div>
               </div>
@@ -1810,7 +1810,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               Segmentação Colab
             </dt>
             <dd className="font-mono text-slate-200 tabular-nums">
-              {job.chunkDurationSec > 0 ? `Partes de ${job.chunkDurationSec}s` : 'Contínuo'}
+              {job.chunkDurationSec > 0 ? `Partes de ${job.chunkDurationSec}s` : 'Sem dividir'}
             </dd>
           </div>
         </dl>
