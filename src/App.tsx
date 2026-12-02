@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Home,
+  LogOut,
   Menu,
   Radio,
   Sparkles,
@@ -15,6 +16,7 @@ import type {
   ColabRuntimeInfo,
   CreateJobPayload,
   GoogleUserInfo,
+  LogEntry,
   VideoJob,
   WorkerStatus,
 } from './types/interpolation';
@@ -40,6 +42,8 @@ import {
 import {
   createJobInFirestore,
   deleteJobFromFirestore,
+  formatErrorForColabLog,
+  isHistoryVisibleJob,
   sortJobsNewestFirst,
   subscribeUserJobs,
   testFirestoreConnection,
@@ -85,7 +89,6 @@ export default function App() {
   );
   const [jobs, setJobs] = useState<VideoJob[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [transientGuestJob, setTransientGuestJob] = useState<VideoJob | null>(null);
   const [publicBaseUrl, setPublicBaseUrl] = useState<string>(
     () => normalizeWorkerBaseUrls(window.location.origin, ['https://fluxo-frame.onrender.com'])[0]
   );
@@ -123,7 +126,13 @@ export default function App() {
   googleUserRef.current = googleUser;
   const jobsRef = useRef<VideoJob[]>([]);
   jobsRef.current = jobs;
+  const activeJobIdRef = useRef<string | null>(null);
+  activeJobIdRef.current = activeJobId;
   const recentlyCreatedIdsRef = useRef<Map<string, number>>(new Map());
+  const sessionJobIdsRef = useRef<Set<string>>(new Set());
+  const syncedCloudIdsRef = useRef<Set<string>>(new Set());
+  const cleanedCloudIdsRef = useRef<Set<string>>(new Set());
+  const uploadingJobIdsRef = useRef<Set<string>>(new Set());
   const hydratedServerIdsRef = useRef<Set<string>>(new Set());
   const firestoreSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -137,6 +146,7 @@ export default function App() {
   const [deletingDriveJob, setDeletingDriveJob] = useState(false);
   const [deleteDriveError, setDeleteDriveError] = useState<string | null>(null);
   const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
+  const [draftLogs, setDraftLogs] = useState<LogEntry[]>([]);
 
   const navigateTo = useCallback((nextPath: '/' | '/privacidade' | '/termos') => {
     if (window.location.pathname !== nextPath) {
@@ -220,6 +230,10 @@ export default function App() {
     []
   );
 
+  const appendErrorToLogsRef = useRef<
+    (jobId: string | null, err: unknown, opts?: { context?: string; syncCloud?: boolean }) => void
+  >(() => {});
+
   const scheduleFirestoreSync = useCallback((job: VideoJob, immediate = false) => {
     const uid = googleUserRef.current?.uid;
     if (!uid || job.isDemo) return;
@@ -228,11 +242,23 @@ export default function App() {
       clearTimeout(prevTimer);
       firestoreSyncTimersRef.current.delete(job.id);
     }
+    if (!isHistoryVisibleJob(job)) {
+      if (syncedCloudIdsRef.current.has(job.id)) {
+        syncedCloudIdsRef.current.delete(job.id);
+        void deleteJobFromFirestore(uid, job.id).catch(() => {});
+      }
+      return;
+    }
+    syncedCloudIdsRef.current.add(job.id);
     const pushNow = () => {
       const activeUid = googleUserRef.current?.uid;
       if (!activeUid) return;
       void updateJobInFirestore(activeUid, job).catch((err) => {
         console.error('Erro ao sincronizar histórico com Firestore:', err);
+        appendErrorToLogsRef.current(job.id, err, {
+          context: 'Erro ao sincronizar histórico no Firestore',
+          syncCloud: false,
+        });
       });
     };
     if (immediate || job.status !== 'running') {
@@ -245,6 +271,66 @@ export default function App() {
       firestoreSyncTimersRef.current.set(job.id, timer);
     }
   }, []);
+
+  const appendErrorToLogs = useCallback(
+    (jobId: string | null, err: unknown, opts?: { context?: string; syncCloud?: boolean }) => {
+      const message = formatErrorForColabLog(err, opts?.context);
+      const nowIso = new Date().toISOString();
+      const entryId = `log_err_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const entry: LogEntry = {
+        id: entryId,
+        timestamp: nowIso,
+        level: 'error',
+        message,
+      };
+      const targetId = jobId && jobId !== DRAFT_JOB_ID ? jobId : activeJobIdRef.current;
+
+      if (targetId && targetId !== DRAFT_JOB_ID && jobsRef.current.some((j) => j.id === targetId)) {
+        let updatedForSync: VideoJob | null = null;
+        setJobs((prev) =>
+          prev.map((j) => {
+            if (j.id !== targetId) return j;
+            const last = j.logs[j.logs.length - 1];
+            if (
+              last &&
+              last.level === 'error' &&
+              last.message === message &&
+              Date.now() - Date.parse(last.timestamp) < 3000
+            ) {
+              return j;
+            }
+            const nextJob: VideoJob = {
+              ...j,
+              updatedAt: nowIso,
+              logs: [...j.logs.slice(-299), entry],
+            };
+            updatedForSync = nextJob;
+            return nextJob;
+          })
+        );
+        if (updatedForSync && opts?.syncCloud !== false) {
+          scheduleFirestoreSync(updatedForSync, true);
+        }
+        return;
+      }
+
+      setDraftLogs((prev) => {
+        const last = prev[prev.length - 1];
+        if (
+          last &&
+          last.level === 'error' &&
+          last.message === message &&
+          Date.now() - Date.parse(last.timestamp) < 3000
+        ) {
+          return prev;
+        }
+        return [...prev.slice(-59), entry];
+      });
+    },
+    [scheduleFirestoreSync]
+  );
+
+  appendErrorToLogsRef.current = appendErrorToLogs;
 
   const ensureJobHydratedOnServer = useCallback(
     async (jobId: string): Promise<void> => {
@@ -280,7 +366,6 @@ export default function App() {
       (restored: RestoredGoogleAuth) => {
         setGoogleUser(restored.user);
         setGoogleLoginExpiresAt(restored.expiresAt);
-        setTransientGuestJob(null);
         setAuthResolved(true);
         if (restored.accessToken) {
           setGoogleAccessToken(restored.accessToken);
@@ -294,9 +379,17 @@ export default function App() {
         setGoogleLoginExpiresAt(null);
         setRestoringGoogleOAuth(false);
         setJobs([]);
+        setDraftLogs([]);
         setActiveJobId(null);
-        setTransientGuestJob(null);
+        sessionJobIdsRef.current.clear();
+        syncedCloudIdsRef.current.clear();
+        cleanedCloudIdsRef.current.clear();
+        recentlyCreatedIdsRef.current.clear();
         hydratedServerIdsRef.current.clear();
+        for (const timer of firestoreSyncTimersRef.current.values()) {
+          clearTimeout(timer);
+        }
+        firestoreSyncTimersRef.current.clear();
         setColabInspect(null);
         setColabGpuDetails(null);
         setInspectGpuError(null);
@@ -316,15 +409,26 @@ export default function App() {
     const unsub = subscribeUserJobs(
       uid,
       (cloudJobs) => {
+        const visibleCloudJobs: VideoJob[] = [];
+        for (const cloudJob of cloudJobs) {
+          if (isHistoryVisibleJob(cloudJob)) {
+            syncedCloudIdsRef.current.add(cloudJob.id);
+            visibleCloudJobs.push(cloudJob);
+          } else if (!cleanedCloudIdsRef.current.has(cloudJob.id)) {
+            cleanedCloudIdsRef.current.add(cloudJob.id);
+            syncedCloudIdsRef.current.delete(cloudJob.id);
+            void deleteJobFromFirestore(uid, cloudJob.id).catch(() => {});
+          }
+        }
         const now = Date.now();
         setJobs((prev) => {
-          const merged = cloudJobs.map((cloudJob) => {
+          const merged = visibleCloudJobs.map((cloudJob) => {
             const local = prev.find((p) => p.id === cloudJob.id);
             if (
               local &&
-              local.status === 'running' &&
-              cloudJob.status !== 'completed' &&
-              Date.parse(local.updatedAt) > Date.parse(cloudJob.updatedAt)
+              Date.parse(local.updatedAt) > Date.parse(cloudJob.updatedAt) &&
+              ((local.status === 'running' && cloudJob.status !== 'completed') ||
+                (local.hasUploadedSource && !cloudJob.hasUploadedSource))
             ) {
               return local;
             }
@@ -332,9 +436,9 @@ export default function App() {
           });
           for (const local of prev) {
             const createdTs = recentlyCreatedIdsRef.current.get(local.id);
+            const isInSession = sessionJobIdsRef.current.has(local.id);
             if (
-              createdTs &&
-              now - createdTs < 15000 &&
+              (isInSession || (createdTs && now - createdTs < 15000)) &&
               !merged.some((m) => m.id === local.id)
             ) {
               merged.unshift(local);
@@ -342,12 +446,21 @@ export default function App() {
           }
           return sortJobsNewestFirst(merged);
         });
-        setActiveJobId((prev) =>
-          prev && cloudJobs.some((j) => j.id === prev) ? prev : cloudJobs[0]?.id ?? null
-        );
+        setActiveJobId((prev) => {
+          if (!prev) return null;
+          if (visibleCloudJobs.some((j) => j.id === prev)) return prev;
+          if (sessionJobIdsRef.current.has(prev)) return prev;
+          const createdTs = recentlyCreatedIdsRef.current.get(prev);
+          if (createdTs && Date.now() - createdTs < 15000) return prev;
+          return null;
+        });
       },
       (err) => {
         console.error('Erro na assinatura do Firestore:', err);
+        appendErrorToLogsRef.current(activeJobIdRef.current, err, {
+          context: 'Erro na assinatura do Firestore',
+          syncCloud: false,
+        });
       }
     );
     return () => {
@@ -367,24 +480,38 @@ export default function App() {
       }
       setJobs((prev) => {
         const byId = new Map<string, VideoJob>();
-        for (const p of prev) byId.set(p.id, p);
+        for (const p of prev) {
+          if (isHistoryVisibleJob(p) || sessionJobIdsRef.current.has(p.id)) {
+            byId.set(p.id, p);
+          }
+        }
         for (const sJob of serverList) {
+          const isVisible = isHistoryVisibleJob(sJob);
+          if (!isVisible && !sessionJobIdsRef.current.has(sJob.id)) {
+            continue;
+          }
           const existing = byId.get(sJob.id);
           if (!existing) {
             byId.set(sJob.id, sJob);
-            // Persist migrated/server-only job into Firestore
-            void createJobInFirestore(uid, sJob).catch(() => {});
+            if (isVisible) {
+              syncedCloudIdsRef.current.add(sJob.id);
+              void createJobInFirestore(uid, sJob).catch(() => {});
+            }
           } else if (
             sJob.status === 'running' ||
-            Date.parse(sJob.updatedAt) > Date.parse(existing.updatedAt)
+            Date.parse(sJob.updatedAt) > Date.parse(existing.updatedAt) ||
+            (sJob.hasUploadedSource && !existing.hasUploadedSource)
           ) {
             byId.set(sJob.id, sJob);
+            if (isVisible && sJob.hasUploadedSource && !existing.hasUploadedSource) {
+              scheduleFirestoreSync(sJob, true);
+            }
           }
         }
         return sortJobsNewestFirst(Array.from(byId.values()));
       });
     },
-    []
+    [scheduleFirestoreSync]
   );
 
   const loadInitialData = useCallback(async () => {
@@ -435,10 +562,8 @@ export default function App() {
   }, [authHeaders, mergeServerJobsIfLoggedIn]);
 
   const hasActiveOrQueuedJobs = useMemo(
-    () =>
-      jobs.some((j) => j.status === 'running' || j.queuedForWorker) ||
-      Boolean(transientGuestJob && (transientGuestJob.status === 'running' || transientGuestJob.queuedForWorker)),
-    [jobs, transientGuestJob]
+    () => jobs.some((j) => j.status === 'running' || j.queuedForWorker),
+    [jobs]
   );
 
   useEffect(() => {
@@ -511,7 +636,9 @@ export default function App() {
         try {
           const updated = JSON.parse((ev as MessageEvent).data) as VideoJob;
           if (!googleUserRef.current) {
-            setTransientGuestJob((prev) => (prev && prev.id === updated.id ? updated : prev));
+            return;
+          }
+          if (!isHistoryVisibleJob(updated) && !sessionJobIdsRef.current.has(updated.id)) {
             return;
           }
           hydratedServerIdsRef.current.add(updated.id);
@@ -522,7 +649,9 @@ export default function App() {
             }
             return sortJobsNewestFirst([updated, ...prev]);
           });
-          scheduleFirestoreSync(updated, updated.status !== 'running');
+          if (!uploadingJobIdsRef.current.has(updated.id)) {
+            scheduleFirestoreSync(updated, updated.status !== 'running');
+          }
         } catch {
           // Ignore parse errors
         }
@@ -531,10 +660,9 @@ export default function App() {
       sse.addEventListener('job_deleted', (ev) => {
         try {
           const { id } = JSON.parse((ev as MessageEvent).data) as { id: string };
-          setTransientGuestJob((prev) => (prev && prev.id === id ? null : prev));
           setJobs((prev) => {
             const next = prev.filter((j) => j.id !== id);
-            setActiveJobId((curr) => (curr === id ? next[0]?.id ?? null : curr));
+            setActiveJobId((curr) => (curr === id ? null : curr));
             return next;
           });
         } catch {
@@ -589,8 +717,8 @@ export default function App() {
   }, [hasActiveOrQueuedJobs, syncJobsFromServer]);
 
   const activeJob = useMemo(
-    () => (googleUser ? jobs.find((j) => j.id === activeJobId) ?? null : transientGuestJob),
-    [googleUser, jobs, activeJobId, transientGuestJob]
+    () => (googleUser ? jobs.find((j) => j.id === activeJobId) ?? null : null),
+    [googleUser, jobs, activeJobId]
   );
 
   const draftJob = useMemo<VideoJob>(() => {
@@ -639,11 +767,11 @@ export default function App() {
       gpuName: null,
       vramUsedMb: null,
       vramTotalMb: null,
-      logs: [],
+      logs: draftLogs,
       createdAt: now,
       updatedAt: now,
     };
-  }, [draftConfig]);
+  }, [draftConfig, draftLogs]);
 
   const displayedJob = activeJob ?? draftJob;
   const isDraftJob = !activeJob;
@@ -676,7 +804,6 @@ export default function App() {
   const applyUpdatedJobState = useCallback(
     (updated: VideoJob, syncCloud = true) => {
       if (!googleUserRef.current) {
-        setTransientGuestJob(updated);
         return;
       }
       hydratedServerIdsRef.current.add(updated.id);
@@ -684,7 +811,7 @@ export default function App() {
         const exists = prev.some((j) => j.id === updated.id);
         return exists ? prev.map((j) => (j.id === updated.id ? updated : j)) : [updated, ...prev];
       });
-      if (syncCloud) {
+      if (syncCloud && !uploadingJobIdsRef.current.has(updated.id)) {
         scheduleFirestoreSync(updated, true);
       }
     },
@@ -695,7 +822,10 @@ export default function App() {
     jobId: string,
     file: File,
     onProgress: (pct: number) => void
-  ): Promise<void> => {
+  ): Promise<VideoJob | null> => {
+    if (!googleUserRef.current) {
+      throw new Error('Entre com sua conta Google antes de enviar um vídeo.');
+    }
     await ensureJobHydratedOnServer(jobId);
     if (googleAccessToken) {
       const folderId = await ensureFluxoFrameDriveFolder(googleAccessToken);
@@ -722,11 +852,12 @@ export default function App() {
       }
       const updated = (await regRes.json()) as VideoJob;
       applyUpdatedJobState(updated);
-      return;
+      return updated;
     }
 
     const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
     let uploadedBytes = 0;
+    let finalJob: VideoJob | null = null;
 
     for (let idx = 0; idx < totalChunks; idx++) {
       const start = idx * UPLOAD_CHUNK_BYTES;
@@ -755,6 +886,7 @@ export default function App() {
             if (idx === totalChunks - 1) {
               try {
                 const updated = JSON.parse(xhr.responseText) as VideoJob;
+                finalJob = updated;
                 applyUpdatedJobState(updated);
               } catch {
                 // SSE will also update
@@ -770,9 +902,14 @@ export default function App() {
         xhr.send(blob);
       });
     }
+    return finalJob;
   };
 
   const handleCreateJob = async (payload: CreateJobPayload, file: File | null) => {
+    const uid = googleUserRef.current?.uid;
+    if (!uid) {
+      throw new Error('Entre com sua conta Google antes de criar um vídeo.');
+    }
     const res = await fetch('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -783,21 +920,36 @@ export default function App() {
       throw new Error(errBody.error || 'Não foi possível criar a tarefa.');
     }
     const created = (await res.json()) as VideoJob;
-    if (googleUserRef.current) {
-      recentlyCreatedIdsRef.current.set(created.id, Date.now());
-      hydratedServerIdsRef.current.add(created.id);
-      setJobs((prev) => {
-        if (prev.some((j) => j.id === created.id)) return prev;
-        return [created, ...prev];
-      });
-      setActiveJobId(created.id);
-      await createJobInFirestore(googleUserRef.current.uid, created);
-    } else {
-      setTransientGuestJob(created);
-    }
-
+    recentlyCreatedIdsRef.current.set(created.id, Date.now());
+    sessionJobIdsRef.current.add(created.id);
+    hydratedServerIdsRef.current.add(created.id);
     if (file) {
-      await handleUploadSource(created.id, file, () => {});
+      uploadingJobIdsRef.current.add(created.id);
+    }
+    setJobs((prev) => {
+      if (prev.some((j) => j.id === created.id)) return prev;
+      return [created, ...prev];
+    });
+    setActiveJobId(created.id);
+
+    try {
+      if (file) {
+        await handleUploadSource(created.id, file, () => {});
+        uploadingJobIdsRef.current.delete(created.id);
+      }
+    } catch (err) {
+      uploadingJobIdsRef.current.delete(created.id);
+      if (file) {
+        recentlyCreatedIdsRef.current.delete(created.id);
+        sessionJobIdsRef.current.delete(created.id);
+        setJobs((prev) => prev.filter((j) => j.id !== created.id));
+        setActiveJobId((curr) => (curr === created.id ? null : curr));
+        void fetch(`/api/jobs/${created.id}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        }).catch(() => {});
+      }
+      throw err;
     }
   };
 
@@ -806,6 +958,10 @@ export default function App() {
     file: File,
     onProgress: (pct: number) => void
   ) => {
+    const uid = googleUserRef.current?.uid;
+    if (!uid) {
+      throw new Error('Entre com sua conta Google antes de enviar e interpolar vídeos.');
+    }
     const res = await fetch('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -816,20 +972,34 @@ export default function App() {
       throw new Error(errBody.error || 'Não foi possível criar a tarefa.');
     }
     const created = (await res.json()) as VideoJob;
-    if (googleUserRef.current) {
-      recentlyCreatedIdsRef.current.set(created.id, Date.now());
-      hydratedServerIdsRef.current.add(created.id);
-      setJobs((prev) => {
-        if (prev.some((j) => j.id === created.id)) return prev;
-        return [created, ...prev];
-      });
-      setActiveJobId(created.id);
-      await createJobInFirestore(googleUserRef.current.uid, created);
-    } else {
-      setTransientGuestJob(created);
-    }
+    recentlyCreatedIdsRef.current.set(created.id, Date.now());
+    sessionJobIdsRef.current.add(created.id);
+    hydratedServerIdsRef.current.add(created.id);
+    uploadingJobIdsRef.current.add(created.id);
+    setJobs((prev) => {
+      if (prev.some((j) => j.id === created.id)) return prev;
+      return [created, ...prev];
+    });
+    setActiveJobId(created.id);
     setDraftConfig(DEFAULT_DRAFT_CONFIG);
-    await handleUploadSource(created.id, file, onProgress);
+    setDraftLogs([]);
+
+    try {
+      await handleUploadSource(created.id, file, onProgress);
+      uploadingJobIdsRef.current.delete(created.id);
+    } catch (err) {
+      uploadingJobIdsRef.current.delete(created.id);
+      recentlyCreatedIdsRef.current.delete(created.id);
+      sessionJobIdsRef.current.delete(created.id);
+      setJobs((prev) => prev.filter((j) => j.id !== created.id));
+      setActiveJobId((curr) => (curr === created.id ? null : curr));
+      void fetch(`/api/jobs/${created.id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      }).catch(() => {});
+      appendErrorToLogs(null, err, { context: 'Falha no upload', syncCloud: false });
+      throw err;
+    }
   };
 
   const handleSaveConfig = async (jobId: string, patch: Partial<CreateJobPayload>) => {
@@ -837,18 +1007,23 @@ export default function App() {
       setDraftConfig((prev) => ({ ...prev, ...patch }));
       return;
     }
-    await ensureJobHydratedOnServer(jobId);
-    const res = await fetch(`/api/jobs/${jobId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify(patch),
-    });
-    if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Não foi possível atualizar as configurações do vídeo.');
+    try {
+      await ensureJobHydratedOnServer(jobId);
+      const res = await fetch(`/api/jobs/${jobId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Não foi possível atualizar as configurações do vídeo.');
+      }
+      const updated = (await res.json()) as VideoJob;
+      applyUpdatedJobState(updated);
+    } catch (err) {
+      appendErrorToLogs(jobId, err, { context: 'Falha ao salvar configuração', syncCloud: false });
+      throw err;
     }
-    const updated = (await res.json()) as VideoJob;
-    applyUpdatedJobState(updated);
   };
 
   const performDeleteJob = async (targetJob: VideoJob, alsoDeleteFromDrive: boolean) => {
@@ -877,11 +1052,14 @@ export default function App() {
         await deleteJobFromFirestore(googleUserRef.current.uid, targetJob.id);
       }
 
+      sessionJobIdsRef.current.delete(targetJob.id);
+      syncedCloudIdsRef.current.delete(targetJob.id);
       hydratedServerIdsRef.current.delete(targetJob.id);
       setJobs((prev) => {
         const next = prev.filter((j) => j.id !== targetJob.id);
         if (activeJobId === targetJob.id) {
-          setActiveJobId(next[0]?.id ?? null);
+          const nextHistory = next.filter(isHistoryVisibleJob);
+          setActiveJobId(nextHistory[0]?.id ?? null);
         }
         return next;
       });
@@ -907,6 +1085,7 @@ export default function App() {
   };
 
   const handleSimulate = async (jobId: string) => {
+    if (!googleUserRef.current) return;
     await ensureJobHydratedOnServer(jobId);
     await fetch(`/api/jobs/${jobId}/simulate`, {
       method: 'POST',
@@ -936,9 +1115,12 @@ export default function App() {
         }
         setColabInspect(data);
       } catch (err) {
-        setColabAuthError(
-          err instanceof Error ? err.message : 'Erro ao consultar GPUs do Google Colab.'
-        );
+        const msg = err instanceof Error ? err.message : 'Erro ao consultar GPUs do Google Colab.';
+        setColabAuthError(msg);
+        appendErrorToLogsRef.current(activeJobIdRef.current, msg, {
+          context: 'Google Colab',
+          syncCloud: false,
+        });
       } finally {
         setColabAuthBusy(false);
       }
@@ -997,7 +1179,9 @@ export default function App() {
       await syncGoogleServerSession(idToken, accessToken);
       await handleInspectColab(accessToken);
     } catch (err) {
-      setColabAuthError(err instanceof Error ? err.message : 'Falha ao conectar conta Google.');
+      const msg = err instanceof Error ? err.message : 'Falha ao conectar conta Google.';
+      setColabAuthError(msg);
+      appendErrorToLogs(activeJobIdRef.current, msg, { context: 'Login Google / Colab', syncCloud: false });
     } finally {
       setColabAuthBusy(false);
     }
@@ -1016,9 +1200,17 @@ export default function App() {
       setGoogleAccessToken(null);
       setGoogleLoginExpiresAt(null);
       setJobs([]);
+      setDraftLogs([]);
       setActiveJobId(null);
-      setTransientGuestJob(null);
+      sessionJobIdsRef.current.clear();
+      syncedCloudIdsRef.current.clear();
+      cleanedCloudIdsRef.current.clear();
+      recentlyCreatedIdsRef.current.clear();
       hydratedServerIdsRef.current.clear();
+      for (const timer of firestoreSyncTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      firestoreSyncTimersRef.current.clear();
       setColabInspect(null);
       setColabGpuDetails(null);
       setInspectGpuError(null);
@@ -1055,9 +1247,9 @@ export default function App() {
       }
       setColabGpuDetails(data);
     } catch (err) {
-      setInspectGpuError(
-        err instanceof Error ? err.message : 'Erro ao consultar hardware da GPU no Colab.'
-      );
+      const msg = err instanceof Error ? err.message : 'Erro ao consultar hardware da GPU no Colab.';
+      setInspectGpuError(msg);
+      appendErrorToLogs(activeJobIdRef.current, msg, { context: 'Inspeção de GPU', syncCloud: false });
     } finally {
       setInspectingGpuHardware(false);
     }
@@ -1082,7 +1274,9 @@ export default function App() {
       }
       await handleInspectColab();
     } catch (err) {
-      setColabAuthError(err instanceof Error ? err.message : 'Erro ao ativar GPU do Colab.');
+      const msg = err instanceof Error ? err.message : 'Erro ao ativar GPU do Colab.';
+      setColabAuthError(msg);
+      appendErrorToLogs(activeJobIdRef.current, msg, { context: 'Ativação de GPU Colab', syncCloud: false });
     } finally {
       setColabAuthBusy(false);
     }
@@ -1106,7 +1300,9 @@ export default function App() {
       setInspectGpuError(null);
       await handleInspectColab();
     } catch (err) {
-      setColabAuthError(err instanceof Error ? err.message : 'Erro ao encerrar runtime.');
+      const msg = err instanceof Error ? err.message : 'Erro ao encerrar runtime.';
+      setColabAuthError(msg);
+      appendErrorToLogs(activeJobIdRef.current, msg, { context: 'Encerramento de runtime Colab', syncCloud: false });
     } finally {
       setColabAuthBusy(false);
     }
@@ -1117,52 +1313,65 @@ export default function App() {
   };
 
   const handleQueueForWorker = async (jobId: string) => {
-    await ensureJobHydratedOnServer(jobId);
-    if (googleAccessToken && !workerStatus.connected) {
-      const customPublicUrl = extraColabUrls.find((u) => !isAiStudioUrl(u));
-      const res = await fetch('/api/colab/run', {
+    try {
+      if (!googleUserRef.current) {
+        throw new Error('Entre com sua conta Google antes de iniciar a interpolação.');
+      }
+      await ensureJobHydratedOnServer(jobId);
+      if (googleAccessToken && !workerStatus.connected) {
+        const customPublicUrl = extraColabUrls.find((u) => !isAiStudioUrl(u));
+        const res = await fetch('/api/colab/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...colabHeaders() },
+          body: JSON.stringify({
+            jobId,
+            ...(customPublicUrl ? { publicUrl: customPublicUrl } : {}),
+          }),
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(
+            errBody.error || 'Não foi possível iniciar o processamento automático no Google Colab.'
+          );
+        }
+        const updated = (await res.json()) as VideoJob;
+        applyUpdatedJobState(updated);
+        return;
+      }
+
+      const res = await fetch(`/api/jobs/${jobId}/queue`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...colabHeaders() },
-        body: JSON.stringify({
-          jobId,
-          ...(customPublicUrl ? { publicUrl: customPublicUrl } : {}),
-        }),
+        headers: authHeaders(),
       });
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(
-          errBody.error || 'Não foi possível iniciar o processamento automático no Google Colab.'
-        );
+        throw new Error(errBody.error || 'Não foi possível enviar a tarefa para o Colab.');
       }
       const updated = (await res.json()) as VideoJob;
       applyUpdatedJobState(updated);
-      return;
+    } catch (err) {
+      appendErrorToLogs(jobId, err, { context: 'Falha ao iniciar no Colab', syncCloud: false });
+      throw err;
     }
-
-    const res = await fetch(`/api/jobs/${jobId}/queue`, {
-      method: 'POST',
-      headers: authHeaders(),
-    });
-    if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Não foi possível enviar a tarefa para o Colab.');
-    }
-    const updated = (await res.json()) as VideoJob;
-    applyUpdatedJobState(updated);
   };
 
   const handleCancel = async (jobId: string) => {
-    await ensureJobHydratedOnServer(jobId);
-    const res = await fetch(`/api/jobs/${jobId}/cancel`, {
-      method: 'POST',
-      headers: authHeaders(),
-    });
-    if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Não foi possível cancelar a interpolação.');
+    try {
+      await ensureJobHydratedOnServer(jobId);
+      const res = await fetch(`/api/jobs/${jobId}/cancel`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Não foi possível cancelar a interpolação.');
+      }
+      const updated = (await res.json()) as VideoJob;
+      applyUpdatedJobState(updated);
+    } catch (err) {
+      appendErrorToLogs(jobId, err, { context: 'Falha ao cancelar', syncCloud: false });
+      throw err;
     }
-    const updated = (await res.json()) as VideoJob;
-    applyUpdatedJobState(updated);
   };
 
   const handleReset = async (jobId: string) => {
@@ -1188,7 +1397,7 @@ export default function App() {
   return (
     <div className="flex h-screen overflow-hidden bg-[#050712] text-slate-100">
       <JobSidebar
-        jobs={googleUser ? jobs : []}
+        jobs={googleUser ? jobs.filter(isHistoryVisibleJob) : []}
         activeJobId={activeJobId}
         isLoggedIn={Boolean(googleUser)}
         authResolved={authResolved}
@@ -1261,20 +1470,34 @@ export default function App() {
 
           <div className="flex items-center gap-2.5 shrink-0">
             {googleUser && (
-              <button
-                type="button"
-                data-testid="header-google-user-badge"
-                onClick={() => openColabModal('auto')}
-                title={`Logado como ${googleUser.email}${
-                  googleLoginExpiresAt
-                    ? ` · sessão salva até ${new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')}`
-                    : ''
-                }`}
-                className="hidden md:inline-flex items-center gap-2 rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/50 hover:text-white whitespace-nowrap shrink-0"
-              >
-                <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
-                <span className="max-w-[160px] truncate">{googleUser.name.split(' ')[0]}</span>
-              </button>
+              <div className="hidden md:inline-flex items-center overflow-hidden rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90">
+                <button
+                  type="button"
+                  data-testid="header-google-user-badge"
+                  onClick={() => openColabModal('auto')}
+                  title={`Logado como ${googleUser.email}${
+                    googleLoginExpiresAt
+                      ? ` · sessão salva até ${new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')}`
+                      : ''
+                  }`}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.04] hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                  <span className="max-w-[160px] truncate">{googleUser.name.split(' ')[0]}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="header-logout-btn"
+                  disabled={colabAuthBusy}
+                  onClick={() => void handleGoogleDisconnect()}
+                  title="Sair da conta Google"
+                  aria-label="Sair da conta Google"
+                  className="inline-flex items-center gap-1 border-l border-indigo-300/[0.14] px-2.5 py-1.5 text-[11px] font-medium text-slate-400 transition-colors hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <LogOut className="h-3 w-3" aria-hidden="true" />
+                  Sair
+                </button>
+              </div>
             )}
 
             <button
@@ -1400,6 +1623,7 @@ export default function App() {
                   restoringGoogleOAuth={restoringGoogleOAuth}
                   colabBusy={colabAuthBusy}
                   onGoogleConnect={() => handleGoogleConnect()}
+                  onGoogleDisconnect={() => handleGoogleDisconnect()}
                   onUploadSource={handleUploadSource}
                   onCreateAndUpload={handleCreateAndUpload}
                   onSaveConfig={handleSaveConfig}
@@ -1407,6 +1631,9 @@ export default function App() {
                   onCancel={handleCancel}
                   onSimulate={handleSimulate}
                   onReset={handleReset}
+                  onReportError={(msg, jobId) =>
+                    appendErrorToLogs(jobId ?? activeJobIdRef.current, msg, { syncCloud: false })
+                  }
                   onOpenColabModal={(tab) => openColabModal(tab ?? 'auto')}
                 />
               </div>

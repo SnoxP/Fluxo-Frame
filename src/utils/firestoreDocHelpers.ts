@@ -326,3 +326,43 @@ export function sortJobsNewestFirst(list: VideoJob[]): VideoJob[] {
     return tb - ta;
   });
 }
+
+export function isHistoryVisibleJob(job: Pick<VideoJob, 'isDemo' | 'status' | 'queuedForWorker' | 'hasUploadedResult'>): boolean {
+  if (job.isDemo) return false;
+  return (
+    job.status === 'running' ||
+    job.status === 'completed' ||
+    job.status === 'error' ||
+    Boolean(job.queuedForWorker) ||
+    Boolean(job.hasUploadedResult)
+  );
+}
+
+export function formatErrorForColabLog(err: unknown, context?: string): string {
+  let raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : 'Erro inesperado durante a operação.';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: string;
+        operationType?: string;
+        path?: string | null;
+      };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        const op = parsed.operationType ? ` (${parsed.operationType})` : '';
+        raw = `${parsed.error.trim()}${op}`;
+      }
+    } catch {
+      // Keep original string if not valid JSON
+    }
+  }
+  const clean = raw.replace(/\s+/g, ' ').trim() || 'Erro inesperado durante a operação.';
+  const combined = context ? `${context}: ${clean}` : clean;
+  return combined.length > 580 ? `${combined.slice(0, 577)}...` : combined;
+}
+

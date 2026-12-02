@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import type { VideoJob } from '../types/interpolation';
 import {
   buildFirestoreUpdatePatch,
+  formatErrorForColabLog,
   fromFirestoreJobDoc,
+  isHistoryVisibleJob,
   sanitizeJobForFirestore,
   sortJobsNewestFirst,
 } from './firestoreDocHelpers';
@@ -109,3 +111,31 @@ test('sortJobsNewestFirst orders descending by createdAt', () => {
     ['job_new', 'job_old']
   );
 });
+
+test('isHistoryVisibleJob excludes un-interpolated waiting_colab jobs and keeps running/queued/completed/error jobs', () => {
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'waiting_colab', queuedForWorker: false, hasUploadedResult: false }), false);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'waiting_colab', queuedForWorker: true, hasUploadedResult: false }), true);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'waiting_colab', queuedForWorker: false, hasUploadedResult: true }), true);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'running' }), true);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'completed' }), true);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'error' }), true);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'completed', isDemo: true }), false);
+});
+
+test('formatErrorForColabLog extracts readable Firestore JSON errors and clamps long messages', () => {
+  const fsErr = new Error(
+    JSON.stringify({
+      error: 'Missing or insufficient permissions.',
+      operationType: 'update',
+      path: 'jobs/job_18fec471',
+    })
+  );
+  assert.equal(
+    formatErrorForColabLog(fsErr, 'Sincronização Firestore'),
+    'Sincronização Firestore: Missing or insufficient permissions. (update)'
+  );
+  const longMsg = formatErrorForColabLog('x'.repeat(700));
+  assert.equal(longMsg.length <= 580, true);
+  assert.equal(longMsg.endsWith('...'), true);
+});
+

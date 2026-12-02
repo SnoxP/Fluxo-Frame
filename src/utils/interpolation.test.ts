@@ -630,3 +630,24 @@ test('Colab snippets mirror identical real-time logs between Colab UI and FluxoF
     assert.match(py, /_colab_log_history\.append\(/);
   }
 });
+
+test('Colab snippets parallelize preparation, use shallow git clone, skip installed deps with uv fast-path, and avoid slow --help subprocess', () => {
+  const driveJob: VideoJob = {
+    ...sampleJob,
+    sourceDriveFileId: '1XyZaBcDeFgHiJkLmNo',
+    uhdMode: true,
+  };
+  const singlePy = buildColabSnippet(driveJob, 'https://fluxo-frame.onrender.com');
+  const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_fast');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /concurrent\.futures\.ThreadPoolExecutor/);
+    assert.match(py, /"--depth",\s*"1",\s*"--single-branch"/);
+    assert.match(py, /shutil\.which\("uv"\)/);
+    assert.match(py, /\.fluxo_np_patched/);
+    assert.match(py, /inference_video\.py/);
+    assert.doesNotMatch(py, /"--help"/);
+  }
+  assert.match(singlePy, /_report_lock = threading\.Lock\(\)/);
+  assert.match(singlePy, /if True:\n\s+fut_src = prep_pool\.submit\(_download_source_task\)/);
+});

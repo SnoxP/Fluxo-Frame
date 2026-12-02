@@ -238,10 +238,24 @@ service cloud.firestore {
 
     function isJobResetOrReplaceAction() {
       return existing().status == 'completed'
-        && incoming().status == 'waiting_colab'
-        && incoming().stage == 'idle'
-        && incoming().progressPercent == 0
-        && incoming().hasUploadedResult == false
+        && (
+          (incoming().status == 'waiting_colab'
+            && incoming().stage == 'idle'
+            && incoming().progressPercent == 0)
+          ||
+          (incoming().status == 'running'
+            && incoming().stage in [
+              'connecting_gpu',
+              'downloading_source',
+              'installing_rife',
+              'extracting_frames',
+              'interpolating',
+              'encoding_video',
+              'uploading_result'
+            ])
+          ||
+          (incoming().status == 'error')
+        )
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title',
           'fileName',
@@ -262,18 +276,77 @@ service cloud.firestore {
           'sourceFps',
           'multiplier',
           'targetFps',
-          'codec',
+          'engine',
           'uhdMode',
-          'totalTargetFrames',
+          'sceneDetection',
+          'sceneThreshold',
+          'codec',
+          'crf',
+          'audioMode',
+          'chunkDurationSec',
           'queuedForWorker',
           'status',
           'stage',
           'progressPercent',
           'currentFrame',
-          'processingFps',
-          'etaSeconds',
+          'totalTargetFrames',
           'currentPart',
           'totalParts',
+          'processingFps',
+          'etaSeconds',
+          'gpuName',
+          'vramUsedMb',
+          'vramTotalMb',
+          'errorMessage',
+          'completedAt',
+          'logs',
+          'updatedAt'
+        ]);
+    }
+
+    function isJobCompletedMetadataUpdate() {
+      return existing().status == 'completed'
+        && incoming().status == 'completed'
+        && incoming().stage == 'completed'
+        && incoming().progressPercent == 100
+        && incoming().hasUploadedResult == existing().hasUploadedResult
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'fileName',
+          'fileSizeBytes',
+          'hasUploadedSource',
+          'storageMode',
+          'driveFolderId',
+          'sourceDriveFileId',
+          'resultDriveFileId',
+          'resultFileName',
+          'resultSizeBytes',
+          'sourceUrl',
+          'resultUrl',
+          'width',
+          'height',
+          'durationSec',
+          'sourceFps',
+          'multiplier',
+          'targetFps',
+          'engine',
+          'uhdMode',
+          'sceneDetection',
+          'sceneThreshold',
+          'codec',
+          'crf',
+          'audioMode',
+          'chunkDurationSec',
+          'queuedForWorker',
+          'currentFrame',
+          'totalTargetFrames',
+          'currentPart',
+          'totalParts',
+          'processingFps',
+          'etaSeconds',
+          'gpuName',
+          'vramUsedMb',
+          'vramTotalMb',
           'errorMessage',
           'completedAt',
           'logs',
@@ -284,8 +357,7 @@ service cloud.firestore {
     match /jobs/{jobId} {
       allow get: if isVerifiedUser()
         && isValidJobId(jobId)
-        && resource != null
-        && existing().ownerUid == request.auth.uid;
+        && (resource == null || existing().ownerUid == request.auth.uid);
       allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
       allow create: if isVerifiedUser()
         && isValidJobId(jobId)
@@ -302,7 +374,7 @@ service cloud.firestore {
         && incoming().token == existing().token
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (isJobConfigOrProgressUpdate() || isJobResetOrReplaceAction());
+        && (isJobConfigOrProgressUpdate() || isJobResetOrReplaceAction() || isJobCompletedMetadataUpdate());
       allow delete: if isVerifiedUser()
         && isValidJobId(jobId)
         && existing().ownerUid == request.auth.uid;

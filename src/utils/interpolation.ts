@@ -788,11 +788,11 @@ export function buildColabSnippet(
   const escapedDriveToken = (options?.driveAccessToken || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 
   const sourceStep = job.sourceDriveFileId
-    ? `report("downloading_source", 12, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Baixando vídeo direto do seu Google Drive (0 MB no servidor)...")
+    ? `report("downloading_source", 12, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Baixando vídeo do Google Drive enquanto prepara a IA em paralelo...")
 download_drive_file(SOURCE_DRIVE_FILE_ID, RAW_INPUT, get_drive_token())`
     : job.hasUploadedSource
       ? `SOURCE_URL = f"{API_BASE}/api/jobs/{JOB_ID}/source?token={JOB_TOKEN}"
-report("downloading_source", 12, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Baixando vídeo em partes (Range HTTP) do servidor...")
+report("downloading_source", 12, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Baixando vídeo do servidor enquanto prepara a IA em paralelo...")
 head = requests.head(SOURCE_URL, timeout=30)
 total_size = int(head.headers.get("Content-Length", "0"))
 if total_size > 0:
@@ -807,7 +807,7 @@ else:
     with requests.get(SOURCE_URL, stream=True, timeout=120) as r:
         r.raise_for_status()
         with open(RAW_INPUT, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
+            for chunk in r.iter_content(chunk_size=4 * 1024 * 1024):
                 if chunk:
                     f.write(chunk)`
       : `from google.colab import files
@@ -820,7 +820,7 @@ os.replace(local_name, RAW_INPUT)`;
 # FluxoFrame Worker — Google Colab GPU Runner (Processamento em Partes)
 # Tarefa: ${job.title} (${job.sourceFps} fps -> ${job.targetFps} fps · ${job.multiplier}x)
 # ==============================================================================
-import glob, importlib.util, json, math, os, re, shutil, subprocess, sys, time, zipfile, urllib.request, requests
+import concurrent.futures, glob, importlib.util, json, math, os, re, shutil, subprocess, sys, threading, time, zipfile, requests
 try:
     from IPython.display import clear_output
 except Exception:
@@ -855,6 +855,110 @@ _last_progress_log_ts = 0.0
 _last_sent_log_line = ""
 _colab_log_history = []
 _cached_colab_drive_token = None
+_report_lock = threading.Lock()
+
+def has_module(mod_name):
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except Exception:
+        return False
+
+def ensure_python_deps():
+    needed = [
+        ("skvideo", "scikit-video"),
+        ("ffmpeg", "ffmpeg-python"),
+        ("tqdm", "tqdm"),
+        ("cv2", "opencv-python"),
+        ("moviepy.editor", "moviepy<2.0"),
+    ]
+    missing = [pkg for mod, pkg in needed if not has_module(mod)]
+    if missing:
+        uv_bin = shutil.which("uv")
+        installed = False
+        if uv_bin:
+            res = subprocess.run(
+                [uv_bin, "pip", "install", "--system", "-q", "--no-progress"] + missing,
+                capture_output=True,
+                text=True,
+            )
+            installed = res.returncode == 0
+        if not installed:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "--no-input"] + missing,
+                check=True,
+            )
+    try:
+        sk_spec = importlib.util.find_spec("skvideo")
+    except Exception:
+        sk_spec = None
+    if sk_spec and sk_spec.submodule_search_locations:
+        sk_dir = sk_spec.submodule_search_locations[0]
+        marker = os.path.join(sk_dir, ".fluxo_np_patched")
+        if not os.path.exists(marker):
+            for sk_root, _, sk_files in os.walk(sk_dir):
+                for sk_file in sk_files:
+                    if sk_file.endswith(".py"):
+                        fp = os.path.join(sk_root, sk_file)
+                        with open(fp, "r", encoding="utf-8", errors="ignore") as f_in:
+                            src_txt = f_in.read()
+                        fixed_txt = re.sub(r"\\bnp\\.float\\b", "float", src_txt)
+                        fixed_txt = re.sub(r"\\bnp\\.int\\b", "int", fixed_txt)
+                        fixed_txt = re.sub(r"\\bnp\\.bool\\b", "bool", fixed_txt)
+                        if fixed_txt != src_txt:
+                            with open(fp, "w", encoding="utf-8") as f_out:
+                                f_out.write(fixed_txt)
+            try:
+                with open(marker, "w", encoding="utf-8") as mf:
+                    mf.write("ok\\n")
+            except Exception:
+                pass
+
+def ensure_rife_repo_and_weights():
+    repo_ready = os.path.exists(os.path.join("Practical-RIFE", "inference_video.py"))
+    train_log_dir = os.path.join("Practical-RIFE", "train_log")
+    weights_ready = os.path.exists(os.path.join(train_log_dir, "flownet.pkl"))
+    if repo_ready and weights_ready:
+        return train_log_dir
+
+    def _clone_repo():
+        if not repo_ready:
+            if os.path.exists("Practical-RIFE"):
+                shutil.rmtree("Practical-RIFE", ignore_errors=True)
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "--single-branch", "-q", "https://github.com/hzwer/Practical-RIFE.git"],
+                check=True,
+            )
+
+    def _download_weights():
+        if not weights_ready:
+            model_url = "https://huggingface.co/Bash2X/RIFE-Models/resolve/main/RIFE_v4.25.zip"
+            with requests.get(model_url, stream=True, timeout=180) as r:
+                r.raise_for_status()
+                with open("rife_weights.zip", "wb") as wf:
+                    for ch in r.iter_content(chunk_size=1024 * 1024):
+                        if ch:
+                            wf.write(ch)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as sub_pool:
+        f_repo = sub_pool.submit(_clone_repo)
+        f_weights = sub_pool.submit(_download_weights)
+        f_repo.result()
+        f_weights.result()
+
+    if not weights_ready:
+        os.makedirs(train_log_dir, exist_ok=True)
+        with zipfile.ZipFile("rife_weights.zip", "r") as zf:
+            for member in zf.infolist():
+                if not member.is_dir():
+                    fname = os.path.basename(member.filename)
+                    if fname:
+                        with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
+                            dst.write(src.read())
+        try:
+            os.remove("rife_weights.zip")
+        except Exception:
+            pass
+    return train_log_dir
 
 def get_drive_token():
     global _cached_colab_drive_token
@@ -878,7 +982,7 @@ def download_drive_file(file_id, dest_path, drive_token):
             raise RuntimeError("Sessão do Google Drive expirou ou sem permissão. Reconecte sua conta Google no site.")
         r.raise_for_status()
         with open(dest_path, "wb") as f:
-            for ch in r.iter_content(chunk_size=1024 * 1024):
+            for ch in r.iter_content(chunk_size=4 * 1024 * 1024):
                 if ch:
                     f.write(ch)
 
@@ -946,19 +1050,16 @@ def has_nvidia_gpu():
 
 def detect_uhd_flag():
     try:
-        help_out = subprocess.check_output(
-            ["python3", "inference_video.py", "--help"],
-            cwd="Practical-RIFE",
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=20
-        )
-        if "--UHD" in help_out:
-            return "--UHD"
-        if "--uhd" in help_out:
-            return "--uhd"
-        if "--scale" in help_out:
-            return "--scale=0.5"
+        inf_path = os.path.join("Practical-RIFE", "inference_video.py")
+        if os.path.exists(inf_path):
+            with open(inf_path, "r", encoding="utf-8", errors="ignore") as fh:
+                src = fh.read()
+            if "--UHD" in src:
+                return "--UHD"
+            if "--uhd" in src:
+                return "--uhd"
+            if "--scale" in src:
+                return "--scale=0.5"
     except Exception:
         pass
     return "--UHD"
@@ -1190,21 +1291,22 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
     vram_txt = f"{vram_used}/{vram_total} MB" if vram_total > 0 else "N/A"
     now_ts = time.time()
     effective_log = log
-    if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
-        effective_log = f"[{JOB_TITLE} · {ORIG_FILENAME}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
-        _last_progress_log_ts = now_ts
-    if effective_log and effective_log != _last_sent_log_line:
-        _last_sent_log_line = effective_log
-        stamp = time.strftime("%H:%M:%S")
-        _colab_log_history.append(f"{stamp} {effective_log}")
-        if len(_colab_log_history) > 120:
-            del _colab_log_history[:-120]
-    else:
-        effective_log = None
-    render_colab_ui(
-        stage_label, pct, current_frame, total_frames, proc_fps, eta,
-        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(effective_log)
-    )
+    with _report_lock:
+        if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+            effective_log = f"[{JOB_TITLE} · {ORIG_FILENAME}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
+            _last_progress_log_ts = now_ts
+        if effective_log and effective_log != _last_sent_log_line:
+            _last_sent_log_line = effective_log
+            stamp = time.strftime("%H:%M:%S")
+            _colab_log_history.append(f"{stamp} {effective_log}")
+            if len(_colab_log_history) > 120:
+                del _colab_log_history[:-120]
+        else:
+            effective_log = None
+        render_colab_ui(
+            stage_label, pct, current_frame, total_frames, proc_fps, eta,
+            gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(effective_log)
+        )
     payload = {
         "token": JOB_TOKEN,
         "status": status,
@@ -1250,44 +1352,21 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
                 time.sleep(1.5)
 
 try:
-    report("connecting_gpu", 5, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Conectado ao Google Colab. Iniciando pipeline...", force_ui=True)
-    ${sourceStep.split('\n').join('\n    ')}
+    report("connecting_gpu", 5, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Conectado ao Google Colab. Iniciando preparo rápido em paralelo...", force_ui=True)
+    def _download_source_task():
+        ${sourceStep.split('\n').join('\n        ')}
 
-    report("installing_rife", 18, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Preparando Practical-RIFE, scikit-video e pesos (${job.engine})...", force_ui=True)
-    if not os.path.exists("Practical-RIFE"):
-        subprocess.run(["git", "clone", "-q", "https://github.com/hzwer/Practical-RIFE.git"], check=True)
-    subprocess.run([
-        sys.executable, "-m", "pip", "install", "-q",
-        "scikit-video", "tqdm", "ffmpeg-python", "moviepy<2.0", "opencv-python"
-    ], check=True)
-
-    sk_spec = importlib.util.find_spec("skvideo")
-    if sk_spec and sk_spec.submodule_search_locations:
-        for sk_root, _, sk_files in os.walk(sk_spec.submodule_search_locations[0]):
-            for sk_file in sk_files:
-                if sk_file.endswith(".py"):
-                    fp = os.path.join(sk_root, sk_file)
-                    with open(fp, "r", encoding="utf-8", errors="ignore") as f_in:
-                        src_txt = f_in.read()
-                    fixed_txt = re.sub(r"\\bnp\\.float\\b", "float", src_txt)
-                    fixed_txt = re.sub(r"\\bnp\\.int\\b", "int", fixed_txt)
-                    fixed_txt = re.sub(r"\\bnp\\.bool\\b", "bool", fixed_txt)
-                    if fixed_txt != src_txt:
-                        with open(fp, "w", encoding="utf-8") as f_out:
-                            f_out.write(fixed_txt)
-
-    train_log_dir = os.path.join("Practical-RIFE", "train_log")
-    if not os.path.exists(os.path.join(train_log_dir, "flownet.pkl")):
-        os.makedirs(train_log_dir, exist_ok=True)
-        model_url = "https://huggingface.co/Bash2X/RIFE-Models/resolve/main/RIFE_v4.25.zip"
-        urllib.request.urlretrieve(model_url, "rife_weights.zip")
-        with zipfile.ZipFile("rife_weights.zip", "r") as zf:
-            for member in zf.infolist():
-                if not member.is_dir():
-                    fname = os.path.basename(member.filename)
-                    if fname:
-                        with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
-                            dst.write(src.read())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as prep_pool:
+        fut_rife = prep_pool.submit(ensure_rife_repo_and_weights)
+        fut_deps = prep_pool.submit(ensure_python_deps)
+        if ${job.sourceDriveFileId || job.hasUploadedSource ? 'True' : 'False'}:
+            fut_src = prep_pool.submit(_download_source_task)
+            fut_src.result()
+        else:
+            _download_source_task()
+        report("installing_rife", 18, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Finalizando preparo de IA e dependências (${job.engine})...", force_ui=True)
+        train_log_dir = fut_rife.result()
+        fut_deps.result()
 
     if UHD_ENABLED:
         UHD_FLAG = detect_uhd_flag()
@@ -1640,7 +1719,7 @@ export function buildColabWorkerSnippet(
   return `# ==============================================================================
 # FluxoFrame Worker Contínuo — Inicia 1x no Google Colab e faz o resto pelo site
 # ==============================================================================
-import glob, importlib.util, json, math, os, re, shutil, subprocess, sys, time, zipfile, urllib.request, requests
+import concurrent.futures, glob, importlib.util, json, math, os, re, shutil, subprocess, sys, time, zipfile, requests
 try:
     from IPython.display import clear_output
 except Exception:
@@ -1742,19 +1821,16 @@ def has_nvidia_gpu():
 
 def detect_uhd_flag():
     try:
-        help_out = subprocess.check_output(
-            ["python3", "inference_video.py", "--help"],
-            cwd="Practical-RIFE",
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=20
-        )
-        if "--UHD" in help_out:
-            return "--UHD"
-        if "--uhd" in help_out:
-            return "--uhd"
-        if "--scale" in help_out:
-            return "--scale=0.5"
+        inf_path = os.path.join("Practical-RIFE", "inference_video.py")
+        if os.path.exists(inf_path):
+            with open(inf_path, "r", encoding="utf-8", errors="ignore") as fh:
+                src = fh.read()
+            if "--UHD" in src:
+                return "--UHD"
+            if "--uhd" in src:
+                return "--uhd"
+            if "--scale" in src:
+                return "--scale=0.5"
     except Exception:
         pass
     return "--UHD"
@@ -1963,34 +2039,85 @@ def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_fra
             print(f"  {ln}")
     print("=" * 72)
 
-print("1/3 Preparando Practical-RIFE, scikit-video e pesos do modelo...")
-if not os.path.exists("Practical-RIFE"):
-    subprocess.run(["git", "clone", "-q", "https://github.com/hzwer/Practical-RIFE.git"], check=True)
+print("1/3 Preparando Practical-RIFE, scikit-video e pesos do modelo em paralelo...")
+def _has_module_w(mod_name):
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except Exception:
+        return False
 
-subprocess.run([
-    sys.executable, "-m", "pip", "install", "-q",
-    "scikit-video", "tqdm", "ffmpeg-python", "moviepy<2.0", "opencv-python"
-], check=True)
-
-sk_spec = importlib.util.find_spec("skvideo")
-if sk_spec and sk_spec.submodule_search_locations:
-    for sk_root, _, sk_files in os.walk(sk_spec.submodule_search_locations[0]):
-        for sk_file in sk_files:
-            if sk_file.endswith(".py"):
-                fp = os.path.join(sk_root, sk_file)
-                with open(fp, "r", encoding="utf-8", errors="ignore") as f_in:
-                    src_txt = f_in.read()
-                fixed_txt = re.sub(r"\\bnp\\.float\\b", "float", src_txt)
-                fixed_txt = re.sub(r"\\bnp\\.int\\b", "int", fixed_txt)
-                fixed_txt = re.sub(r"\\bnp\\.bool\\b", "bool", fixed_txt)
-                if fixed_txt != src_txt:
-                    with open(fp, "w", encoding="utf-8") as f_out:
-                        f_out.write(fixed_txt)
+def _ensure_deps_w():
+    needed = [
+        ("skvideo", "scikit-video"),
+        ("ffmpeg", "ffmpeg-python"),
+        ("tqdm", "tqdm"),
+        ("cv2", "opencv-python"),
+        ("moviepy.editor", "moviepy<2.0"),
+    ]
+    missing = [pkg for mod, pkg in needed if not _has_module_w(mod)]
+    if missing:
+        uv_bin = shutil.which("uv")
+        ok_uv = False
+        if uv_bin:
+            res = subprocess.run([uv_bin, "pip", "install", "--system", "-q", "--no-progress"] + missing, capture_output=True, text=True)
+            ok_uv = res.returncode == 0
+        if not ok_uv:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "--no-input"] + missing, check=True)
+    try:
+        sk_spec = importlib.util.find_spec("skvideo")
+    except Exception:
+        sk_spec = None
+    if sk_spec and sk_spec.submodule_search_locations:
+        sk_dir = sk_spec.submodule_search_locations[0]
+        marker = os.path.join(sk_dir, ".fluxo_np_patched")
+        if not os.path.exists(marker):
+            for sk_root, _, sk_files in os.walk(sk_dir):
+                for sk_file in sk_files:
+                    if sk_file.endswith(".py"):
+                        fp = os.path.join(sk_root, sk_file)
+                        with open(fp, "r", encoding="utf-8", errors="ignore") as f_in:
+                            src_txt = f_in.read()
+                        fixed_txt = re.sub(r"\\bnp\\.float\\b", "float", src_txt)
+                        fixed_txt = re.sub(r"\\bnp\\.int\\b", "int", fixed_txt)
+                        fixed_txt = re.sub(r"\\bnp\\.bool\\b", "bool", fixed_txt)
+                        if fixed_txt != src_txt:
+                            with open(fp, "w", encoding="utf-8") as f_out:
+                                f_out.write(fixed_txt)
+            try:
+                with open(marker, "w", encoding="utf-8") as mf:
+                    mf.write("ok\\n")
+            except Exception:
+                pass
 
 train_log_dir = os.path.join("Practical-RIFE", "train_log")
-if not os.path.exists(os.path.join(train_log_dir, "flownet.pkl")):
+repo_ok_w = os.path.exists(os.path.join("Practical-RIFE", "inference_video.py"))
+weights_ok_w = os.path.exists(os.path.join(train_log_dir, "flownet.pkl"))
+
+def _clone_repo_w():
+    if not repo_ok_w:
+        if os.path.exists("Practical-RIFE"):
+            shutil.rmtree("Practical-RIFE", ignore_errors=True)
+        subprocess.run(["git", "clone", "--depth", "1", "--single-branch", "-q", "https://github.com/hzwer/Practical-RIFE.git"], check=True)
+
+def _dl_weights_w():
+    if not weights_ok_w:
+        with requests.get("https://huggingface.co/Bash2X/RIFE-Models/resolve/main/RIFE_v4.25.zip", stream=True, timeout=180) as r:
+            r.raise_for_status()
+            with open("rife_weights.zip", "wb") as wf:
+                for ch in r.iter_content(chunk_size=1024 * 1024):
+                    if ch:
+                        wf.write(ch)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as w_pool:
+    f1 = w_pool.submit(_ensure_deps_w)
+    f2 = w_pool.submit(_clone_repo_w)
+    f3 = w_pool.submit(_dl_weights_w)
+    f1.result()
+    f2.result()
+    f3.result()
+
+if not weights_ok_w:
     os.makedirs(train_log_dir, exist_ok=True)
-    urllib.request.urlretrieve("https://huggingface.co/Bash2X/RIFE-Models/resolve/main/RIFE_v4.25.zip", "rife_weights.zip")
     with zipfile.ZipFile("rife_weights.zip", "r") as zf:
         for member in zf.infolist():
             if not member.is_dir():
@@ -1998,6 +2125,10 @@ if not os.path.exists(os.path.join(train_log_dir, "flownet.pkl")):
                 if fname:
                     with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
                         dst.write(src.read())
+    try:
+        os.remove("rife_weights.zip")
+    except Exception:
+        pass
 
 class JobCanceledError(Exception):
     pass

@@ -3,6 +3,7 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  getDoc,
   getDocFromServer,
   getFirestore,
   onSnapshot,
@@ -21,14 +22,18 @@ import {
 } from './googleAuth';
 import {
   buildFirestoreUpdatePatch,
+  formatErrorForColabLog,
   fromFirestoreJobDoc,
+  isHistoryVisibleJob,
   sanitizeJobForFirestore,
   sortJobsNewestFirst,
 } from './firestoreDocHelpers';
 
 export {
   buildFirestoreUpdatePatch,
+  formatErrorForColabLog,
   fromFirestoreJobDoc,
+  isHistoryVisibleJob,
   sanitizeJobForFirestore,
   sortJobsNewestFirst,
 };
@@ -114,6 +119,20 @@ export async function testFirestoreConnection(): Promise<void> {
   }
 }
 
+const jobWriteQueues = new Map<string, Promise<void>>();
+
+function enqueueJobWrite(jobId: string, task: () => Promise<void>): Promise<void> {
+  const previous = jobWriteQueues.get(jobId) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(task);
+  const tracked = next.finally(() => {
+    if (jobWriteQueues.get(jobId) === tracked) {
+      jobWriteQueues.delete(jobId);
+    }
+  });
+  jobWriteQueues.set(jobId, tracked);
+  return tracked;
+}
+
 export function subscribeUserJobs(
   uid: string,
   onJobs: (jobs: VideoJob[]) => void,
@@ -152,15 +171,22 @@ export async function createJobInFirestore(uid: string, job: VideoJob): Promise<
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
   const path = `jobs/${job.id}`;
-  try {
-    const payload = sanitizeJobForFirestore(uid, job, {
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await setDoc(doc(db, 'jobs', job.id), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  return enqueueJobWrite(job.id, async () => {
+    try {
+      const jobRef = doc(db, 'jobs', job.id);
+      const snap = await getDoc(jobRef);
+      if (snap.exists()) {
+        return;
+      }
+      const payload = sanitizeJobForFirestore(uid, job, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(jobRef, payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  });
 }
 
 export async function updateJobInFirestore(uid: string, job: VideoJob): Promise<void> {
@@ -168,25 +194,49 @@ export async function updateJobInFirestore(uid: string, job: VideoJob): Promise<
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
   const path = `jobs/${job.id}`;
-  try {
-    const patch = buildFirestoreUpdatePatch(uid, job, serverTimestamp(), deleteField());
-    await updateDoc(doc(db, 'jobs', job.id), patch);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('No document to update') || msg.includes('not-found')) {
+  return enqueueJobWrite(job.id, async () => {
+    const jobRef = doc(db, 'jobs', job.id);
+    let existsInCloud = false;
+    try {
+      const snap = await getDoc(jobRef);
+      existsInCloud = snap.exists();
+    } catch (readErr) {
+      handleFirestoreError(readErr, OperationType.GET, path);
+    }
+
+    if (!existsInCloud) {
       try {
         const payload = sanitizeJobForFirestore(uid, job, {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        await setDoc(doc(db, 'jobs', job.id), payload);
+        await setDoc(jobRef, payload);
         return;
-      } catch (fallbackErr) {
-        handleFirestoreError(fallbackErr, OperationType.WRITE, path);
+      } catch (createErr) {
+        handleFirestoreError(createErr, OperationType.CREATE, path);
       }
     }
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+
+    try {
+      const patch = buildFirestoreUpdatePatch(uid, job, serverTimestamp(), deleteField());
+      await updateDoc(jobRef, patch);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('No document to update') || msg.includes('not-found')) {
+        try {
+          const payload = sanitizeJobForFirestore(uid, job, {
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          await setDoc(jobRef, payload);
+          return;
+        } catch (fallbackErr) {
+          handleFirestoreError(fallbackErr, OperationType.WRITE, path);
+        }
+      }
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  });
 }
 
 export async function deleteJobFromFirestore(uid: string, jobId: string): Promise<void> {
@@ -194,9 +244,11 @@ export async function deleteJobFromFirestore(uid: string, jobId: string): Promis
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
   const path = `jobs/${jobId}`;
-  try {
-    await deleteDoc(doc(db, 'jobs', jobId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  return enqueueJobWrite(jobId, async () => {
+    try {
+      await deleteDoc(doc(db, 'jobs', jobId));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+  });
 }

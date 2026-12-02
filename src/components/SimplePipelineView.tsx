@@ -11,6 +11,8 @@ import {
   FileVideo,
   Film,
   Layers,
+  Lock,
+  LogOut,
   Maximize2,
   Minimize2,
   MonitorPlay,
@@ -64,7 +66,8 @@ interface SimplePipelineViewProps {
   restoringGoogleOAuth?: boolean;
   colabBusy?: boolean;
   onGoogleConnect?: () => Promise<void>;
-  onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<void>;
+  onGoogleDisconnect?: () => Promise<void>;
+  onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<unknown>;
   onCreateAndUpload?: (
     payload: CreateJobPayload,
     file: File,
@@ -75,6 +78,7 @@ interface SimplePipelineViewProps {
   onCancel: (jobId: string) => Promise<void>;
   onSimulate: (jobId: string) => Promise<void>;
   onReset: (jobId: string) => Promise<void>;
+  onReportError?: (message: string, jobId?: string) => void;
   onOpenColabModal: (tab?: 'auto' | 'manual') => void;
 }
 
@@ -128,6 +132,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   restoringGoogleOAuth = false,
   colabBusy = false,
   onGoogleConnect,
+  onGoogleDisconnect,
   onUploadSource,
   onCreateAndUpload,
   onSaveConfig,
@@ -135,8 +140,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   onCancel,
   onSimulate,
   onReset,
+  onReportError,
   onOpenColabModal,
 }) => {
+  const isLoggedIn = Boolean(googleUser);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const progressSectionRef = useRef<HTMLElement>(null);
   const logsRef = useRef<HTMLDivElement>(null);
@@ -149,6 +156,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const prevJobIdRef = useRef(job.id);
   const prevStatusRef = useRef(job.status);
   const prevQueuedRef = useRef(Boolean(job.queuedForWorker));
+  const prevErrorLogCountRef = useRef(0);
 
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
@@ -239,8 +247,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     const isSameJob = prevJobIdRef.current === job.id;
     const statusStarted = prevStatusRef.current !== 'running' && job.status === 'running';
     const queuedStarted = !prevQueuedRef.current && Boolean(job.queuedForWorker);
+    const errorLogCount = job.logs.filter((l) => l.level === 'error').length;
+    const hasNewErrorLog = isSameJob ? errorLogCount > prevErrorLogCountRef.current : errorLogCount > 0;
 
-    if (job.status === 'running' || job.queuedForWorker || job.status === 'error') {
+    if (job.status === 'running' || job.queuedForWorker || job.status === 'error' || hasNewErrorLog) {
       setShowLogs(true);
     }
 
@@ -251,7 +261,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     prevJobIdRef.current = job.id;
     prevStatusRef.current = job.status;
     prevQueuedRef.current = Boolean(job.queuedForWorker);
-  }, [job.id, job.status, job.queuedForWorker]);
+    prevErrorLogCountRef.current = errorLogCount;
+  }, [job.id, job.status, job.queuedForWorker, job.logs]);
 
   useEffect(() => {
     if (showLogs && logsRef.current) {
@@ -303,9 +314,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         setDriveResultBlobUrl(resUrl);
       } catch (err) {
         if (active) {
-          setDriveMediaError(
-            err instanceof Error ? err.message : 'Erro ao carregar vídeo do Google Drive.'
-          );
+          const msg =
+            err instanceof Error ? err.message : 'Erro ao carregar vídeo do Google Drive.';
+          setDriveMediaError(msg);
+          onReportError?.(`Google Drive: ${msg}`, job.id);
           setDriveSourceBlobUrl(null);
           setDriveResultBlobUrl(null);
         }
@@ -515,6 +527,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
   const handleFilePicked = async (file: File | null) => {
     if (!file) return;
+    if (!isLoggedIn) {
+      setUploadErr('Entre com sua conta Google antes de enviar um vídeo.');
+      return;
+    }
     uploadingRef.current = true;
     setUploading(true);
     setUploadPct(0);
@@ -586,7 +602,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         await onUploadSource(job.id, file, setUploadPct);
       }
     } catch (err) {
-      setUploadErr(err instanceof Error ? err.message : 'Falha ao enviar vídeo.');
+      const msg = err instanceof Error ? err.message : 'Falha ao enviar vídeo.';
+      setUploadErr(msg);
+      setShowLogs(true);
+      onReportError?.(`Falha no upload: ${msg}`, job.id);
     } finally {
       uploadingRef.current = false;
       setUploading(false);
@@ -600,6 +619,14 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
   const handleStartColab = async () => {
     setStartErr(null);
+    if (!isLoggedIn) {
+      if (onGoogleConnect) {
+        void onGoogleConnect();
+      } else {
+        onOpenColabModal('auto');
+      }
+      return;
+    }
     if (!isColabActive) {
       onOpenColabModal('auto');
       return;
@@ -610,7 +637,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     try {
       await onQueueForWorker(job.id);
     } catch (err) {
-      setStartErr(err instanceof Error ? err.message : 'Erro ao iniciar tarefa.');
+      const msg = err instanceof Error ? err.message : 'Erro ao iniciar tarefa.';
+      setStartErr(msg);
+      setShowLogs(true);
+      onReportError?.(`Falha ao iniciar no Colab: ${msg}`, job.id);
     } finally {
       setStarting(false);
     }
@@ -622,7 +652,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     try {
       await onCancel(job.id);
     } catch (err) {
-      setStartErr(err instanceof Error ? err.message : 'Erro ao cancelar tarefa.');
+      const msg = err instanceof Error ? err.message : 'Erro ao cancelar tarefa.';
+      setStartErr(msg);
+      setShowLogs(true);
+      onReportError?.(`Falha ao cancelar: ${msg}`, job.id);
     } finally {
       setCanceling(false);
     }
@@ -661,7 +694,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     ? 'Envio, Colab e download direto pelo seu Google Drive (sem gastar banda do servidor).'
                     : googleUser
                       ? 'Login Google salvo por 14 dias. Reative o acesso ao Drive/Colab em 1 clique quando quiser enviar ou processar.'
-                      : 'Envie o arquivo pelo navegador ou conecte sua conta Google para enviar direto ao seu Drive.'}
+                      : 'Conecte sua conta Google para enviar vídeos ao seu Drive e interpolar no Colab.'}
                 </p>
               </div>
             </div>
@@ -680,11 +713,16 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
             <button
               type="button"
-              disabled={uploading || job.status === 'running'}
+              disabled={!isLoggedIn || uploading || job.status === 'running'}
+              title={!isLoggedIn ? 'Entre com sua conta Google para enviar um vídeo' : undefined}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-4 py-2 text-xs font-semibold text-white transition-all hover:border-sky-400/75 hover:bg-indigo-500/25 hover:shadow-[0_0_20px_-6px_rgba(56,189,248,0.6)] disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-4 py-2 text-xs font-semibold text-white transition-all hover:border-sky-400/75 hover:bg-indigo-500/25 hover:shadow-[0_0_20px_-6px_rgba(56,189,248,0.6)] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             >
-              <Upload className="h-3.5 w-3.5 text-sky-400" />
+              {!isLoggedIn ? (
+                <Lock className="h-3.5 w-3.5 text-indigo-300" />
+              ) : (
+                <Upload className="h-3.5 w-3.5 text-sky-400" />
+              )}
               {uploading
                 ? `Enviando... ${uploadPct}%`
                 : job.hasUploadedSource
@@ -736,16 +774,30 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     {' '}— a permissão temporária de 1h do Drive/Colab expirou.
                   </span>
                 </div>
-                {onGoogleConnect && (
-                  <button
-                    type="button"
-                    disabled={colabBusy}
-                    onClick={() => void onGoogleConnect()}
-                    className="btn-indigo-glow rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    {colabBusy ? 'Reativando...' : 'Renovar Drive / Colab (1 clique)'}
-                  </button>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {onGoogleConnect && (
+                    <button
+                      type="button"
+                      disabled={colabBusy}
+                      onClick={() => void onGoogleConnect()}
+                      className="btn-indigo-glow rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {colabBusy ? 'Reativando...' : 'Renovar Drive / Colab (1 clique)'}
+                    </button>
+                  )}
+                  {onGoogleDisconnect && (
+                    <button
+                      type="button"
+                      disabled={colabBusy}
+                      onClick={() => void onGoogleDisconnect()}
+                      title="Sair desta conta Google"
+                      className="inline-flex items-center gap-1 rounded-xl border border-indigo-300/[0.16] bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-rose-400/50 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      <LogOut className="h-3 w-3" aria-hidden="true" />
+                      Sair
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               <div
@@ -773,46 +825,72 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              if (!uploading && job.status !== 'running') setDragOver(true);
+              if (isLoggedIn && !uploading && job.status !== 'running') setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
             onDrop={(e) => {
               e.preventDefault();
               setDragOver(false);
+              if (!isLoggedIn) {
+                setUploadErr('Entre com sua conta Google antes de enviar um vídeo.');
+                return;
+              }
               if (uploading || job.status === 'running') return;
               const dropped = e.dataTransfer.files?.[0] ?? null;
               if (dropped) void handleFilePicked(dropped);
             }}
             className={`mt-5 rounded-xl border-2 border-dashed transition-all ${
-              dragOver
-                ? 'border-sky-400 bg-sky-500/[0.1] shadow-[0_0_28px_-8px_rgba(56,189,248,0.45)]'
-                : job.hasUploadedSource
-                  ? 'border-emerald-400/35 bg-[#060917]/80'
-                  : 'border-sky-400/30 bg-[#060917]/75 hover:border-sky-400/65'
+              !isLoggedIn
+                ? 'border-indigo-300/20 bg-[#060917]/65'
+                : dragOver
+                  ? 'border-sky-400 bg-sky-500/[0.1] shadow-[0_0_28px_-8px_rgba(56,189,248,0.45)]'
+                  : job.hasUploadedSource
+                    ? 'border-emerald-400/35 bg-[#060917]/80'
+                    : 'border-sky-400/30 bg-[#060917]/75 hover:border-sky-400/65'
             } px-5 py-6`}
           >
             <button
               type="button"
-              disabled={uploading || job.status === 'running'}
-              onClick={() => fileInputRef.current?.click()}
+              disabled={uploading || job.status === 'running' || (!isLoggedIn && colabBusy)}
+              onClick={() => {
+                if (!isLoggedIn) {
+                  void onGoogleConnect?.();
+                  return;
+                }
+                fileInputRef.current?.click();
+              }}
               className="flex w-full flex-col items-center justify-center text-center disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-sky-500 rounded-lg"
             >
               <div
                 className={`flex h-11 w-11 items-center justify-center rounded-xl border ${
-                  job.hasUploadedSource
-                    ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_20px_-4px_rgba(16,185,129,0.5)]'
-                    : 'border-sky-400/30 bg-sky-500/12 text-sky-300 shadow-[0_0_20px_-4px_rgba(56,189,248,0.55)]'
+                  !isLoggedIn
+                    ? 'border-indigo-400/30 bg-indigo-500/12 text-indigo-300 shadow-[0_0_20px_-4px_rgba(99,102,241,0.45)]'
+                    : job.hasUploadedSource
+                      ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_20px_-4px_rgba(16,185,129,0.5)]'
+                      : 'border-sky-400/30 bg-sky-500/12 text-sky-300 shadow-[0_0_20px_-4px_rgba(56,189,248,0.55)]'
                 }`}
               >
-                {job.hasUploadedSource ? <Film className="h-5 w-5" /> : <Upload className="h-5 w-5" />}
+                {!isLoggedIn ? (
+                  <Lock className="h-5 w-5" />
+                ) : job.hasUploadedSource ? (
+                  <Film className="h-5 w-5" />
+                ) : (
+                  <Upload className="h-5 w-5" />
+                )}
               </div>
 
               <div className="mt-3 max-w-full">
                 <p className="truncate text-sm font-semibold text-white">
-                  {isDraft ? 'Nenhum arquivo selecionado' : job.fileName}
+                  {!isLoggedIn
+                    ? 'Conecte sua conta Google para enviar um vídeo'
+                    : isDraft
+                      ? 'Nenhum arquivo selecionado'
+                      : job.fileName}
                 </p>
                 <p className="mt-1 text-xs text-slate-400 tabular-nums">
-                  {isDraft ? (
+                  {!isLoggedIn ? (
+                    'Faça login com o Google acima (ou clique aqui) para liberar o envio e a interpolação no Colab.'
+                  ) : isDraft ? (
                     'Arraste um vídeo MP4, MOV, WebM ou GIF aqui ou clique para selecionar do computador'
                   ) : (
                     <>
@@ -824,21 +902,25 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     </>
                   )}
                 </p>
-                {fpsInspectNote && (
+                {fpsInspectNote && isLoggedIn && (
                   <p className="mt-1.5 text-[11px] font-medium text-sky-300">{fpsInspectNote}</p>
                 )}
                 <p
                   className={`mt-2 inline-block rounded-lg border px-3 py-1 text-[11px] font-medium ${
-                    job.hasUploadedSource
-                      ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
-                      : 'border-indigo-300/[0.12] bg-[#0B1022] text-slate-300'
+                    !isLoggedIn
+                      ? 'border-indigo-400/25 bg-indigo-500/10 text-indigo-200'
+                      : job.hasUploadedSource
+                        ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
+                        : 'border-indigo-300/[0.12] bg-[#0B1022] text-slate-300'
                   }`}
                 >
-                  {job.hasUploadedSource
-                    ? job.sourceDriveFileId
-                      ? 'Arquivo no seu Google Drive (0 MB no servidor) · Pronto para o Colab'
-                      : 'Arquivo pronto para o Colab processar'
-                    : 'Nenhum vídeo enviado ainda'}
+                  {!isLoggedIn
+                    ? 'Login Google necessário'
+                    : job.hasUploadedSource
+                      ? job.sourceDriveFileId
+                        ? 'Arquivo no seu Google Drive (0 MB no servidor) · Pronto para o Colab'
+                        : 'Arquivo pronto para o Colab processar'
+                      : 'Nenhum vídeo enviado ainda'}
                 </p>
               </div>
             </button>
@@ -902,13 +984,15 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={starting || (isColabActive && !job.hasUploadedSource)}
+                disabled={!isLoggedIn || starting || (isColabActive && !job.hasUploadedSource)}
                 title={
-                  !isColabActive
-                    ? 'Conectar GPU no Colab Auto antes de interpolar'
-                    : !job.hasUploadedSource
-                      ? 'Envie um vídeo primeiro para iniciar'
-                      : undefined
+                  !isLoggedIn
+                    ? 'Entre com sua conta Google antes de interpolar'
+                    : !isColabActive
+                      ? 'Conectar GPU no Colab Auto antes de interpolar'
+                      : !job.hasUploadedSource
+                        ? 'Envie um vídeo primeiro para iniciar'
+                        : undefined
                 }
                 onClick={handleStartColab}
                 className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"

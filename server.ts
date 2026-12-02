@@ -444,6 +444,17 @@ function createLog(
   };
 }
 
+function isHistoryPersistableJob(job: Partial<VideoJob> | null | undefined): boolean {
+  if (!job || job.isDemo || isGuestOwner(job.ownerId)) return false;
+  return (
+    job.status === 'running' ||
+    job.status === 'completed' ||
+    job.status === 'error' ||
+    Boolean(job.queuedForWorker) ||
+    Boolean(job.hasUploadedResult)
+  );
+}
+
 function loadJobs(): VideoJob[] {
   try {
     if (fs.existsSync(JOBS_FILE)) {
@@ -451,7 +462,7 @@ function loadJobs(): VideoJob[] {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         const persistentOnly = parsed
-          .filter((j) => !j?.isDemo && !isGuestOwner(j?.ownerId))
+          .filter((j) => isHistoryPersistableJob(j))
           .map((j) => ({
             ...j,
             ownerId: String(j.ownerId),
@@ -472,8 +483,8 @@ function loadJobs(): VideoJob[] {
 
 function saveJobs(jobsList: VideoJob[]): void {
   try {
-    // Only authenticated user accounts persist history on disk; unauthenticated guest sessions stay strictly in memory
-    const persistentOnly = jobsList.filter((j) => !isGuestOwner(j.ownerId));
+    // Only processed/active authenticated jobs persist on disk; un-interpolated drafts stay only in session memory
+    const persistentOnly = jobsList.filter((j) => isHistoryPersistableJob(j));
     fs.writeFileSync(JOBS_FILE, JSON.stringify(persistentOnly, null, 2), 'utf-8');
   } catch (err) {
     console.error('Erro ao salvar jobs.json:', err);
@@ -1570,18 +1581,33 @@ async function startServer() {
       });
       broadcastSse(ownerId, 'worker_status', getWorkerStatus(ownerId));
 
+      const cachedRt = googleColabRuntimes.get(ownerId);
+      let sessionName =
+        reused &&
+        cachedRt &&
+        cachedRt.runtimeName === runtime.name &&
+        cachedRt.sessionName &&
+        !cachedRt.runningJobId
+          ? cachedRt.sessionName
+          : '';
+      const reusingSession = Boolean(sessionName);
+
       updateJobState({
         status: 'running',
         stage: 'connecting_gpu',
         progressPercent: 5,
         gpuName: gpuLabel,
-        logMessage: reused
-          ? `Runtime ativo reutilizado (${gpuLabel}). Criando sessão de execução...`
-          : `Nova GPU provisionada (${gpuLabel}). Iniciando sessão Python no Colab...`,
+        logMessage: reusingSession
+          ? `Runtime e sessão ativos reutilizados (${gpuLabel}). Iniciando preparo rápido...`
+          : reused
+            ? `Runtime ativo reutilizado (${gpuLabel}). Abrindo sessão de execução...`
+            : `Nova GPU provisionada (${gpuLabel}). Iniciando sessão Python no Colab...`,
         logLevel: 'info',
       });
 
-      const sessionName = await client.createSession(runtime.name);
+      if (!sessionName) {
+        sessionName = await client.createSession(runtime.name);
+      }
       googleColabRuntimes.set(ownerId, {
         runtimeName: runtime.name,
         gpuName: gpuLabel,
@@ -1601,11 +1627,12 @@ async function startServer() {
         status: 'running',
         stage: 'connecting_gpu',
         progressPercent: 8,
-        logMessage: `Sessão Colab pronta. Executando pipeline RIFE automaticamente (servidor: ${resolvedApiBase})...`,
+        logMessage: `Sessão Colab pronta. Executando pipeline RIFE em paralelo (servidor: ${resolvedApiBase})...`,
         logLevel: 'info',
       });
 
       let attempt = 0;
+      let recreatedSession = false;
       let execRes: { stdout: string; stderr: string; executionError: string | null } | null = null;
       while (attempt < 12) {
         const current = isJobStillActive();
@@ -1625,6 +1652,23 @@ async function startServer() {
           break;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const lowerMsg = msg.toLowerCase();
+          if (
+            reusingSession &&
+            !recreatedSession &&
+            (lowerMsg.includes('not_found') || lowerMsg.includes('404') || lowerMsg.includes('session'))
+          ) {
+            recreatedSession = true;
+            sessionName = await client.createSession(runtime.name);
+            googleColabRuntimes.set(ownerId, {
+              runtimeName: runtime.name,
+              gpuName: gpuLabel,
+              sessionName,
+              runningJobId: jobId,
+              updatedAtMs: Date.now(),
+            });
+            continue;
+          }
           if (isReusableDeadlineOrTransientError(msg) && isJobStillActive()) {
             attempt += 1;
             await new Promise((r) => setTimeout(r, 1200));
@@ -1703,9 +1747,13 @@ async function startServer() {
       const eligibleGpus = selectGpuSpecs(runtimeSpecs);
       const activeGpuRuntime = pickActiveGpuRuntime(runtimes);
       if (activeGpuRuntime) {
+        const prevEntry = googleColabRuntimes.get(ownerId);
         googleColabRuntimes.set(ownerId, {
           runtimeName: activeGpuRuntime.name,
           gpuName: formatRuntimeGpuLabel(activeGpuRuntime),
+          sessionName:
+            prevEntry?.runtimeName === activeGpuRuntime.name ? prevEntry.sessionName : undefined,
+          runningJobId: prevEntry?.runningJobId,
           updatedAtMs: Date.now(),
         });
       } else {
@@ -1745,9 +1793,12 @@ async function startServer() {
       await client.initialize();
       const { runtime, reused } = await provisionGpuRuntime(client);
       const gpuLabel = formatRuntimeGpuLabel(runtime);
+      const prevEntry = googleColabRuntimes.get(ownerId);
       googleColabRuntimes.set(ownerId, {
         runtimeName: runtime.name,
         gpuName: gpuLabel,
+        sessionName: prevEntry?.runtimeName === runtime.name ? prevEntry.sessionName : undefined,
+        runningJobId: prevEntry?.runningJobId,
         updatedAtMs: Date.now(),
       });
       return res.json({ runtime, reused });
@@ -1792,7 +1843,14 @@ async function startServer() {
         });
       }
 
-      const sessionName = await client.createSession(targetRuntime.name);
+      const prevCached = googleColabRuntimes.get(ownerId);
+      let sessionName =
+        prevCached &&
+        prevCached.runtimeName === targetRuntime.name &&
+        prevCached.sessionName &&
+        !prevCached.runningJobId
+          ? prevCached.sessionName
+          : await client.createSession(targetRuntime.name);
       const executionId = crypto.randomUUID();
       let execRes: { stdout: string; stderr: string; executionError: string | null } = {
         stdout: '',
@@ -1800,6 +1858,7 @@ async function startServer() {
         executionError: null,
       };
       let attempt = 0;
+      let recreated = false;
       while (attempt < 5) {
         try {
           execRes = await client.executeCode({
@@ -1810,6 +1869,15 @@ async function startServer() {
           break;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const lowerMsg = msg.toLowerCase();
+          if (
+            !recreated &&
+            (lowerMsg.includes('not_found') || lowerMsg.includes('404') || lowerMsg.includes('session'))
+          ) {
+            recreated = true;
+            sessionName = await client.createSession(targetRuntime.name);
+            continue;
+          }
           if (isReusableDeadlineOrTransientError(msg) && attempt < 4) {
             attempt += 1;
             await new Promise((r) => setTimeout(r, 1000));
@@ -1833,6 +1901,7 @@ async function startServer() {
       googleColabRuntimes.set(ownerId, {
         runtimeName: targetRuntime.name,
         gpuName: nextGpuLabel,
+        sessionName,
         updatedAtMs: Date.now(),
       });
 
@@ -1902,8 +1971,25 @@ async function startServer() {
     if (!canAccessJob(req, job)) {
       return res.status(403).json({ error: 'Acesso negado.' });
     }
+    const appendPreflightErrorLog = (errMsg: string) => {
+      const errTs = new Date().toISOString();
+      const updatedWithErr: VideoJob = {
+        ...jobs[idx],
+        updatedAt: errTs,
+        logs: [
+          ...jobs[idx].logs.slice(-299),
+          createLog('error', `[${jobs[idx].title} · ${jobs[idx].fileName}] ${errMsg}`, errTs),
+        ],
+      };
+      jobs[idx] = updatedWithErr;
+      saveJobs(jobs);
+      broadcastSse(ownerId, 'job_updated', updatedWithErr);
+    };
+
     if (!job.hasUploadedSource) {
-      return res.status(400).json({ error: 'Envie o arquivo de vídeo antes de iniciar no Google Colab.' });
+      const msg = 'Envie o arquivo de vídeo antes de iniciar no Google Colab.';
+      appendPreflightErrorLog(msg);
+      return res.status(400).json({ error: msg });
     }
     if (job.status === 'running') {
       return res.status(409).json({ error: 'Esta tarefa já está em execução.' });
@@ -1912,10 +1998,10 @@ async function startServer() {
     try {
       const tokenInfo = await verifyGoogleOAuthToken(googleToken);
       if (job.sourceDriveFileId && !tokenInfo.hasDriveScope) {
-        return res.status(403).json({
-          error:
-            'Permissão do Google Drive não concedida. Reconecte com o Google marcando o acesso ao Google Drive.',
-        });
+        const msg =
+          'Permissão do Google Drive não concedida. Reconecte com o Google marcando o acesso ao Google Drive.';
+        appendPreflightErrorLog(msg);
+        return res.status(403).json({ error: msg });
       }
     } catch (err) {
       const status = err instanceof ColabMcpError && err.status ? err.status : 401;
@@ -1923,6 +2009,7 @@ async function startServer() {
         err instanceof Error
           ? translateColabErrorToPortuguese(err.message)
           : 'Sessão Google inválida.';
+      appendPreflightErrorLog(message);
       return res.status(status).json({ error: message });
     }
 
@@ -2130,10 +2217,11 @@ async function startServer() {
   });
 
   app.post('/api/jobs', (req: Request, res: Response) => {
-    const ownerId = resolveOwnerId(req);
-    if (!ownerId) {
-      return res.status(401).json({ error: 'Sessão não inicializada. Recarregue a página.' });
+    const identity = getSessionIdentity(req);
+    if (!identity || identity.isGuest) {
+      return res.status(401).json({ error: 'Entre com sua conta Google para criar e interpolar vídeos.' });
     }
+    const ownerId = identity.ownerId;
     const body = req.body as Partial<CreateJobPayload>;
     if (!body.title || !body.title.trim()) {
       return res.status(400).json({ error: 'O título do vídeo é obrigatório.' });
@@ -2435,7 +2523,17 @@ async function startServer() {
       return res.status(403).json({ error: 'Acesso negado.' });
     }
     if (!job.hasUploadedSource) {
-      return res.status(400).json({ error: 'Envie o arquivo de vídeo pelo site antes de iniciar no Colab conectado.' });
+      const msg = 'Envie o arquivo de vídeo pelo site antes de iniciar no Colab conectado.';
+      const errTs = new Date().toISOString();
+      const updatedWithErr: VideoJob = {
+        ...job,
+        updatedAt: errTs,
+        logs: [...job.logs.slice(-299), createLog('error', `[${job.title} · ${job.fileName}] ${msg}`, errTs)],
+      };
+      jobs[idx] = updatedWithErr;
+      saveJobs(jobs);
+      broadcastSse(updatedWithErr.ownerId || 'guest', 'job_updated', updatedWithErr);
+      return res.status(400).json({ error: msg });
     }
     stopSimulation(job.id);
     canceledJobIds.delete(job.id);
