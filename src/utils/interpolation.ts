@@ -920,7 +920,7 @@ os.replace(local_name, RAW_INPUT)`;
 # FluxoFrame Worker — Google Colab GPU Runner (Processamento em Partes)
 # Tarefa: ${job.title} (${job.sourceFps} fps -> ${job.targetFps} fps · ${job.multiplier}x)
 # ==============================================================================
-import concurrent.futures, glob, importlib.util, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, requests
+import concurrent.futures, gc, glob, importlib.util, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, requests
 try:
     from IPython.display import clear_output
 except Exception:
@@ -960,6 +960,7 @@ _report_lock = threading.Lock()
 _http_session = requests.Session()
 _gpu_stats_cache = {"ts": 0.0, "val": ("GPU", 0, 0)}
 _nvenc_ok_cache = None
+_hb_state = {"active": False, "stage": "connecting_gpu", "pct": 5.0, "cur_frame": 0, "tot_frames": ${job.totalTargetFrames}, "fps": 0.0, "eta": None, "cur_part": None, "tot_parts": None}
 
 def has_module(mod_name):
     try:
@@ -1216,7 +1217,7 @@ def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts, cpu_
 
 def ensure_rife_turbo_runner():
     runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
-    runner_code = """import os, runpy, subprocess, sys, tempfile
+    runner_code = """import gc, os, queue, runpy, subprocess, sys, tempfile
 import numpy as np
 import torch
 
@@ -1232,6 +1233,14 @@ if torch.cuda.is_available():
             torch.set_float32_matmul_precision("high")
         except Exception:
             pass
+
+_ORIG_QUEUE = queue.Queue
+class _BoundedMemoryQueue(_ORIG_QUEUE):
+    def __init__(self, maxsize=0):
+        if isinstance(maxsize, int) and maxsize >= 100:
+            maxsize = 24
+        super().__init__(maxsize=maxsize)
+queue.Queue = _BoundedMemoryQueue
 
 if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
     import cv2
@@ -1364,7 +1373,15 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
     cv2.VideoWriter = _FastPipeVideoWriter
 
 sys.argv = ["inference_video.py"] + sys.argv[1:]
-runpy.run_path("inference_video.py", run_name="__main__")
+try:
+    runpy.run_path("inference_video.py", run_name="__main__")
+finally:
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
 """
     with open(runner_path, "w", encoding="utf-8") as rf:
         rf.write(runner_code)
@@ -1601,7 +1618,7 @@ def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_n
 class JobCanceledError(Exception):
     pass
 
-def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
+def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False, heartbeat_only=False):
     global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
@@ -1623,7 +1640,18 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
     effective_log = log
     should_post_http = True
     with _report_lock:
-        if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+        if not heartbeat_only and status == "running":
+            _hb_state["stage"] = stage
+            _hb_state["pct"] = pct
+            _hb_state["cur_frame"] = current_frame
+            _hb_state["tot_frames"] = total_frames
+            _hb_state["fps"] = proc_fps
+            _hb_state["eta"] = eta
+            _hb_state["cur_part"] = cur_part
+            _hb_state["tot_parts"] = tot_parts
+        elif status in ("completed", "error"):
+            _hb_state["active"] = False
+        if not heartbeat_only and not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
             effective_log = f"[{JOB_TITLE} · {ORIG_FILENAME}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
             _last_progress_log_ts = now_ts
         if effective_log and effective_log != _last_sent_log_line:
@@ -1634,7 +1662,7 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
                 del _colab_log_history[:-120]
         else:
             effective_log = None
-        if status == "running" and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
+        if status == "running" and not heartbeat_only and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
             should_post_http = False
         else:
             _last_http_report_ts = now_ts
@@ -1688,7 +1716,31 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
             else:
                 time.sleep(1.5)
 
+def _heartbeat_loop():
+    while _hb_state["active"]:
+        time.sleep(5.0)
+        if not _hb_state["active"]:
+            break
+        if _last_http_report_ts > 0 and (time.time() - _last_http_report_ts) >= 20.0:
+            try:
+                with _report_lock:
+                    snap = dict(_hb_state)
+                if not snap.get("active"):
+                    break
+                report(
+                    snap["stage"], snap["pct"], snap["cur_frame"], snap["tot_frames"],
+                    snap["fps"], snap["eta"], cur_part=snap["cur_part"], tot_parts=snap["tot_parts"],
+                    force_ui=True, heartbeat_only=True
+                )
+            except JobCanceledError:
+                _hb_state["active"] = False
+                break
+            except Exception:
+                pass
+
 try:
+    _hb_state["active"] = True
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
     report("connecting_gpu", 5, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Conectado ao Google Colab. Iniciando preparo rápido em paralelo...", force_ui=True)
     def _download_source_task():
         ${sourceStep.split('\n').join('\n        ')}
@@ -1849,6 +1901,7 @@ try:
 
     turbo_tags = [
         f"PyTorch CUDA ({cuda_info.get('name') or 'GPU'})" if torch_cuda_ok else "CPU",
+        f"{meta['width']}x{meta['height']}",
         "FP16 Tensor Cores" if fp16_flag else "FP32",
         "NVENC Pipe" if nvenc_ok else "x264 Pipe",
         f"{gpu_workers} worker(s) em paralelo",
@@ -1957,7 +2010,17 @@ try:
                     pct = 28 + overall_frac * 56
                     last_hb_ts = time.time()
                     report("interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
-            proc.wait()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                stalled = True
+                tail_lines.append("pipe writer watchdog: timeout ao aguardar encerramento do subprocesso")
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            gc.collect()
 
             out_ok = (not stalled) and proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
             if out_ok:
@@ -2071,6 +2134,8 @@ except JobCanceledError as c_err:
 except Exception as e:
     report("error", 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Erro no Colab: {e}", level="error", status="error", error_message=str(e), force_ui=True)
     raise
+finally:
+    _hb_state["active"] = False
 `;
 }
 
@@ -2163,7 +2228,7 @@ export function buildColabWorkerSnippet(
   return `# ==============================================================================
 # FluxoFrame Worker Contínuo — Inicia 1x no Google Colab e faz o resto pelo site
 # ==============================================================================
-import concurrent.futures, glob, importlib.util, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, requests
+import concurrent.futures, gc, glob, importlib.util, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, requests
 try:
     from IPython.display import clear_output
 except Exception:
@@ -2185,6 +2250,7 @@ _report_lock = threading.Lock()
 _http_session = requests.Session()
 _gpu_stats_cache = {"ts": 0.0, "val": ("GPU", 0, 0)}
 _nvenc_ok_cache = None
+_hb_state = {"active": False, "api_base": "", "job_id": "", "token": "", "video_title": "", "orig_name": "", "stage": "downloading_source", "pct": 10.0, "cur_frame": 0, "tot_frames": 1, "fps": 0.0, "eta": None, "cur_part": None, "tot_parts": None}
 
 def get_drive_token():
     global _cached_colab_drive_token
@@ -2332,7 +2398,7 @@ def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts, cpu_
 
 def ensure_rife_turbo_runner():
     runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
-    runner_code = """import os, runpy, subprocess, sys, tempfile
+    runner_code = """import gc, os, queue, runpy, subprocess, sys, tempfile
 import numpy as np
 import torch
 
@@ -2348,6 +2414,14 @@ if torch.cuda.is_available():
             torch.set_float32_matmul_precision("high")
         except Exception:
             pass
+
+_ORIG_QUEUE = queue.Queue
+class _BoundedMemoryQueue(_ORIG_QUEUE):
+    def __init__(self, maxsize=0):
+        if isinstance(maxsize, int) and maxsize >= 100:
+            maxsize = 24
+        super().__init__(maxsize=maxsize)
+queue.Queue = _BoundedMemoryQueue
 
 if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
     import cv2
@@ -2480,7 +2554,15 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
     cv2.VideoWriter = _FastPipeVideoWriter
 
 sys.argv = ["inference_video.py"] + sys.argv[1:]
-runpy.run_path("inference_video.py", run_name="__main__")
+try:
+    runpy.run_path("inference_video.py", run_name="__main__")
+finally:
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
 """
     with open(runner_path, "w", encoding="utf-8") as rf:
         rf.write(runner_code)
@@ -2808,7 +2890,7 @@ if not weights_ok_w:
 class JobCanceledError(Exception):
     pass
 
-def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_frame=0, total_frames=1, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
+def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_frame=0, total_frames=1, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False, heartbeat_only=False):
     global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
@@ -2828,7 +2910,23 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
     effective_log = log
     should_post_http = True
     with _report_lock:
-        if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+        if not heartbeat_only and status == "running":
+            _hb_state["api_base"] = api_base
+            _hb_state["job_id"] = job_id
+            _hb_state["token"] = token
+            _hb_state["video_title"] = video_title
+            _hb_state["orig_name"] = orig_name
+            _hb_state["stage"] = stage
+            _hb_state["pct"] = pct
+            _hb_state["cur_frame"] = current_frame
+            _hb_state["tot_frames"] = total_frames
+            _hb_state["fps"] = proc_fps
+            _hb_state["eta"] = eta
+            _hb_state["cur_part"] = cur_part
+            _hb_state["tot_parts"] = tot_parts
+        elif status in ("completed", "error"):
+            _hb_state["active"] = False
+        if not heartbeat_only and not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
             effective_log = f"[{video_title} · {orig_name}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
             _last_progress_log_ts = now_ts
         if effective_log and effective_log != _last_sent_log_line:
@@ -2839,7 +2937,7 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
                 del _colab_log_history[:-120]
         else:
             effective_log = None
-        if status == "running" and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
+        if status == "running" and not heartbeat_only and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
             should_post_http = False
         else:
             _last_http_report_ts = now_ts
@@ -2893,6 +2991,29 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
             else:
                 time.sleep(1.5)
 
+def _heartbeat_loop_w():
+    while _hb_state["active"]:
+        time.sleep(5.0)
+        if not _hb_state["active"]:
+            break
+        if _last_http_report_ts > 0 and (time.time() - _last_http_report_ts) >= 20.0:
+            try:
+                with _report_lock:
+                    snap = dict(_hb_state)
+                if not snap.get("active") or not snap.get("job_id"):
+                    break
+                report(
+                    snap["api_base"], snap["job_id"], snap["token"], snap["video_title"], snap["orig_name"],
+                    snap["stage"], snap["pct"], snap["cur_frame"], snap["tot_frames"],
+                    snap["fps"], snap["eta"], cur_part=snap["cur_part"], tot_parts=snap["tot_parts"],
+                    force_ui=True, heartbeat_only=True
+                )
+            except JobCanceledError:
+                _hb_state["active"] = False
+                break
+            except Exception:
+                pass
+
 def process_job(job, api_base=API_BASE):
     job_id = job["id"]
     token = job["token"]
@@ -2915,6 +3036,22 @@ def process_job(job, api_base=API_BASE):
 
     try:
         total_out_est = max(1, int(job.get("totalTargetFrames", 240)))
+        with _report_lock:
+            _hb_state["active"] = True
+            _hb_state["api_base"] = api_base
+            _hb_state["job_id"] = job_id
+            _hb_state["token"] = token
+            _hb_state["video_title"] = video_title
+            _hb_state["orig_name"] = orig_name
+            _hb_state["stage"] = "downloading_source"
+            _hb_state["pct"] = 10.0
+            _hb_state["cur_frame"] = 0
+            _hb_state["tot_frames"] = total_out_est
+            _hb_state["fps"] = 0.0
+            _hb_state["eta"] = None
+            _hb_state["cur_part"] = None
+            _hb_state["tot_parts"] = None
+        threading.Thread(target=_heartbeat_loop_w, daemon=True).start()
         source_drive_id = job.get("sourceDriveFileId") or ""
         drive_folder_id = job.get("driveFolderId") or ""
         if source_drive_id:
@@ -3082,6 +3219,7 @@ def process_job(job, api_base=API_BASE):
 
         turbo_tags = [
             f"PyTorch CUDA ({cuda_info.get('name') or 'GPU'})" if torch_cuda_ok else "CPU",
+            f"{meta['width']}x{meta['height']}",
             "FP16 Tensor Cores" if fp16_flag else "FP32",
             "NVENC Pipe" if nvenc_ok else "x264 Pipe",
             f"{gpu_workers} worker(s) em paralelo",
@@ -3190,7 +3328,17 @@ def process_job(job, api_base=API_BASE):
                         pct = 28 + overall_frac * 56
                         last_hb_ts = time.time()
                         report(api_base, job_id, token, video_title, orig_name, "interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
-                proc.wait()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    stalled = True
+                    tail_lines.append("pipe writer watchdog: timeout ao aguardar encerramento do subprocesso")
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                gc.collect()
 
                 out_ok = (not stalled) and proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
                 if out_ok:
@@ -3307,11 +3455,13 @@ def process_job(job, api_base=API_BASE):
         report(api_base, job_id, token, video_title, orig_name, "error", 0, log=f"[{video_title} · {orig_name}] Erro no Colab: {e}", level="error", status="error", error_message=str(e), force_ui=True)
         print(f"[{video_title}] Erro: {e}")
     finally:
+        _hb_state["active"] = False
         for tmp_path in [raw_input, output_video, "concat_list.txt", "merge_pair.txt"]:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
         shutil.rmtree("parts_in", ignore_errors=True)
         shutil.rmtree("parts_out", ignore_errors=True)
+        gc.collect()
 
 gpu_name, _, vram_total = get_gpu_stats()
 print(f"2/3 GPU detectada: {gpu_name} ({vram_total} MB)")
@@ -3321,6 +3471,7 @@ for u in API_BASES:
 print("Agora pode enviar vídeos e acompanhar tudo direto pelo site.")
 
 blocked_bases = set()
+_last_idle_keepalive = time.time()
 while True:
     picked = False
     for api_base in API_BASES:
@@ -3350,10 +3501,14 @@ while True:
                     print(f"\\n>>> Nova tarefa ({api_base}): {next_job.get('title')} ({next_job.get('fileName')})")
                     process_job(next_job, api_base)
                     picked = True
+                    _last_idle_keepalive = time.time()
                     break
         except Exception as exc:
             print(f"Reconectando a {api_base}...", exc)
     if not picked:
+        if (time.time() - _last_idle_keepalive) >= 60.0:
+            _last_idle_keepalive = time.time()
+            print(".", end="", flush=True)
         time.sleep(4)
 `;
 }

@@ -27,8 +27,12 @@ import {
 } from './src/utils/interpolation.ts';
 import {
   COLAB_GPU_INSPECT_PYTHON,
+  COLAB_KEEPALIVE_INTERVAL_MS,
+  COLAB_KEEPALIVE_PYTHON,
+  COLAB_SILENT_TIMEOUT_MS,
   ColabMcpClient,
   ColabMcpError,
+  evaluateColabSilentWatchdog,
   isAiStudioOrPrivateUrl,
   isReusableDeadlineOrTransientError,
   parseColabGpuInspectOutput,
@@ -321,6 +325,7 @@ interface GoogleColabRuntimeEntry {
   runtimeName: string;
   gpuName: string | null;
   sessionName?: string;
+  keepaliveSessionName?: string;
   runningJobId?: string;
   updatedAtMs: number;
 }
@@ -1573,6 +1578,10 @@ async function startServer() {
       broadcastSse(ownerId, 'job_updated', updated);
     };
 
+    let keepaliveTimer: NodeJS.Timeout | null = null;
+    let keepaliveStopped = false;
+    let keepaliveInFlight = false;
+
     try {
       const client = new ColabMcpClient({
         accessToken: googleToken,
@@ -1603,6 +1612,13 @@ async function startServer() {
         !cachedRt.runningJobId
           ? cachedRt.sessionName
           : '';
+      let keepaliveSessionName =
+        reused &&
+        cachedRt &&
+        cachedRt.runtimeName === runtime.name &&
+        cachedRt.keepaliveSessionName
+          ? cachedRt.keepaliveSessionName
+          : '';
       const reusingSession = Boolean(sessionName);
 
       updateJobState({
@@ -1625,9 +1641,53 @@ async function startServer() {
         runtimeName: runtime.name,
         gpuName: gpuLabel,
         sessionName,
+        keepaliveSessionName: keepaliveSessionName || undefined,
         runningJobId: jobId,
         updatedAtMs: Date.now(),
       });
+
+      let keepaliveClient: ColabMcpClient | null = null;
+      const sendColabKeepalive = async () => {
+        if (keepaliveStopped || keepaliveInFlight || !isJobStillActive()) return;
+        keepaliveInFlight = true;
+        try {
+          if (!keepaliveClient) {
+            keepaliveClient = new ColabMcpClient({
+              accessToken: googleToken,
+              projectId: GOOGLE_CLOUD_PROJECT_ID,
+            });
+            await keepaliveClient.initialize();
+          }
+          if (keepaliveStopped || !isJobStillActive()) return;
+          await keepaliveClient.getRuntime(runtime.name).catch(() => null);
+          if (!keepaliveSessionName) {
+            keepaliveSessionName = await keepaliveClient.createSession(runtime.name);
+            const curRt = googleColabRuntimes.get(ownerId);
+            if (curRt && curRt.runtimeName === runtime.name) {
+              googleColabRuntimes.set(ownerId, {
+                ...curRt,
+                keepaliveSessionName,
+                updatedAtMs: Date.now(),
+              });
+            }
+          }
+          await keepaliveClient.executeCode({
+            session: keepaliveSessionName,
+            code: COLAB_KEEPALIVE_PYTHON,
+            executionId: crypto.randomUUID(),
+          });
+        } catch (kaErr) {
+          const kaMsg = kaErr instanceof Error ? kaErr.message.toLowerCase() : '';
+          if (kaMsg.includes('not_found') || kaMsg.includes('404') || kaMsg.includes('session')) {
+            keepaliveSessionName = '';
+          }
+        } finally {
+          keepaliveInFlight = false;
+        }
+      };
+      keepaliveTimer = setInterval(() => {
+        void sendColabKeepalive();
+      }, COLAB_KEEPALIVE_INTERVAL_MS);
 
       const latestJob = isJobStillActive();
       if (!latestJob) return;
@@ -1682,6 +1742,7 @@ async function startServer() {
               runtimeName: runtime.name,
               gpuName: gpuLabel,
               sessionName,
+              keepaliveSessionName: keepaliveSessionName || undefined,
               runningJobId: jobId,
               updatedAtMs: Date.now(),
             });
@@ -1698,11 +1759,12 @@ async function startServer() {
           ) {
             updateJobState({
               logMessage:
-                'Conexão de controle com o Colab oscilou; mantendo acompanhamento ao vivo pelo progresso da GPU...',
+                'Conexão de controle com o Colab oscilou; mantendo sessão aquecida e acompanhamento ao vivo pelo progresso da GPU...',
               logLevel: 'info',
             });
 
             let lastRuntimeCheckMs = 0;
+            let keepaliveNoticeSent = false;
             while (true) {
               await new Promise((r) => setTimeout(r, 3000));
               const watched = jobs.find((j) => j.id === jobId);
@@ -1732,7 +1794,13 @@ async function startServer() {
                 lastRuntimeCheckMs = Date.now();
                 try {
                   const rtInfo = await client.getRuntime(runtime.name);
-                  if (!rtInfo || rtInfo.state === 'ERROR' || rtInfo.state === 'DELETING') {
+                  const decision = !rtInfo
+                    ? 'runtime_dead'
+                    : evaluateColabSilentWatchdog({
+                        silentMs,
+                        runtimeState: rtInfo.state,
+                      });
+                  if (decision === 'runtime_dead') {
                     await new Promise((r) => setTimeout(r, 2500));
                     const recheck = jobs.find((j) => j.id === jobId);
                     if (
@@ -1755,13 +1823,21 @@ async function startServer() {
                     completedViaMonitor = true;
                     break;
                   }
+                  if (!keepaliveNoticeSent && silentMs > 90_000) {
+                    keepaliveNoticeSent = true;
+                    updateJobState({
+                      logMessage:
+                        'Runtime do Colab segue ativo; mantendo sessão aquecida enquanto a GPU conclui o processamento...',
+                      logLevel: 'info',
+                    });
+                  }
                 } catch {
                   // Ignore transient MCP polling error while checking runtime health
                 }
               }
 
-              if (silentMs > 300_000) {
-                throw new Error('O Google Colab ficou sem responder por mais de 5 minutos.');
+              if (evaluateColabSilentWatchdog({ silentMs, timeoutMs: COLAB_SILENT_TIMEOUT_MS }) === 'silent_timeout') {
+                throw new Error('O Google Colab ficou sem responder por mais de 10 minutos.');
               }
             }
 
@@ -1836,6 +1912,11 @@ async function startServer() {
         logLevel: 'error',
       });
     } finally {
+      keepaliveStopped = true;
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
       const prevEntry = googleColabRuntimes.get(ownerId);
       if (prevEntry && prevEntry.runningJobId === jobId) {
         googleColabRuntimes.set(ownerId, {

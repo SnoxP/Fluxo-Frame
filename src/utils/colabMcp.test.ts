@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  COLAB_KEEPALIVE_INTERVAL_MS,
+  COLAB_KEEPALIVE_PYTHON,
+  COLAB_SILENT_TIMEOUT_MS,
   ColabMcpClient,
   buildColabSiteUrl,
+  evaluateColabSilentWatchdog,
   isAiStudioOrPrivateUrl,
   isReusableDeadlineOrTransientError,
   normalizeRuntimeSpecs,
@@ -292,5 +296,17 @@ test('transient stream termination detection, monitor recovery predicate, and Po
     translateColabErrorToPortuguese('terminated'),
     /conexão de monitoramento com o Google Colab caiu/i
   );
+});
+
+test('keepalive constants and evaluateColabSilentWatchdog enforce 10-minute silent threshold and dead-runtime detection', () => {
+  assert.ok(COLAB_KEEPALIVE_INTERVAL_MS >= 30_000 && COLAB_KEEPALIVE_INTERVAL_MS <= 90_000);
+  assert.equal(COLAB_SILENT_TIMEOUT_MS, 600_000);
+  assert.match(COLAB_KEEPALIVE_PYTHON, /ff_keepalive/);
+
+  assert.equal(evaluateColabSilentWatchdog({ silentMs: 320_000, runtimeState: 'RUNNING' }), 'ok');
+  assert.equal(evaluateColabSilentWatchdog({ silentMs: 605_000, runtimeState: 'RUNNING' }), 'silent_timeout');
+  assert.equal(evaluateColabSilentWatchdog({ silentMs: 45_000, runtimeState: 'ERROR' }), 'runtime_dead');
+  assert.equal(evaluateColabSilentWatchdog({ silentMs: 45_000, runtimeState: 'DELETING' }), 'runtime_dead');
+  assert.equal(evaluateColabSilentWatchdog({ silentMs: 45_000, runtimeState: 'TERMINATED' }), 'runtime_dead');
 });
 

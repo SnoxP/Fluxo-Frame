@@ -92,6 +92,28 @@ export function isReusableDeadlineOrTransientError(message: string): boolean {
   );
 }
 
+export const COLAB_KEEPALIVE_INTERVAL_MS = 65_000;
+export const COLAB_SILENT_TIMEOUT_MS = 600_000;
+export const COLAB_KEEPALIVE_PYTHON = 'import time; print("ff_keepalive", int(time.time()))';
+
+export type ColabMonitorDecision = 'ok' | 'runtime_dead' | 'silent_timeout';
+
+export function evaluateColabSilentWatchdog(params: {
+  silentMs: number;
+  runtimeState?: string | null;
+  timeoutMs?: number;
+}): ColabMonitorDecision {
+  const stateUpper = (params.runtimeState || '').toUpperCase();
+  if (stateUpper === 'ERROR' || stateUpper === 'DELETING' || stateUpper === 'TERMINATED') {
+    return 'runtime_dead';
+  }
+  const threshold = params.timeoutMs ?? COLAB_SILENT_TIMEOUT_MS;
+  if (params.silentMs > threshold) {
+    return 'silent_timeout';
+  }
+  return 'ok';
+}
+
 export function shouldMonitorActiveColabAfterError(params: {
   errorMessage: string;
   execStartedAtMs: number;

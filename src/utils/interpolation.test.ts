@@ -709,9 +709,14 @@ test('Colab snippets enable GPU turbo pipeline (FP16 Tensor Cores, TF32, NVENC p
     assert.match(py, /"h264_nvenc", "-preset", "p1", "-bf", "0"/);
     assert.match(py, /"libx264", "-preset", "ultrafast", "-tune", "zerolatency"/);
     assert.match(py, /self\._proc\.wait\(timeout=180\)/);
+    assert.match(py, /class _BoundedMemoryQueue\(_ORIG_QUEUE\):/);
+    assert.match(py, /if isinstance\(maxsize, int\) and maxsize >= 100:\s+maxsize = 24/);
+    assert.match(py, /queue\.Queue = _BoundedMemoryQueue/);
     assert.match(py, /line_q = queue\.Queue\(maxsize=256\)/);
     assert.match(py, /\(now_loop - last_activity_ts\) > 180\.0/);
     assert.match(py, /\(now_loop - last_hb_ts\) >= 20\.0/);
+    assert.match(py, /heartbeat_only=True/);
+    assert.match(py, /proc\.wait\(timeout=30\)/);
     assert.match(py, /sys\.executable, "_fluxo_rife_runner\.py"/);
     assert.match(py, /_http_session = requests\.Session\(\)/);
     assert.match(py, /_gpu_stats_cache/);
@@ -722,23 +727,32 @@ test('Colab snippets enable GPU turbo pipeline (FP16 Tensor Cores, TF32, NVENC p
     assert.match(py, /ThreadPoolExecutor\(max_workers=gpu_workers\)/);
     assert.match(py, /Modo Turbo ativado:/);
   }
+  assert.match(singlePy, /def _heartbeat_loop\(\):/);
+  assert.match(workerPy, /def _heartbeat_loop_w\(\):/);
 });
 
-test('Generated Colab Python scripts and embedded runner parse cleanly and compute_gpu_workers scales by VRAM, CPU cores, and resolution', () => {
+test('Generated Colab Python scripts and embedded runner parse cleanly and enforce RAM queue clamp + GPU worker scaling', () => {
   const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
   if (pyCheck.status !== 0) return;
 
   const singlePy = buildColabSnippet({ ...sampleJob, chunkDurationSec: 0 }, 'https://fluxo-frame.onrender.com');
   const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_ast');
   const astScript = [
-    'import ast, json, re, sys',
+    'import ast, json, queue, re, sys',
     'data = json.load(sys.stdin)',
     'for key in ("single", "worker"):',
     '    src = data[key]',
     '    tree = ast.parse(src)',
     '    m = re.search(r\'runner_code = """(.*?)"""\', src, re.S)',
     '    assert m, f"runner_code missing in {key}"',
-    '    ast.parse(m.group(1))',
+    '    runner_src = m.group(1)',
+    '    runner_tree = ast.parse(runner_src)',
+    '    q_cls = next(n for n in runner_tree.body if isinstance(n, ast.ClassDef) and n.name == "_BoundedMemoryQueue")',
+    '    q_ns = {"_ORIG_QUEUE": queue.Queue}',
+    '    exec(compile(ast.Module(body=[q_cls], type_ignores=[]), "<q_test>", "exec"), q_ns)',
+    '    BoundedQ = q_ns["_BoundedMemoryQueue"]',
+    '    assert BoundedQ(500).maxsize == 24',
+    '    assert BoundedQ(16).maxsize == 16',
     '    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compute_gpu_workers")',
     '    ns = {"os": __import__("os")}',
     '    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<test>", "exec"), ns)',
@@ -759,4 +773,5 @@ test('Generated Colab Python scripts and embedded runner parse cleanly and compu
   });
   assert.equal(res.status, 0, res.stderr || res.stdout || 'python3 validation failed');
 });
+
 
