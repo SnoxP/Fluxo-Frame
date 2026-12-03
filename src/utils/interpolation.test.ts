@@ -685,7 +685,7 @@ test('isAutoVideoTitleForFile and isGenericOrAutoVideoTitle track auto titles wi
   assert.equal(isGenericOrAutoVideoTitle('Minha Edição Final', 'cena_anime.mp4', 60), false);
 });
 
-test('Colab snippets enable GPU turbo pipeline (FP16 Tensor Cores, TF32, NVENC pipe, parallel workers, auto-chunking, cached telemetry)', () => {
+test('Colab snippets enable GPU turbo pipeline (FP16 Tensor Cores, TF32, NVENC pipe, deadlock-safe writer, heartbeat watchdog)', () => {
   const wholeJob: VideoJob = {
     ...sampleJob,
     chunkDurationSec: 0,
@@ -705,21 +705,26 @@ test('Colab snippets enable GPU turbo pipeline (FP16 Tensor Cores, TF32, NVENC p
     assert.match(py, /torch\.backends\.cudnn\.benchmark = True/);
     assert.match(py, /allow_tf32 = True/);
     assert.match(py, /class _FastPipeVideoWriter:/);
-    assert.match(py, /"h264_nvenc", "-preset", "p1"/);
-    assert.match(py, /"libx264", "-preset", "ultrafast"/);
+    assert.match(py, /tempfile\.TemporaryFile\(mode="w\+b"\)/);
+    assert.match(py, /"h264_nvenc", "-preset", "p1", "-bf", "0"/);
+    assert.match(py, /"libx264", "-preset", "ultrafast", "-tune", "zerolatency"/);
+    assert.match(py, /self\._proc\.wait\(timeout=180\)/);
+    assert.match(py, /line_q = queue\.Queue\(maxsize=256\)/);
+    assert.match(py, /\(now_loop - last_activity_ts\) > 180\.0/);
+    assert.match(py, /\(now_loop - last_hb_ts\) >= 20\.0/);
     assert.match(py, /sys\.executable, "_fluxo_rife_runner\.py"/);
     assert.match(py, /_http_session = requests\.Session\(\)/);
     assert.match(py, /_gpu_stats_cache/);
     assert.match(py, /_last_http_report_ts/);
     assert.match(py, /"-c:v", "h264_nvenc", "-preset", "p2"/);
     assert.match(py, /"-threads", "0"/);
-    assert.match(py, /effective_chunk_sec = max\(3, int\(math\.ceil\(norm_dur \/ 4\)\)\)/);
+    assert.match(py, /can_parallel_gpu/);
     assert.match(py, /ThreadPoolExecutor\(max_workers=gpu_workers\)/);
     assert.match(py, /Modo Turbo ativado:/);
   }
 });
 
-test('Generated Colab Python scripts and embedded runner parse cleanly and compute_gpu_workers scales by VRAM and resolution', () => {
+test('Generated Colab Python scripts and embedded runner parse cleanly and compute_gpu_workers scales by VRAM, CPU cores, and resolution', () => {
   const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
   if (pyCheck.status !== 0) return;
 
@@ -735,15 +740,17 @@ test('Generated Colab Python scripts and embedded runner parse cleanly and compu
     '    assert m, f"runner_code missing in {key}"',
     '    ast.parse(m.group(1))',
     '    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compute_gpu_workers")',
-    '    ns = {}',
+    '    ns = {"os": __import__("os")}',
     '    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<test>", "exec"), ns)',
     '    fn = ns["compute_gpu_workers"]',
-    '    assert fn(False, 15360, 1920, 1080, 4) == 1',
-    '    assert fn(True, 15360, 1920, 1080, 1) == 1',
-    '    assert fn(True, 15360, 3840, 2160, 4) == 1',
-    '    assert fn(True, 15360, 1920, 1080, 4) == 2',
-    '    assert fn(True, 22528, 1920, 1080, 4) == 3',
-    '    assert fn(True, 8192, 1920, 1080, 4) == 1',
+    '    assert fn(False, 15360, 1920, 1080, 4, 4) == 1',
+    '    assert fn(True, 15360, 1920, 1080, 1, 4) == 1',
+    '    assert fn(True, 15360, 3840, 2160, 4, 4) == 1',
+    '    assert fn(True, 15360, 1920, 1080, 4, 2) == 1',
+    '    assert fn(True, 15360, 1920, 1080, 4, 4) == 2',
+    '    assert fn(True, 22528, 1920, 1080, 4, 2) == 2',
+    '    assert fn(True, 22528, 1920, 1080, 4, 4) == 3',
+    '    assert fn(True, 8192, 1920, 1080, 4, 4) == 1',
   ].join('\n');
 
   const res = spawnSync('python3', ['-c', astScript], {

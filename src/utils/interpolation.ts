@@ -920,7 +920,7 @@ os.replace(local_name, RAW_INPUT)`;
 # FluxoFrame Worker — Google Colab GPU Runner (Processamento em Partes)
 # Tarefa: ${job.title} (${job.sourceFps} fps -> ${job.targetFps} fps · ${job.multiplier}x)
 # ==============================================================================
-import concurrent.futures, glob, importlib.util, json, math, os, re, shutil, subprocess, sys, threading, time, zipfile, requests
+import concurrent.futures, glob, importlib.util, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, requests
 try:
     from IPython.display import clear_output
 except Exception:
@@ -1201,21 +1201,22 @@ def detect_rife_fp16_flag():
         pass
     return ""
 
-def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts):
+def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts, cpu_cores=None):
     if not cuda_ok or total_parts < 2:
         return 1
+    cores = int(cpu_cores if cpu_cores is not None else (os.cpu_count() or 2))
     pixels = max(1, int(width) * int(height))
     if pixels >= int(3840 * 2160 * 0.85):
         return 1
     if vram_total_mb >= 20000 and pixels <= 2200000:
-        return min(3, total_parts)
-    if vram_total_mb >= 11000 and pixels <= 2500000:
+        return min(3, total_parts) if cores >= 4 else min(2, total_parts)
+    if vram_total_mb >= 11000 and cores >= 4 and pixels <= 2500000:
         return min(2, total_parts)
     return 1
 
 def ensure_rife_turbo_runner():
     runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
-    runner_code = """import os, runpy, subprocess, sys
+    runner_code = """import os, runpy, subprocess, sys, tempfile
 import numpy as np
 import torch
 
@@ -1243,51 +1244,81 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             self.h = int(frame_size[1])
             self._fallback = None
             self._proc = None
+            self._stderr_file = None
+            self._error = None
             self._closed = False
             if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
                 self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
-            enc_args = (
-                ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"]
-                if use_nvenc
-                else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"]
-            )
-            cmd = [
-                "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
-                "-f", "rawvideo", "-vcodec", "rawvideo",
-                "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
-                "-r", f"{self.fps:.6f}", "-i", "pipe:0",
-            ] + enc_args + [self.filename]
-            try:
-                self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            except Exception:
-                self._proc = None
+            enc_candidates = []
+            if use_nvenc:
+                enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
+            enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
+            for enc_args in enc_candidates:
+                err_fh = None
+                proc = None
+                try:
+                    err_fh = tempfile.TemporaryFile(mode="w+b")
+                    cmd = [
+                        "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                        "-f", "rawvideo", "-vcodec", "rawvideo",
+                        "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
+                        "-r", f"{self.fps:.6f}", "-i", "pipe:0",
+                    ] + enc_args + [self.filename]
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_fh)
+                    if proc.poll() is None:
+                        self._proc = proc
+                        self._stderr_file = err_fh
+                        break
+                    err_fh.close()
+                except Exception:
+                    if err_fh is not None:
+                        try:
+                            err_fh.close()
+                        except Exception:
+                            pass
+                    if proc is not None:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            if self._proc is None:
                 self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+
+        def _read_stderr_tail(self):
+            if self._stderr_file is None:
+                return ""
+            try:
+                self._stderr_file.seek(0)
+                return self._stderr_file.read().decode("utf-8", errors="ignore")[-300:]
+            except Exception:
+                return ""
 
         def isOpened(self):
             if self._fallback is not None:
                 return self._fallback.isOpened()
-            return self._proc is not None and self._proc.poll() is None
+            return self._proc is not None and self._proc.poll() is None and self._error is None
 
         def write(self, frame):
             if self._fallback is not None:
                 return self._fallback.write(frame)
-            if self._proc is None or self._proc.stdin is None:
+            if self._error is not None or self._proc is None or self._proc.stdin is None:
+                return
+            if self._proc.poll() is not None:
+                self._error = self._read_stderr_tail() or f"exit code {self._proc.returncode}"
                 return
             if not frame.flags["C_CONTIGUOUS"]:
                 frame = np.ascontiguousarray(frame)
             try:
                 buf = frame.data if frame.dtype == np.uint8 else frame.astype(np.uint8, copy=False).data
                 self._proc.stdin.write(buf)
-            except BrokenPipeError:
-                err = ""
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self._error = self._read_stderr_tail() or str(exc)
                 try:
-                    if self._proc.stderr:
-                        err = self._proc.stderr.read().decode("utf-8", errors="ignore")[-300:]
+                    self._proc.stdin.close()
                 except Exception:
                     pass
-                raise RuntimeError(f"FFmpeg pipe writer falhou ({err})")
 
         def release(self):
             if self._closed:
@@ -1296,17 +1327,39 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             if self._fallback is not None:
                 self._fallback.release()
                 return
+            err_txt = self._error or ""
             if self._proc is not None:
                 try:
-                    if self._proc.stdin:
+                    if self._proc.stdin and not self._proc.stdin.closed:
                         self._proc.stdin.flush()
                         self._proc.stdin.close()
                 except Exception:
                     pass
-                _, stderr_bytes = self._proc.communicate()
-                if self._proc.returncode != 0:
-                    err_txt = (stderr_bytes or b"").decode("utf-8", errors="ignore")[-300:]
-                    raise RuntimeError(f"FFmpeg pipe writer encerrou com erro: {err_txt}")
+                try:
+                    self._proc.wait(timeout=180)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self._proc.kill()
+                        self._proc.wait(timeout=10)
+                    except Exception:
+                        pass
+                    err_txt = err_txt or "timeout ao finalizar codificação"
+                tail = self._read_stderr_tail()
+                if self._stderr_file is not None:
+                    try:
+                        self._stderr_file.close()
+                    except Exception:
+                        pass
+                    self._stderr_file = None
+                if self._proc.returncode != 0 or err_txt:
+                    detail = (err_txt or tail or f"exit code {self._proc.returncode}").strip()
+                    raise RuntimeError(f"FFmpeg pipe writer encerrou com erro: {detail}")
+            elif self._stderr_file is not None:
+                try:
+                    self._stderr_file.close()
+                except Exception:
+                    pass
+                self._stderr_file = None
 
     cv2.VideoWriter = _FastPipeVideoWriter
 
@@ -1683,16 +1736,16 @@ try:
         UHD_FLAG = detect_uhd_flag()
         report("extracting_frames", 21, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Vídeo 4K detectado ({meta['width']}x{meta['height']}) — ativando {UHD_FLAG} automaticamente para proteger a VRAM.", source_fps=detected_fps, force_ui=True)
 
+    cpu_cores_count = os.cpu_count() or 2
+    can_parallel_gpu = torch_cuda_ok and (vram_total_mb >= 20000 or (vram_total_mb >= 11000 and cpu_cores_count >= 4))
     effective_chunk_sec = CHUNK_SECONDS
     if (
         effective_chunk_sec <= 0
-        and torch_cuda_ok
-        and vram_total_mb >= 11000
         and (meta["width"] * meta["height"]) < int(3840 * 2160 * 0.85)
         and est_norm_frames >= 90
-        and norm_dur >= 3.0
+        and ((can_parallel_gpu and norm_dur >= 3.0) or norm_dur >= 90.0)
     ):
-        effective_chunk_sec = max(3, int(math.ceil(norm_dur / 4)))
+        effective_chunk_sec = max(10, int(math.ceil(norm_dur / 4))) if can_parallel_gpu else 45
 
     shutil.rmtree("parts_in", ignore_errors=True)
     shutil.rmtree("parts_out", ignore_errors=True)
@@ -1841,8 +1894,51 @@ try:
                 sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
 
             proc = subprocess.Popen(cmd, cwd="Practical-RIFE", env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            line_q = queue.Queue(maxsize=256)
+            def _drain_stdout(p_out, q_out):
+                try:
+                    for raw_ln in p_out:
+                        q_out.put(raw_ln)
+                except Exception:
+                    pass
+                finally:
+                    q_out.put(None)
+            threading.Thread(target=_drain_stdout, args=(proc.stdout, line_q), daemon=True).start()
+
             tail_lines = []
-            for line in proc.stdout:
+            last_activity_ts = time.time()
+            last_hb_ts = time.time()
+            stalled = False
+            while True:
+                try:
+                    line = line_q.get(timeout=2.0)
+                except queue.Empty:
+                    now_loop = time.time()
+                    if proc.poll() is not None:
+                        break
+                    if (now_loop - last_activity_ts) > 180.0:
+                        stalled = True
+                        tail_lines.append("pipe writer watchdog: processo sem progresso por 180s")
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        break
+                    if (now_loop - last_hb_ts) >= 20.0:
+                        last_hb_ts = now_loop
+                        with part_progress_lock:
+                            total_done_in = sum(part_done_in)
+                            overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
+                        cur_out = min(total_out_frames, total_done_in * (2 ** EXP_FACTOR))
+                        elapsed = max(0.1, now_loop - start_ts)
+                        fps_now = cur_out / elapsed
+                        eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
+                        pct = 28 + overall_frac * 56
+                        report("interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
+                    continue
+                if line is None:
+                    break
+                last_activity_ts = time.time()
                 tail_lines.append(line.rstrip())
                 if len(tail_lines) > 25:
                     tail_lines.pop(0)
@@ -1859,10 +1955,11 @@ try:
                     fps_now = cur_out / elapsed
                     eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
                     pct = 28 + overall_frac * 56
+                    last_hb_ts = time.time()
                     report("interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
             proc.wait()
 
-            out_ok = proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
+            out_ok = (not stalled) and proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
             if out_ok:
                 with part_progress_lock:
                     part_done_in[idx - 1] = part_in_frames
@@ -1875,8 +1972,9 @@ try:
                     local_uhd = detect_uhd_flag()
                     report("interpolating", 28, sum(part_done_in) * (2 ** EXP_FACTOR), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                     continue
-                if "pipe writer" in lower_tail and not disable_pipe:
+                if ("pipe writer" in lower_tail or stalled) and not disable_pipe:
                     disable_pipe = True
+                    report("interpolating", 28, sum(part_done_in) * (2 ** EXP_FACTOR), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Parte {idx}/{total_parts}: alternando gravador para modo compatível...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                     continue
                 if local_fp16:
                     local_fp16 = ""
@@ -2065,7 +2163,7 @@ export function buildColabWorkerSnippet(
   return `# ==============================================================================
 # FluxoFrame Worker Contínuo — Inicia 1x no Google Colab e faz o resto pelo site
 # ==============================================================================
-import concurrent.futures, glob, importlib.util, json, math, os, re, shutil, subprocess, sys, threading, time, zipfile, requests
+import concurrent.futures, glob, importlib.util, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, requests
 try:
     from IPython.display import clear_output
 except Exception:
@@ -2219,21 +2317,22 @@ def detect_rife_fp16_flag():
         pass
     return ""
 
-def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts):
+def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts, cpu_cores=None):
     if not cuda_ok or total_parts < 2:
         return 1
+    cores = int(cpu_cores if cpu_cores is not None else (os.cpu_count() or 2))
     pixels = max(1, int(width) * int(height))
     if pixels >= int(3840 * 2160 * 0.85):
         return 1
     if vram_total_mb >= 20000 and pixels <= 2200000:
-        return min(3, total_parts)
-    if vram_total_mb >= 11000 and pixels <= 2500000:
+        return min(3, total_parts) if cores >= 4 else min(2, total_parts)
+    if vram_total_mb >= 11000 and cores >= 4 and pixels <= 2500000:
         return min(2, total_parts)
     return 1
 
 def ensure_rife_turbo_runner():
     runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
-    runner_code = """import os, runpy, subprocess, sys
+    runner_code = """import os, runpy, subprocess, sys, tempfile
 import numpy as np
 import torch
 
@@ -2261,51 +2360,81 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             self.h = int(frame_size[1])
             self._fallback = None
             self._proc = None
+            self._stderr_file = None
+            self._error = None
             self._closed = False
             if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
                 self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
-            enc_args = (
-                ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"]
-                if use_nvenc
-                else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"]
-            )
-            cmd = [
-                "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
-                "-f", "rawvideo", "-vcodec", "rawvideo",
-                "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
-                "-r", f"{self.fps:.6f}", "-i", "pipe:0",
-            ] + enc_args + [self.filename]
-            try:
-                self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            except Exception:
-                self._proc = None
+            enc_candidates = []
+            if use_nvenc:
+                enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
+            enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
+            for enc_args in enc_candidates:
+                err_fh = None
+                proc = None
+                try:
+                    err_fh = tempfile.TemporaryFile(mode="w+b")
+                    cmd = [
+                        "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                        "-f", "rawvideo", "-vcodec", "rawvideo",
+                        "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
+                        "-r", f"{self.fps:.6f}", "-i", "pipe:0",
+                    ] + enc_args + [self.filename]
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_fh)
+                    if proc.poll() is None:
+                        self._proc = proc
+                        self._stderr_file = err_fh
+                        break
+                    err_fh.close()
+                except Exception:
+                    if err_fh is not None:
+                        try:
+                            err_fh.close()
+                        except Exception:
+                            pass
+                    if proc is not None:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            if self._proc is None:
                 self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+
+        def _read_stderr_tail(self):
+            if self._stderr_file is None:
+                return ""
+            try:
+                self._stderr_file.seek(0)
+                return self._stderr_file.read().decode("utf-8", errors="ignore")[-300:]
+            except Exception:
+                return ""
 
         def isOpened(self):
             if self._fallback is not None:
                 return self._fallback.isOpened()
-            return self._proc is not None and self._proc.poll() is None
+            return self._proc is not None and self._proc.poll() is None and self._error is None
 
         def write(self, frame):
             if self._fallback is not None:
                 return self._fallback.write(frame)
-            if self._proc is None or self._proc.stdin is None:
+            if self._error is not None or self._proc is None or self._proc.stdin is None:
+                return
+            if self._proc.poll() is not None:
+                self._error = self._read_stderr_tail() or f"exit code {self._proc.returncode}"
                 return
             if not frame.flags["C_CONTIGUOUS"]:
                 frame = np.ascontiguousarray(frame)
             try:
                 buf = frame.data if frame.dtype == np.uint8 else frame.astype(np.uint8, copy=False).data
                 self._proc.stdin.write(buf)
-            except BrokenPipeError:
-                err = ""
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                self._error = self._read_stderr_tail() or str(exc)
                 try:
-                    if self._proc.stderr:
-                        err = self._proc.stderr.read().decode("utf-8", errors="ignore")[-300:]
+                    self._proc.stdin.close()
                 except Exception:
                     pass
-                raise RuntimeError(f"FFmpeg pipe writer falhou ({err})")
 
         def release(self):
             if self._closed:
@@ -2314,17 +2443,39 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             if self._fallback is not None:
                 self._fallback.release()
                 return
+            err_txt = self._error or ""
             if self._proc is not None:
                 try:
-                    if self._proc.stdin:
+                    if self._proc.stdin and not self._proc.stdin.closed:
                         self._proc.stdin.flush()
                         self._proc.stdin.close()
                 except Exception:
                     pass
-                _, stderr_bytes = self._proc.communicate()
-                if self._proc.returncode != 0:
-                    err_txt = (stderr_bytes or b"").decode("utf-8", errors="ignore")[-300:]
-                    raise RuntimeError(f"FFmpeg pipe writer encerrou com erro: {err_txt}")
+                try:
+                    self._proc.wait(timeout=180)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self._proc.kill()
+                        self._proc.wait(timeout=10)
+                    except Exception:
+                        pass
+                    err_txt = err_txt or "timeout ao finalizar codificação"
+                tail = self._read_stderr_tail()
+                if self._stderr_file is not None:
+                    try:
+                        self._stderr_file.close()
+                    except Exception:
+                        pass
+                    self._stderr_file = None
+                if self._proc.returncode != 0 or err_txt:
+                    detail = (err_txt or tail or f"exit code {self._proc.returncode}").strip()
+                    raise RuntimeError(f"FFmpeg pipe writer encerrou com erro: {detail}")
+            elif self._stderr_file is not None:
+                try:
+                    self._stderr_file.close()
+                except Exception:
+                    pass
+                self._stderr_file = None
 
     cv2.VideoWriter = _FastPipeVideoWriter
 
@@ -2818,16 +2969,16 @@ def process_job(job, api_base=API_BASE):
             uhd_flag = detect_uhd_flag()
             report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 20, 0, total_out_est, log=f"[{video_title} · {orig_name}] Vídeo 4K detectado ({meta['width']}x{meta['height']}) — ativando {uhd_flag} automaticamente.", source_fps=detected_fps, force_ui=True)
 
+        cpu_cores_count = os.cpu_count() or 2
+        can_parallel_gpu = torch_cuda_ok and (vram_total_mb >= 20000 or (vram_total_mb >= 11000 and cpu_cores_count >= 4))
         effective_chunk_sec = chunk_sec
         if (
             effective_chunk_sec <= 0
-            and torch_cuda_ok
-            and vram_total_mb >= 11000
             and (meta["width"] * meta["height"]) < int(3840 * 2160 * 0.85)
             and est_norm_frames >= 90
-            and norm_dur >= 3.0
+            and ((can_parallel_gpu and norm_dur >= 3.0) or norm_dur >= 90.0)
         ):
-            effective_chunk_sec = max(3, int(math.ceil(norm_dur / 4)))
+            effective_chunk_sec = max(10, int(math.ceil(norm_dur / 4))) if can_parallel_gpu else 45
 
         shutil.rmtree("parts_in", ignore_errors=True)
         shutil.rmtree("parts_out", ignore_errors=True)
@@ -2976,8 +3127,51 @@ def process_job(job, api_base=API_BASE):
                     sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
 
                 proc = subprocess.Popen(cmd, cwd="Practical-RIFE", env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                line_q = queue.Queue(maxsize=256)
+                def _drain_stdout_w(p_out, q_out):
+                    try:
+                        for raw_ln in p_out:
+                            q_out.put(raw_ln)
+                    except Exception:
+                        pass
+                    finally:
+                        q_out.put(None)
+                threading.Thread(target=_drain_stdout_w, args=(proc.stdout, line_q), daemon=True).start()
+
                 tail_lines = []
-                for line in proc.stdout:
+                last_activity_ts = time.time()
+                last_hb_ts = time.time()
+                stalled = False
+                while True:
+                    try:
+                        line = line_q.get(timeout=2.0)
+                    except queue.Empty:
+                        now_loop = time.time()
+                        if proc.poll() is not None:
+                            break
+                        if (now_loop - last_activity_ts) > 180.0:
+                            stalled = True
+                            tail_lines.append("pipe writer watchdog: processo sem progresso por 180s")
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                            break
+                        if (now_loop - last_hb_ts) >= 20.0:
+                            last_hb_ts = now_loop
+                            with part_progress_lock:
+                                total_done_in = sum(part_done_in)
+                                overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
+                            cur_out = min(total_out_frames, total_done_in * (2 ** exp))
+                            elapsed = max(0.1, now_loop - start_ts)
+                            fps_now = cur_out / elapsed
+                            eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
+                            pct = 28 + overall_frac * 56
+                            report(api_base, job_id, token, video_title, orig_name, "interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
+                        continue
+                    if line is None:
+                        break
+                    last_activity_ts = time.time()
                     tail_lines.append(line.rstrip())
                     if len(tail_lines) > 25:
                         tail_lines.pop(0)
@@ -2994,10 +3188,11 @@ def process_job(job, api_base=API_BASE):
                         fps_now = cur_out / elapsed
                         eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
                         pct = 28 + overall_frac * 56
+                        last_hb_ts = time.time()
                         report(api_base, job_id, token, video_title, orig_name, "interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
                 proc.wait()
 
-                out_ok = proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
+                out_ok = (not stalled) and proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
                 if out_ok:
                     with part_progress_lock:
                         part_done_in[idx - 1] = part_in_frames
@@ -3010,8 +3205,9 @@ def process_job(job, api_base=API_BASE):
                         local_uhd = detect_uhd_flag()
                         report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, sum(part_done_in) * (2 ** exp), total_out_frames, log=f"[{video_title} · {orig_name}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                         continue
-                    if "pipe writer" in lower_tail and not disable_pipe:
+                    if ("pipe writer" in lower_tail or stalled) and not disable_pipe:
                         disable_pipe = True
+                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, sum(part_done_in) * (2 ** exp), total_out_frames, log=f"[{video_title} · {orig_name}] Parte {idx}/{total_parts}: alternando gravador para modo compatível...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                         continue
                     if local_fp16:
                         local_fp16 = ""
