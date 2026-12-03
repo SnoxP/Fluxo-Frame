@@ -10,6 +10,7 @@ import {
   parseColabGpuInspectOutput,
   parseMcpRpcResponse,
   selectGpuSpecs,
+  shouldMonitorActiveColabAfterError,
   translateColabErrorToPortuguese,
 } from './colabMcp.ts';
 
@@ -233,5 +234,63 @@ test('parseColabGpuInspectOutput parses nvidia-smi telemetry JSON and handles fa
   assert.equal(fallback.gpuName, 'T4');
   assert.equal(fallback.vramTotalMb, null);
   assert.equal(fallback.colabSiteUrl, 'https://colab.research.google.com/');
+});
+
+test('transient stream termination detection, monitor recovery predicate, and Portuguese error translation', () => {
+  for (const msg of [
+    'terminated',
+    'TypeError: terminated',
+    'fetch failed',
+    'read ECONNRESET',
+    'other side closed',
+    'HTTP 502 Bad Gateway',
+  ]) {
+    assert.equal(isReusableDeadlineOrTransientError(msg), true, `expected transient for: ${msg}`);
+  }
+
+  assert.equal(
+    shouldMonitorActiveColabAfterError({
+      errorMessage: 'terminated',
+      execStartedAtMs: 1_000,
+      lastWebhookAtMs: 250_000,
+      currentStage: 'interpolating',
+    }),
+    true
+  );
+
+  assert.equal(
+    shouldMonitorActiveColabAfterError({
+      errorMessage: 'DEADLINE_EXCEEDED',
+      execStartedAtMs: 10_000,
+      lastWebhookAtMs: 0,
+      currentStage: 'downloading_source',
+    }),
+    true
+  );
+
+  assert.equal(
+    shouldMonitorActiveColabAfterError({
+      errorMessage: 'terminated',
+      execStartedAtMs: 10_000,
+      lastWebhookAtMs: 0,
+      currentStage: 'connecting_gpu',
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldMonitorActiveColabAfterError({
+      errorMessage: 'HTTP 401 UNAUTHENTICATED',
+      execStartedAtMs: 1_000,
+      lastWebhookAtMs: 250_000,
+      currentStage: 'interpolating',
+    }),
+    false
+  );
+
+  assert.match(
+    translateColabErrorToPortuguese('terminated'),
+    /conexão de monitoramento com o Google Colab caiu/i
+  );
 });
 

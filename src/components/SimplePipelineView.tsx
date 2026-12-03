@@ -40,18 +40,22 @@ import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
+  buildOutputFileNameWithFps,
+  buildVideoTitleWithFps,
   calculateChunkPlan,
   calculateInterpolationSteps,
+  calculateTargetSpecs,
   computeVideoSyncAction,
   describeFormatConversion,
   formatBytes,
   formatDuration,
   formatEta,
   getDefaultCodecForFileName,
-  getOutputExtensionForCodec,
   getQualityAssuranceRecommendation,
   getStageLabel,
   inspectVideoFile,
+  isAutoVideoTitleForFile,
+  isGenericOrAutoVideoTitle,
   isGifFileName,
 } from '../utils/interpolation';
 
@@ -87,24 +91,6 @@ function formatVideoClock(sec: number): string {
   const mins = Math.floor(sec / 60);
   const rem = sec % 60;
   return `${mins}:${rem < 10 ? '0' : ''}${rem.toFixed(1)}`;
-}
-
-function isGenericTitle(title: string, currentFileName: string): boolean {
-  const t = title.trim().toLowerCase();
-  const baseFile = currentFileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().toLowerCase();
-  return (
-    !t ||
-    t === 'meu video' ||
-    t === 'meu vídeo' ||
-    t === 'meu_video' ||
-    t === 'novo vídeo' ||
-    t === 'novo video' ||
-    t === 'nova interpolação' ||
-    t === 'nova interpolacao' ||
-    t === 'video_entrada' ||
-    t === 'sem título' ||
-    (baseFile.length > 0 && t === baseFile)
-  );
 }
 
 const ENGINE_LABELS: Record<InterpolationEngine, string> = {
@@ -497,7 +483,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   );
   const driveDownloadName =
     job.resultFileName ||
-    `${job.fileName.replace(/\.[^.]+$/, '')}_${job.targetFps}fps.${getOutputExtensionForCodec(job.codec)}`;
+    buildOutputFileNameWithFps(job.fileName, job.targetFps, job.codec);
   const sourceIsGif = isGifFileName(job.fileName);
   const resultIsGif = job.codec === 'gif';
   const canCompareVideos = Boolean(
@@ -546,10 +532,28 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         durationSec: job.durationSec,
       });
 
-      const cleanBaseTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      const matchedCodec = getDefaultCodecForFileName(file.name);
+      const effectiveSourceFps = info.sourceFps ?? job.sourceFps;
+      const effectiveSpecs = calculateTargetSpecs({
+        sourceFps: effectiveSourceFps,
+        multiplier: job.multiplier,
+        durationSec: info.durationSec,
+        width: info.width,
+        height: info.height,
+        engine: job.engine,
+        codec: matchedCodec,
+        crf: job.crf,
+      });
+
       const currentTitle = titleDraft.trim() || job.title;
-      const shouldUpdateTitle = isGenericTitle(currentTitle, job.fileName) && cleanBaseTitle.length > 0;
-      const nextTitle = shouldUpdateTitle ? cleanBaseTitle : currentTitle;
+      const shouldUpdateTitle = isGenericOrAutoVideoTitle(currentTitle, job.fileName, job.targetFps);
+      const nextTitle = shouldUpdateTitle
+        ? buildVideoTitleWithFps(file.name, effectiveSpecs.targetFps)
+        : currentTitle;
+
+      if (shouldUpdateTitle) {
+        setTitleDraft(nextTitle);
+      }
 
       if (info.sourceFps !== null) {
         setFpsInspectNote(
@@ -561,8 +565,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         setFpsInspectNote('FPS e quadros exatos serão conferidos automaticamente via ffprobe no Colab.');
       }
 
-      const matchedCodec = getDefaultCodecForFileName(file.name);
-
       if (isDraft && onCreateAndUpload) {
         await onCreateAndUpload(
           {
@@ -572,7 +574,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             width: info.width,
             height: info.height,
             durationSec: info.durationSec,
-            sourceFps: info.sourceFps ?? job.sourceFps,
+            sourceFps: effectiveSourceFps,
             multiplier: job.multiplier,
             engine: job.engine,
             uhdMode: job.uhdMode || info.width >= 3840 || info.height >= 2160,
@@ -588,7 +590,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         );
       } else {
         await onSaveConfig(job.id, {
-          ...(shouldUpdateTitle ? { title: cleanBaseTitle } : {}),
+          ...(shouldUpdateTitle ? { title: nextTitle } : {}),
           fileName: file.name,
           fileSizeBytes: file.size,
           width: info.width,
@@ -614,7 +616,29 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
   const handleMultiplierChange = async (mult: 2 | 4 | 8) => {
     if (job.status === 'running' || job.multiplier === mult) return;
-    await onSaveConfig(job.id, { multiplier: mult });
+    const currentTitle = titleDraft.trim() || job.title;
+    const shouldSyncAutoTitle =
+      !isDraft && isAutoVideoTitleForFile(currentTitle, job.fileName, job.targetFps);
+    const nextTargetFps = calculateTargetSpecs({
+      sourceFps: job.sourceFps,
+      multiplier: mult,
+      durationSec: job.durationSec,
+      width: job.width,
+      height: job.height,
+      engine: job.engine,
+      codec: job.codec,
+      crf: job.crf,
+    }).targetFps;
+    const nextTitle = shouldSyncAutoTitle
+      ? buildVideoTitleWithFps(job.fileName, nextTargetFps)
+      : undefined;
+    if (nextTitle) {
+      setTitleDraft(nextTitle);
+    }
+    await onSaveConfig(job.id, {
+      multiplier: mult,
+      ...(nextTitle ? { title: nextTitle } : {}),
+    });
   };
 
   const handleStartColab = async () => {

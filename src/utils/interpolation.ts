@@ -255,6 +255,106 @@ export function getCodecLabel(codec: OutputCodec): string {
   return labels[codec];
 }
 
+export function cleanVideoTitleBase(fileName: string): string {
+  const rawNoExt = fileName
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!rawNoExt) return '';
+  const stripped = rawNoExt.replace(/\s+\d+(?:[.,]\d+)?\s*fps$/i, '').trim();
+  return stripped || rawNoExt;
+}
+
+export function formatFpsLabelValue(targetFps: number): string {
+  const safe = Number.isFinite(targetFps) && targetFps > 0 ? Math.round(targetFps * 100) / 100 : 60;
+  return Number.isInteger(safe) ? String(safe) : String(Number(safe.toFixed(2)));
+}
+
+export function buildVideoTitleWithFps(
+  fileName: string,
+  targetFps: number,
+  fallbackBase = 'Vídeo'
+): string {
+  const base = cleanVideoTitleBase(fileName) || fallbackBase;
+  return `${base} ${formatFpsLabelValue(targetFps)}fps`;
+}
+
+export function buildOutputFileNameWithFps(
+  fileName: string,
+  targetFps: number,
+  codec: OutputCodec
+): string {
+  const rawBase = fileName.replace(/\.[^.]+$/, '').replace(/["\r\n]/g, '').trim() || 'video';
+  const stripped = rawBase.replace(/[_-\s]+\d+(?:[.,]\d+)?\s*fps$/i, '').trim();
+  const safeBase = stripped || rawBase;
+  const ext = codec === 'gif' ? 'gif' : codec === 'mov' || codec === 'prores' ? 'mov' : 'mp4';
+  return `${safeBase}_${formatFpsLabelValue(targetFps)}fps.${ext}`;
+}
+
+export function isGenericPlaceholderTitle(title: string): boolean {
+  const t = title.trim().toLowerCase();
+  return (
+    !t ||
+    t === 'meu video' ||
+    t === 'meu vídeo' ||
+    t === 'meu_video' ||
+    t === 'novo vídeo' ||
+    t === 'novo video' ||
+    t === 'nova interpolação' ||
+    t === 'nova interpolacao' ||
+    t === 'video_entrada' ||
+    t === 'sem título' ||
+    t === 'vídeo salvo' ||
+    t === 'video salvo'
+  );
+}
+
+export function isAutoVideoTitleForFile(
+  title: string,
+  currentFileName: string,
+  currentTargetFps?: number
+): boolean {
+  const t = title.trim().toLowerCase();
+  if (!t || !currentFileName.trim()) return false;
+  const rawBase = currentFileName
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const cleanBase = cleanVideoTitleBase(currentFileName).toLowerCase();
+  if ((rawBase && t === rawBase) || (cleanBase && t === cleanBase)) {
+    return true;
+  }
+  if (
+    typeof currentTargetFps === 'number' &&
+    Number.isFinite(currentTargetFps) &&
+    currentTargetFps > 0 &&
+    t === buildVideoTitleWithFps(currentFileName, currentTargetFps).toLowerCase()
+  ) {
+    return true;
+  }
+  if (cleanBase && t.startsWith(`${cleanBase} `)) {
+    const rest = t.slice(cleanBase.length).trim();
+    if (/^\d+(?:[.,]\d+)?\s*fps$/i.test(rest)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isGenericOrAutoVideoTitle(
+  title: string,
+  currentFileName: string,
+  currentTargetFps?: number
+): boolean {
+  return (
+    isGenericPlaceholderTitle(title) ||
+    isAutoVideoTitleForFile(title, currentFileName, currentTargetFps)
+  );
+}
+
 export const ENGINE_DESCRIPTIONS: Record<InterpolationEngine, string> = {
   'rife-v4.25':
     'Mais rápido e nítido. Recomendado para gameplays, câmeras e vídeos no geral.',
@@ -852,10 +952,14 @@ TARGET_CRF = ${targetCrf}
 OUTPUT_VIDEO = f"output_interpolated.{OUTPUT_EXT}"
 _last_ui_draw = 0.0
 _last_progress_log_ts = 0.0
+_last_http_report_ts = 0.0
 _last_sent_log_line = ""
 _colab_log_history = []
 _cached_colab_drive_token = None
 _report_lock = threading.Lock()
+_http_session = requests.Session()
+_gpu_stats_cache = {"ts": 0.0, "val": ("GPU", 0, 0)}
+_nvenc_ok_cache = None
 
 def has_module(mod_name):
     try:
@@ -1048,6 +1152,171 @@ def has_nvidia_gpu():
     except Exception:
         return False
 
+def has_nvenc_encoder():
+    global _nvenc_ok_cache
+    if _nvenc_ok_cache is not None:
+        return _nvenc_ok_cache
+    if not has_nvidia_gpu():
+        _nvenc_ok_cache = False
+        return False
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=black:s=128x128:d=0.05",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-"
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        _nvenc_ok_cache = res.returncode == 0
+    except Exception:
+        _nvenc_ok_cache = False
+    return _nvenc_ok_cache
+
+def probe_torch_cuda():
+    try:
+        out = subprocess.check_output(
+            [
+                sys.executable, "-c",
+                "import json, torch; ok = bool(torch.cuda.is_available()); print(json.dumps({'cuda': ok, 'name': torch.cuda.get_device_name(0) if ok else None, 'torch': getattr(torch, '__version__', '?'), 'cuda_ver': getattr(torch.version, 'cuda', None)}))"
+            ],
+            text=True,
+            timeout=20,
+        ).strip()
+        return json.loads(out)
+    except Exception as exc:
+        return {"cuda": False, "name": None, "torch": "?", "cuda_ver": None, "error": str(exc)}
+
+def detect_rife_fp16_flag():
+    try:
+        inf_path = os.path.join("Practical-RIFE", "inference_video.py")
+        if os.path.exists(inf_path):
+            with open(inf_path, "r", encoding="utf-8", errors="ignore") as fh:
+                if "--fp16" in fh.read():
+                    return "--fp16"
+    except Exception:
+        pass
+    return ""
+
+def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts):
+    if not cuda_ok or total_parts < 2:
+        return 1
+    pixels = max(1, int(width) * int(height))
+    if pixels >= int(3840 * 2160 * 0.85):
+        return 1
+    if vram_total_mb >= 20000 and pixels <= 2200000:
+        return min(3, total_parts)
+    if vram_total_mb >= 11000 and pixels <= 2500000:
+        return min(2, total_parts)
+    return 1
+
+def ensure_rife_turbo_runner():
+    runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
+    runner_code = """import os, runpy, subprocess, sys
+import numpy as np
+import torch
+
+if torch.cuda.is_available():
+    torch.backends.cudnn.enabled = True
+    torch.backends.cudnn.benchmark = True
+    if hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends.cudnn, "allow_tf32"):
+        torch.backends.cudnn.allow_tf32 = True
+    if hasattr(torch, "set_float32_matmul_precision"):
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+
+if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
+    import cv2
+    _ORIG_WRITER = cv2.VideoWriter
+    class _FastPipeVideoWriter:
+        def __init__(self, filename, fourcc, fps, frame_size, *args, **kwargs):
+            self.filename = filename
+            self.fps = float(fps) if fps and float(fps) > 0 else 60.0
+            self.w = int(frame_size[0])
+            self.h = int(frame_size[1])
+            self._fallback = None
+            self._proc = None
+            self._closed = False
+            if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
+                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+                return
+            use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
+            enc_args = (
+                ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"]
+                if use_nvenc
+                else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"]
+            )
+            cmd = [
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                "-f", "rawvideo", "-vcodec", "rawvideo",
+                "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
+                "-r", f"{self.fps:.6f}", "-i", "pipe:0",
+            ] + enc_args + [self.filename]
+            try:
+                self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except Exception:
+                self._proc = None
+                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+
+        def isOpened(self):
+            if self._fallback is not None:
+                return self._fallback.isOpened()
+            return self._proc is not None and self._proc.poll() is None
+
+        def write(self, frame):
+            if self._fallback is not None:
+                return self._fallback.write(frame)
+            if self._proc is None or self._proc.stdin is None:
+                return
+            if not frame.flags["C_CONTIGUOUS"]:
+                frame = np.ascontiguousarray(frame)
+            try:
+                buf = frame.data if frame.dtype == np.uint8 else frame.astype(np.uint8, copy=False).data
+                self._proc.stdin.write(buf)
+            except BrokenPipeError:
+                err = ""
+                try:
+                    if self._proc.stderr:
+                        err = self._proc.stderr.read().decode("utf-8", errors="ignore")[-300:]
+                except Exception:
+                    pass
+                raise RuntimeError(f"FFmpeg pipe writer falhou ({err})")
+
+        def release(self):
+            if self._closed:
+                return
+            self._closed = True
+            if self._fallback is not None:
+                self._fallback.release()
+                return
+            if self._proc is not None:
+                try:
+                    if self._proc.stdin:
+                        self._proc.stdin.flush()
+                        self._proc.stdin.close()
+                except Exception:
+                    pass
+                _, stderr_bytes = self._proc.communicate()
+                if self._proc.returncode != 0:
+                    err_txt = (stderr_bytes or b"").decode("utf-8", errors="ignore")[-300:]
+                    raise RuntimeError(f"FFmpeg pipe writer encerrou com erro: {err_txt}")
+
+    cv2.VideoWriter = _FastPipeVideoWriter
+
+sys.argv = ["inference_video.py"] + sys.argv[1:]
+runpy.run_path("inference_video.py", run_name="__main__")
+"""
+    with open(runner_path, "w", encoding="utf-8") as rf:
+        rf.write(runner_code)
+    return runner_path
+
 def detect_uhd_flag():
     try:
         inf_path = os.path.join("Practical-RIFE", "inference_video.py")
@@ -1065,15 +1334,22 @@ def detect_uhd_flag():
     return "--UHD"
 
 def get_gpu_stats():
+    now = time.time()
+    if _gpu_stats_cache["ts"] > 0 and (now - _gpu_stats_cache["ts"]) < 2.0:
+        return _gpu_stats_cache["val"]
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            text=True
+            text=True,
+            timeout=5
         ).strip().splitlines()[0]
         name, used, total = [p.strip() for p in out.split(",")]
-        return name, int(used), int(total)
+        val = (name, int(used), int(total))
     except Exception:
-        return "CPU Fallback (Ative GPU em Ambiente de Execução)", 0, 0
+        val = ("CPU Fallback (Ative GPU em Ambiente de Execução)", 0, 0)
+    _gpu_stats_cache["ts"] = now
+    _gpu_stats_cache["val"] = val
+    return val
 
 def parse_rate(rate_str):
     if not rate_str:
@@ -1230,16 +1506,16 @@ def build_final_video_candidates(codec, crf, target_fps=60):
         fps_prefix = "fps=50," if float(target_fps) > 50 else ""
         return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
     if codec == "prores":
-        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2"])]
+        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
     candidates = []
     if codec == "hevc":
-        if has_nvidia_gpu():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        if has_nvenc_encoder():
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
         return candidates
-    if has_nvidia_gpu():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p"]))
+    if has_nvenc_encoder():
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p"]))
     return candidates
 
 def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
@@ -1267,12 +1543,13 @@ def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_n
         for ln in _colab_log_history[-14:]:
             print(f"  {ln}")
     print("=" * 72)
+    sys.stdout.flush()
 
 class JobCanceledError(Exception):
     pass
 
 def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
-    global _last_progress_log_ts, _last_sent_log_line
+    global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
         "connecting_gpu": "Conectando GPU",
@@ -1291,6 +1568,7 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
     vram_txt = f"{vram_used}/{vram_total} MB" if vram_total > 0 else "N/A"
     now_ts = time.time()
     effective_log = log
+    should_post_http = True
     with _report_lock:
         if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
             effective_log = f"[{JOB_TITLE} · {ORIG_FILENAME}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
@@ -1303,10 +1581,16 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
                 del _colab_log_history[:-120]
         else:
             effective_log = None
+        if status == "running" and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
+            should_post_http = False
+        else:
+            _last_http_report_ts = now_ts
         render_colab_ui(
             stage_label, pct, current_frame, total_frames, proc_fps, eta,
             gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(effective_log)
         )
+    if not should_post_http:
+        return
     payload = {
         "token": JOB_TOKEN,
         "status": status,
@@ -1335,7 +1619,7 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
     req_timeout = 20 if status in ("completed", "error") else 10
     for attempt_idx in range(max_attempts):
         try:
-            r = requests.post(f"{API_BASE}/api/jobs/{JOB_ID}/progress", json=payload, timeout=req_timeout)
+            r = _http_session.post(f"{API_BASE}/api/jobs/{JOB_ID}/progress", json=payload, timeout=req_timeout)
             r.raise_for_status()
             try:
                 if status == "running" and r.json().get("canceled"):
@@ -1371,6 +1655,20 @@ try:
     if UHD_ENABLED:
         UHD_FLAG = detect_uhd_flag()
 
+    cuda_info = probe_torch_cuda()
+    torch_cuda_ok = bool(cuda_info.get("cuda"))
+    nvenc_ok = has_nvenc_encoder()
+    fp16_flag = detect_rife_fp16_flag() if torch_cuda_ok else ""
+    ensure_rife_turbo_runner()
+    _, _, vram_total_mb = get_gpu_stats()
+
+    if has_nvidia_gpu() and not torch_cuda_ok:
+        report(
+            "installing_rife", 19,
+            log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso: GPU detectada, mas PyTorch CUDA respondeu False ({cuda_info.get('error') or cuda_info.get('torch')}).",
+            level="warn", force_ui=True
+        )
+
     meta = probe_media(RAW_INPUT)
     r_fps_safe = None if (ORIG_EXT == ".gif" and not meta["avg_fps"] and meta["r_fps"] and meta["r_fps"] >= 99.0) else meta["r_fps"]
     base_fps = meta["avg_fps"] or r_fps_safe or float(FALLBACK_FPS)
@@ -1384,6 +1682,17 @@ try:
     if not UHD_FLAG and (meta["width"] * meta["height"] >= int(3840 * 2160 * 0.85)):
         UHD_FLAG = detect_uhd_flag()
         report("extracting_frames", 21, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Vídeo 4K detectado ({meta['width']}x{meta['height']}) — ativando {UHD_FLAG} automaticamente para proteger a VRAM.", source_fps=detected_fps, force_ui=True)
+
+    effective_chunk_sec = CHUNK_SECONDS
+    if (
+        effective_chunk_sec <= 0
+        and torch_cuda_ok
+        and vram_total_mb >= 11000
+        and (meta["width"] * meta["height"]) < int(3840 * 2160 * 0.85)
+        and est_norm_frames >= 90
+        and norm_dur >= 3.0
+    ):
+        effective_chunk_sec = max(3, int(math.ceil(norm_dur / 4)))
 
     shutil.rmtree("parts_in", ignore_errors=True)
     shutil.rmtree("parts_out", ignore_errors=True)
@@ -1402,11 +1711,11 @@ try:
 
     if fast_copy_ok:
         report("extracting_frames", 23, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Segmentando {ORIG_EXT.upper()} sem recodificar ({meta['width']}x{meta['height']} @ {detected_fps} fps)...", source_fps=detected_fps, force_ui=True)
-        if CHUNK_SECONDS > 0:
+        if effective_chunk_sec > 0:
             run_ffmpeg([
                 "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0",
                 "-c:v", "copy", "-an", "-f", "segment",
-                "-segment_time", str(CHUNK_SECONDS), "-reset_timestamps", "1",
+                "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1",
                 "parts_in/part_%04d.mp4"
             ], "segmentar MP4")
         else:
@@ -1417,7 +1726,7 @@ try:
     else:
         report("extracting_frames", 22, 0, est_norm_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando {ORIG_EXT.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
         gop = max(2, int(round(base_fps * 2)))
-        norm_tail = ["-f", "segment", "-segment_time", str(CHUNK_SECONDS), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if CHUNK_SECONDS > 0 else ["parts_in/part_0000.mp4"]
+        norm_tail = ["-f", "segment", "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if effective_chunk_sec > 0 else ["parts_in/part_0000.mp4"]
         norm_base = [
             "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0", "-an",
             "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
@@ -1433,9 +1742,9 @@ try:
             report("extracting_frames", pct_now, shown_frames, est_norm_frames, eff_fps, eta_n, source_fps=detected_fps)
 
         norm_done = False
-        if has_nvidia_gpu():
+        if nvenc_ok:
             nvenc_cmd = norm_base + [
-                "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "14", "-b:v", "0",
+                "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "14", "-b:v", "0",
                 "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop)
             ] + norm_tail
             try:
@@ -1447,7 +1756,7 @@ try:
                 report("extracting_frames", 22, 0, est_norm_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
         if not norm_done:
             cpu_cmd = norm_base + [
-                "-c:v", "libx264", "-preset", "superfast", "-crf", "12",
+                "-c:v", "libx264", "-preset", "superfast", "-crf", "12", "-threads", "0",
                 "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0"
             ] + norm_tail
             run_ffmpeg_with_progress(cpu_cmd, "normalizar e segmentar vídeo", norm_dur, _on_norm_progress)
@@ -1479,75 +1788,109 @@ try:
     total_in_frames = sum(part_frame_counts)
     total_out_frames = total_in_frames * (2 ** EXP_FACTOR)
     total_parts = max(1, len(parts))
-    frames_done_before = 0
+    gpu_workers = compute_gpu_workers(torch_cuda_ok, vram_total_mb, meta["width"], meta["height"], total_parts)
+    part_done_in = [0] * total_parts
+    part_progress_lock = threading.Lock()
     start_ts = time.time()
+    abs_model_dir = os.path.abspath(train_log_dir)
 
-    for idx, part_path in enumerate(parts, start=1):
+    turbo_tags = [
+        f"PyTorch CUDA ({cuda_info.get('name') or 'GPU'})" if torch_cuda_ok else "CPU",
+        "FP16 Tensor Cores" if fp16_flag else "FP32",
+        "NVENC Pipe" if nvenc_ok else "x264 Pipe",
+        f"{gpu_workers} worker(s) em paralelo",
+    ]
+    report(
+        "interpolating", 28, 0, total_out_frames,
+        log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Modo Turbo ativado: {' · '.join(turbo_tags)} ({total_parts} parte(s)).",
+        cur_part=1, tot_parts=total_parts, force_ui=True
+    )
+
+    def _run_part(idx, part_path):
         part_out = f"parts_out/interp_{idx:04d}.mp4"
         part_in_frames = part_frame_counts[idx - 1]
-        part_out_frames = part_in_frames * (2 ** EXP_FACTOR)
 
         if part_in_frames < 2:
             shutil.copy(part_path, part_out)
-            frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
-            continue
-
-        base_pct = 28 + ((idx - 1) / total_parts) * 56
-        report(
-            "interpolating", base_pct, frames_done_before, total_out_frames,
-            log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Interpolando parte {idx}/{total_parts} ({part_in_frames} -> {part_out_frames} quadros)...",
-            cur_part=idx, tot_parts=total_parts, force_ui=True
-        )
+            with part_progress_lock:
+                part_done_in[idx - 1] = part_in_frames
+            return
 
         abs_part_in = os.path.abspath(part_path)
         abs_part_out = os.path.abspath(part_out)
-        abs_model_dir = os.path.abspath(train_log_dir)
+        local_uhd = UHD_FLAG
+        local_fp16 = fp16_flag
+        disable_pipe = False
 
-        for attempt in range(2):
+        for attempt in range(3):
             cmd = [
-                "python3", "inference_video.py",
+                sys.executable, "_fluxo_rife_runner.py",
                 f"--exp={EXP_FACTOR}",
                 f"--model={abs_model_dir}",
                 f"--video={abs_part_in}",
                 f"--output={abs_part_out}",
             ]
-            if UHD_FLAG:
-                cmd.append(UHD_FLAG)
+            if local_fp16:
+                cmd.append(local_fp16)
+            if local_uhd:
+                cmd.append(local_uhd)
 
-            proc = subprocess.Popen(cmd, cwd="Practical-RIFE", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            sub_env = os.environ.copy()
+            sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
+            if disable_pipe:
+                sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
+
+            proc = subprocess.Popen(cmd, cwd="Practical-RIFE", env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
             tail_lines = []
             for line in proc.stdout:
                 tail_lines.append(line.rstrip())
-                if len(tail_lines) > 20:
+                if len(tail_lines) > 25:
                     tail_lines.pop(0)
                 m = re.search(r"(\\d+)/(\\d+)", line)
                 if m:
                     done_in = int(m.group(1))
                     tot_in = max(1, int(m.group(2)))
-                    cur_out = min(total_out_frames, frames_done_before + done_in * (2 ** EXP_FACTOR))
+                    with part_progress_lock:
+                        part_done_in[idx - 1] = min(part_in_frames, int(round((done_in / tot_in) * part_in_frames)))
+                        total_done_in = sum(part_done_in)
+                        overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
+                    cur_out = min(total_out_frames, total_done_in * (2 ** EXP_FACTOR))
                     elapsed = max(0.1, time.time() - start_ts)
                     fps_now = cur_out / elapsed
                     eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
-                    part_frac = (idx - 1 + (done_in / tot_in)) / total_parts
-                    pct = 28 + part_frac * 56
+                    pct = 28 + overall_frac * 56
                     report("interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
             proc.wait()
 
             out_ok = proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
             if out_ok:
-                break
+                with part_progress_lock:
+                    part_done_in[idx - 1] = part_in_frames
+                return
 
             joined_tail = "\\n".join(tail_lines)
-            if attempt == 0 and not UHD_FLAG and ("out of memory" in joined_tail.lower() or "cuda error" in joined_tail.lower()):
-                UHD_FLAG = detect_uhd_flag()
-                report("interpolating", base_pct, frames_done_before, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {UHD_FLAG}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
-                continue
+            lower_tail = joined_tail.lower()
+            if attempt < 2:
+                if not local_uhd and ("out of memory" in lower_tail or "cuda error" in lower_tail):
+                    local_uhd = detect_uhd_flag()
+                    report("interpolating", 28, sum(part_done_in) * (2 ** EXP_FACTOR), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                    continue
+                if "pipe writer" in lower_tail and not disable_pipe:
+                    disable_pipe = True
+                    continue
+                if local_fp16:
+                    local_fp16 = ""
+                    report("interpolating", 28, sum(part_done_in) * (2 ** EXP_FACTOR), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Parte {idx}/{total_parts}: alternando para FP32 padrão por compatibilidade...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                    continue
 
             print(joined_tail)
             err_detail = " | ".join([ln.strip() for ln in tail_lines if ln.strip()][-3:])[:260]
             raise RuntimeError(f"Falha ao interpolar parte {idx}/{total_parts}" + (f": {err_detail}" if err_detail else ""))
 
-        frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=gpu_workers) as gpu_pool:
+        futures = [gpu_pool.submit(_run_part, idx, part_path) for idx, part_path in enumerate(parts, start=1)]
+        for fut in futures:
+            fut.result()
 
     report("encoding_video", 86, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Unindo partes e codificando vídeo final...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
     interp_parts = [ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0]
@@ -1586,7 +1929,10 @@ try:
 
     file_size = os.path.getsize(OUTPUT_VIDEO)
     if SOURCE_DRIVE_FILE_ID:
-        drive_out_name = f"{os.path.splitext(ORIG_FILENAME)[0]}_{TARGET_FPS}fps.{OUTPUT_EXT}"
+        _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(ORIG_FILENAME)[0], flags=re.IGNORECASE).strip() or os.path.splitext(ORIG_FILENAME)[0]
+        _fps_val = round(detected_fps * (2 ** EXP_FACTOR), 2)
+        _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
+        drive_out_name = f"{_stem}_{_fps_lbl}fps.{OUTPUT_EXT}"
         report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Salvando vídeo interpolado direto no seu Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
         def _on_drive_up(frac):
             report("uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)
@@ -1719,7 +2065,7 @@ export function buildColabWorkerSnippet(
   return `# ==============================================================================
 # FluxoFrame Worker Contínuo — Inicia 1x no Google Colab e faz o resto pelo site
 # ==============================================================================
-import concurrent.futures, glob, importlib.util, json, math, os, re, shutil, subprocess, sys, time, zipfile, requests
+import concurrent.futures, glob, importlib.util, json, math, os, re, shutil, subprocess, sys, threading, time, zipfile, requests
 try:
     from IPython.display import clear_output
 except Exception:
@@ -1733,9 +2079,14 @@ WORKER_TOKEN = "${escapedToken}"
 UPLOAD_CHUNK_BYTES = ${UPLOAD_CHUNK_BYTES}
 _last_ui_draw = 0.0
 _last_progress_log_ts = 0.0
+_last_http_report_ts = 0.0
 _last_sent_log_line = ""
 _colab_log_history = []
 _cached_colab_drive_token = None
+_report_lock = threading.Lock()
+_http_session = requests.Session()
+_gpu_stats_cache = {"ts": 0.0, "val": ("GPU", 0, 0)}
+_nvenc_ok_cache = None
 
 def get_drive_token():
     global _cached_colab_drive_token
@@ -1755,7 +2106,7 @@ def download_drive_file(file_id, dest_path, drive_token):
     with requests.get(url, headers={"Authorization": f"Bearer {drive_token}"}, stream=True, timeout=180) as r:
         r.raise_for_status()
         with open(dest_path, "wb") as f:
-            for ch in r.iter_content(chunk_size=1024 * 1024):
+            for ch in r.iter_content(chunk_size=4 * 1024 * 1024):
                 if ch:
                     f.write(ch)
 
@@ -1819,6 +2170,171 @@ def has_nvidia_gpu():
     except Exception:
         return False
 
+def has_nvenc_encoder():
+    global _nvenc_ok_cache
+    if _nvenc_ok_cache is not None:
+        return _nvenc_ok_cache
+    if not has_nvidia_gpu():
+        _nvenc_ok_cache = False
+        return False
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=black:s=128x128:d=0.05",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-"
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        _nvenc_ok_cache = res.returncode == 0
+    except Exception:
+        _nvenc_ok_cache = False
+    return _nvenc_ok_cache
+
+def probe_torch_cuda():
+    try:
+        out = subprocess.check_output(
+            [
+                sys.executable, "-c",
+                "import json, torch; ok = bool(torch.cuda.is_available()); print(json.dumps({'cuda': ok, 'name': torch.cuda.get_device_name(0) if ok else None, 'torch': getattr(torch, '__version__', '?'), 'cuda_ver': getattr(torch.version, 'cuda', None)}))"
+            ],
+            text=True,
+            timeout=20,
+        ).strip()
+        return json.loads(out)
+    except Exception as exc:
+        return {"cuda": False, "name": None, "torch": "?", "cuda_ver": None, "error": str(exc)}
+
+def detect_rife_fp16_flag():
+    try:
+        inf_path = os.path.join("Practical-RIFE", "inference_video.py")
+        if os.path.exists(inf_path):
+            with open(inf_path, "r", encoding="utf-8", errors="ignore") as fh:
+                if "--fp16" in fh.read():
+                    return "--fp16"
+    except Exception:
+        pass
+    return ""
+
+def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts):
+    if not cuda_ok or total_parts < 2:
+        return 1
+    pixels = max(1, int(width) * int(height))
+    if pixels >= int(3840 * 2160 * 0.85):
+        return 1
+    if vram_total_mb >= 20000 and pixels <= 2200000:
+        return min(3, total_parts)
+    if vram_total_mb >= 11000 and pixels <= 2500000:
+        return min(2, total_parts)
+    return 1
+
+def ensure_rife_turbo_runner():
+    runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
+    runner_code = """import os, runpy, subprocess, sys
+import numpy as np
+import torch
+
+if torch.cuda.is_available():
+    torch.backends.cudnn.enabled = True
+    torch.backends.cudnn.benchmark = True
+    if hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends.cudnn, "allow_tf32"):
+        torch.backends.cudnn.allow_tf32 = True
+    if hasattr(torch, "set_float32_matmul_precision"):
+        try:
+            torch.set_float32_matmul_precision("high")
+        except Exception:
+            pass
+
+if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
+    import cv2
+    _ORIG_WRITER = cv2.VideoWriter
+    class _FastPipeVideoWriter:
+        def __init__(self, filename, fourcc, fps, frame_size, *args, **kwargs):
+            self.filename = filename
+            self.fps = float(fps) if fps and float(fps) > 0 else 60.0
+            self.w = int(frame_size[0])
+            self.h = int(frame_size[1])
+            self._fallback = None
+            self._proc = None
+            self._closed = False
+            if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
+                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+                return
+            use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
+            enc_args = (
+                ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"]
+                if use_nvenc
+                else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"]
+            )
+            cmd = [
+                "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+                "-f", "rawvideo", "-vcodec", "rawvideo",
+                "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
+                "-r", f"{self.fps:.6f}", "-i", "pipe:0",
+            ] + enc_args + [self.filename]
+            try:
+                self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except Exception:
+                self._proc = None
+                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+
+        def isOpened(self):
+            if self._fallback is not None:
+                return self._fallback.isOpened()
+            return self._proc is not None and self._proc.poll() is None
+
+        def write(self, frame):
+            if self._fallback is not None:
+                return self._fallback.write(frame)
+            if self._proc is None or self._proc.stdin is None:
+                return
+            if not frame.flags["C_CONTIGUOUS"]:
+                frame = np.ascontiguousarray(frame)
+            try:
+                buf = frame.data if frame.dtype == np.uint8 else frame.astype(np.uint8, copy=False).data
+                self._proc.stdin.write(buf)
+            except BrokenPipeError:
+                err = ""
+                try:
+                    if self._proc.stderr:
+                        err = self._proc.stderr.read().decode("utf-8", errors="ignore")[-300:]
+                except Exception:
+                    pass
+                raise RuntimeError(f"FFmpeg pipe writer falhou ({err})")
+
+        def release(self):
+            if self._closed:
+                return
+            self._closed = True
+            if self._fallback is not None:
+                self._fallback.release()
+                return
+            if self._proc is not None:
+                try:
+                    if self._proc.stdin:
+                        self._proc.stdin.flush()
+                        self._proc.stdin.close()
+                except Exception:
+                    pass
+                _, stderr_bytes = self._proc.communicate()
+                if self._proc.returncode != 0:
+                    err_txt = (stderr_bytes or b"").decode("utf-8", errors="ignore")[-300:]
+                    raise RuntimeError(f"FFmpeg pipe writer encerrou com erro: {err_txt}")
+
+    cv2.VideoWriter = _FastPipeVideoWriter
+
+sys.argv = ["inference_video.py"] + sys.argv[1:]
+runpy.run_path("inference_video.py", run_name="__main__")
+"""
+    with open(runner_path, "w", encoding="utf-8") as rf:
+        rf.write(runner_code)
+    return runner_path
+
 def detect_uhd_flag():
     try:
         inf_path = os.path.join("Practical-RIFE", "inference_video.py")
@@ -1836,15 +2352,22 @@ def detect_uhd_flag():
     return "--UHD"
 
 def get_gpu_stats():
+    now = time.time()
+    if _gpu_stats_cache["ts"] > 0 and (now - _gpu_stats_cache["ts"]) < 2.0:
+        return _gpu_stats_cache["val"]
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
-            text=True
+            text=True,
+            timeout=5
         ).strip().splitlines()[0]
         name, used, total = [p.strip() for p in out.split(",")]
-        return name, int(used), int(total)
+        val = (name, int(used), int(total))
     except Exception:
-        return "CPU Fallback (Ative T4 GPU no Colab)", 0, 0
+        val = ("CPU Fallback (Ative T4 GPU no Colab)", 0, 0)
+    _gpu_stats_cache["ts"] = now
+    _gpu_stats_cache["val"] = val
+    return val
 
 def parse_rate(rate_str):
     if not rate_str:
@@ -2001,16 +2524,16 @@ def build_final_video_candidates(codec, crf, target_fps=60):
         fps_prefix = "fps=50," if float(target_fps) > 50 else ""
         return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
     if codec == "prores":
-        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2"])]
+        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
     candidates = []
     if codec == "hevc":
-        if has_nvidia_gpu():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        if has_nvenc_encoder():
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
         return candidates
-    if has_nvidia_gpu():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-pix_fmt", "yuv420p"]))
+    if has_nvenc_encoder():
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p"]))
     return candidates
 
 def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
@@ -2038,6 +2561,7 @@ def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_fra
         for ln in _colab_log_history[-14:]:
             print(f"  {ln}")
     print("=" * 72)
+    sys.stdout.flush()
 
 print("1/3 Preparando Practical-RIFE, scikit-video e pesos do modelo em paralelo...")
 def _has_module_w(mod_name):
@@ -2134,7 +2658,7 @@ class JobCanceledError(Exception):
     pass
 
 def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_frame=0, total_frames=1, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False):
-    global _last_progress_log_ts, _last_sent_log_line
+    global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
         "downloading_source": "Baixando vídeo do site",
@@ -2151,21 +2675,29 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
     vram_txt = f"{vram_used}/{vram_total} MB" if vram_total > 0 else "N/A"
     now_ts = time.time()
     effective_log = log
-    if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
-        effective_log = f"[{video_title} · {orig_name}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
-        _last_progress_log_ts = now_ts
-    if effective_log and effective_log != _last_sent_log_line:
-        _last_sent_log_line = effective_log
-        stamp = time.strftime("%H:%M:%S")
-        _colab_log_history.append(f"{stamp} {effective_log}")
-        if len(_colab_log_history) > 120:
-            del _colab_log_history[:-120]
-    else:
-        effective_log = None
-    render_colab_ui(
-        video_title, orig_name, stage_label, pct, current_frame, total_frames, proc_fps, eta,
-        gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(effective_log)
-    )
+    should_post_http = True
+    with _report_lock:
+        if not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+            effective_log = f"[{video_title} · {orig_name}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
+            _last_progress_log_ts = now_ts
+        if effective_log and effective_log != _last_sent_log_line:
+            _last_sent_log_line = effective_log
+            stamp = time.strftime("%H:%M:%S")
+            _colab_log_history.append(f"{stamp} {effective_log}")
+            if len(_colab_log_history) > 120:
+                del _colab_log_history[:-120]
+        else:
+            effective_log = None
+        if status == "running" and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
+            should_post_http = False
+        else:
+            _last_http_report_ts = now_ts
+        render_colab_ui(
+            video_title, orig_name, stage_label, pct, current_frame, total_frames, proc_fps, eta,
+            gpu_name, vram_used, vram_total, cur_part, tot_parts, force=force_ui or bool(effective_log)
+        )
+    if not should_post_http:
+        return
     payload = {
         "token": token,
         "status": status,
@@ -2194,7 +2726,7 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
     req_timeout = 20 if status in ("completed", "error") else 10
     for attempt_idx in range(max_attempts):
         try:
-            r = requests.post(f"{api_base}/api/jobs/{job_id}/progress", json=payload, timeout=req_timeout)
+            r = _http_session.post(f"{api_base}/api/jobs/{job_id}/progress", json=payload, timeout=req_timeout)
             r.raise_for_status()
             try:
                 if status == "running" and r.json().get("canceled"):
@@ -2257,6 +2789,20 @@ def process_job(job, api_base=API_BASE):
                             if ch:
                                 f.write(ch)
 
+        cuda_info = probe_torch_cuda()
+        torch_cuda_ok = bool(cuda_info.get("cuda"))
+        nvenc_ok = has_nvenc_encoder()
+        fp16_flag = detect_rife_fp16_flag() if torch_cuda_ok else ""
+        ensure_rife_turbo_runner()
+        _, _, vram_total_mb = get_gpu_stats()
+
+        if has_nvidia_gpu() and not torch_cuda_ok:
+            report(
+                api_base, job_id, token, video_title, orig_name, "extracting_frames", 19, 0, total_out_est,
+                log=f"[{video_title} · {orig_name}] Aviso: GPU detectada, mas PyTorch CUDA respondeu False ({cuda_info.get('error') or cuda_info.get('torch')}).",
+                level="warn", force_ui=True
+            )
+
         meta = probe_media(raw_input)
         r_fps_safe = None if (orig_ext == ".gif" and not meta["avg_fps"] and meta["r_fps"] and meta["r_fps"] >= 99.0) else meta["r_fps"]
         base_fps = meta["avg_fps"] or r_fps_safe or fallback_fps
@@ -2271,6 +2817,17 @@ def process_job(job, api_base=API_BASE):
         if not uhd_flag and (meta["width"] * meta["height"] >= int(3840 * 2160 * 0.85)):
             uhd_flag = detect_uhd_flag()
             report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 20, 0, total_out_est, log=f"[{video_title} · {orig_name}] Vídeo 4K detectado ({meta['width']}x{meta['height']}) — ativando {uhd_flag} automaticamente.", source_fps=detected_fps, force_ui=True)
+
+        effective_chunk_sec = chunk_sec
+        if (
+            effective_chunk_sec <= 0
+            and torch_cuda_ok
+            and vram_total_mb >= 11000
+            and (meta["width"] * meta["height"]) < int(3840 * 2160 * 0.85)
+            and est_norm_frames >= 90
+            and norm_dur >= 3.0
+        ):
+            effective_chunk_sec = max(3, int(math.ceil(norm_dur / 4)))
 
         shutil.rmtree("parts_in", ignore_errors=True)
         shutil.rmtree("parts_out", ignore_errors=True)
@@ -2289,11 +2846,11 @@ def process_job(job, api_base=API_BASE):
 
         if fast_copy_ok:
             report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, total_out_est, log=f"[{video_title} · {orig_name}] Segmentando {orig_ext.upper()} sem recodificar ({meta['width']}x{meta['height']} @ {detected_fps} fps)...", source_fps=detected_fps, force_ui=True)
-            if chunk_sec > 0:
+            if effective_chunk_sec > 0:
                 run_ffmpeg([
                     "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0",
                     "-c:v", "copy", "-an", "-f", "segment",
-                    "-segment_time", str(chunk_sec), "-reset_timestamps", "1",
+                    "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1",
                     "parts_in/part_%04d.mp4"
                 ], "segmentar MP4")
             else:
@@ -2304,7 +2861,7 @@ def process_job(job, api_base=API_BASE):
         else:
             report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, est_norm_frames, log=f"[{video_title} · {orig_name}] Normalizando {orig_ext.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
             gop = max(2, int(round(base_fps * 2)))
-            norm_tail = ["-f", "segment", "-segment_time", str(chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if chunk_sec > 0 else ["parts_in/part_0000.mp4"]
+            norm_tail = ["-f", "segment", "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if effective_chunk_sec > 0 else ["parts_in/part_0000.mp4"]
             norm_base = [
                 "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0", "-an",
                 "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
@@ -2320,9 +2877,9 @@ def process_job(job, api_base=API_BASE):
                 report(api_base, job_id, token, video_title, orig_name, "extracting_frames", pct_now, shown_frames, est_norm_frames, eff_fps, eta_n, source_fps=detected_fps)
 
             norm_done = False
-            if has_nvidia_gpu():
+            if nvenc_ok:
                 nvenc_cmd = norm_base + [
-                    "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "14", "-b:v", "0",
+                    "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "14", "-b:v", "0",
                     "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop)
                 ] + norm_tail
                 try:
@@ -2334,7 +2891,7 @@ def process_job(job, api_base=API_BASE):
                     report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, est_norm_frames, log=f"[{video_title} · {orig_name}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
             if not norm_done:
                 cpu_cmd = norm_base + [
-                    "-c:v", "libx264", "-preset", "superfast", "-crf", "12",
+                    "-c:v", "libx264", "-preset", "superfast", "-crf", "12", "-threads", "0",
                     "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0"
                 ] + norm_tail
                 run_ffmpeg_with_progress(cpu_cmd, "normalizar e segmentar vídeo", norm_dur, _on_norm_progress)
@@ -2366,75 +2923,109 @@ def process_job(job, api_base=API_BASE):
         total_in_frames = sum(part_frame_counts)
         total_out_frames = total_in_frames * (2 ** exp)
         total_parts = max(1, len(parts))
-        frames_done_before = 0
+        gpu_workers = compute_gpu_workers(torch_cuda_ok, vram_total_mb, meta["width"], meta["height"], total_parts)
+        part_done_in = [0] * total_parts
+        part_progress_lock = threading.Lock()
         start_ts = time.time()
         abs_model_dir = os.path.abspath(train_log_dir)
 
-        for idx, part_path in enumerate(parts, start=1):
+        turbo_tags = [
+            f"PyTorch CUDA ({cuda_info.get('name') or 'GPU'})" if torch_cuda_ok else "CPU",
+            "FP16 Tensor Cores" if fp16_flag else "FP32",
+            "NVENC Pipe" if nvenc_ok else "x264 Pipe",
+            f"{gpu_workers} worker(s) em paralelo",
+        ]
+        report(
+            api_base, job_id, token, video_title, orig_name, "interpolating", 28, 0, total_out_frames,
+            log=f"[{video_title} · {orig_name}] Modo Turbo ativado: {' · '.join(turbo_tags)} ({total_parts} parte(s)).",
+            cur_part=1, tot_parts=total_parts, force_ui=True
+        )
+
+        def _run_part_w(idx, part_path):
             part_out = f"parts_out/interp_{idx:04d}.mp4"
             part_in_frames = part_frame_counts[idx - 1]
-            part_out_frames = part_in_frames * (2 ** exp)
 
             if part_in_frames < 2:
                 shutil.copy(part_path, part_out)
-                frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
-                continue
-
-            base_pct = 28 + ((idx - 1) / total_parts) * 56
-            report(
-                api_base, job_id, token, video_title, orig_name, "interpolating", base_pct, frames_done_before, total_out_frames,
-                log=f"[{video_title} · {orig_name}] Interpolando parte {idx}/{total_parts} ({part_in_frames} -> {part_out_frames} quadros)...",
-                cur_part=idx, tot_parts=total_parts, force_ui=True
-            )
+                with part_progress_lock:
+                    part_done_in[idx - 1] = part_in_frames
+                return
 
             abs_part_in = os.path.abspath(part_path)
             abs_part_out = os.path.abspath(part_out)
+            local_uhd = uhd_flag
+            local_fp16 = fp16_flag
+            disable_pipe = False
 
-            for attempt in range(2):
+            for attempt in range(3):
                 cmd = [
-                    "python3", "inference_video.py",
+                    sys.executable, "_fluxo_rife_runner.py",
                     f"--exp={exp}",
                     f"--model={abs_model_dir}",
                     f"--video={abs_part_in}",
                     f"--output={abs_part_out}",
                 ]
-                if uhd_flag:
-                    cmd.append(uhd_flag)
+                if local_fp16:
+                    cmd.append(local_fp16)
+                if local_uhd:
+                    cmd.append(local_uhd)
 
-                proc = subprocess.Popen(cmd, cwd="Practical-RIFE", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                sub_env = os.environ.copy()
+                sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
+                if disable_pipe:
+                    sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
+
+                proc = subprocess.Popen(cmd, cwd="Practical-RIFE", env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
                 tail_lines = []
                 for line in proc.stdout:
                     tail_lines.append(line.rstrip())
-                    if len(tail_lines) > 20:
+                    if len(tail_lines) > 25:
                         tail_lines.pop(0)
                     m = re.search(r"(\\d+)/(\\d+)", line)
                     if m:
                         done_in = int(m.group(1))
                         tot_in = max(1, int(m.group(2)))
-                        cur_out = min(total_out_frames, frames_done_before + done_in * (2 ** exp))
+                        with part_progress_lock:
+                            part_done_in[idx - 1] = min(part_in_frames, int(round((done_in / tot_in) * part_in_frames)))
+                            total_done_in = sum(part_done_in)
+                            overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
+                        cur_out = min(total_out_frames, total_done_in * (2 ** exp))
                         elapsed = max(0.1, time.time() - start_ts)
                         fps_now = cur_out / elapsed
                         eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
-                        part_frac = (idx - 1 + (done_in / tot_in)) / total_parts
-                        pct = 28 + part_frac * 56
+                        pct = 28 + overall_frac * 56
                         report(api_base, job_id, token, video_title, orig_name, "interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
                 proc.wait()
 
                 out_ok = proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
                 if out_ok:
-                    break
+                    with part_progress_lock:
+                        part_done_in[idx - 1] = part_in_frames
+                    return
 
                 joined_tail = "\\n".join(tail_lines)
-                if attempt == 0 and not uhd_flag and ("out of memory" in joined_tail.lower() or "cuda error" in joined_tail.lower()):
-                    uhd_flag = detect_uhd_flag()
-                    report(api_base, job_id, token, video_title, orig_name, "interpolating", base_pct, frames_done_before, total_out_frames, log=f"[{video_title} · {orig_name}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {uhd_flag}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
-                    continue
+                lower_tail = joined_tail.lower()
+                if attempt < 2:
+                    if not local_uhd and ("out of memory" in lower_tail or "cuda error" in lower_tail):
+                        local_uhd = detect_uhd_flag()
+                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, sum(part_done_in) * (2 ** exp), total_out_frames, log=f"[{video_title} · {orig_name}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                        continue
+                    if "pipe writer" in lower_tail and not disable_pipe:
+                        disable_pipe = True
+                        continue
+                    if local_fp16:
+                        local_fp16 = ""
+                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, sum(part_done_in) * (2 ** exp), total_out_frames, log=f"[{video_title} · {orig_name}] Parte {idx}/{total_parts}: alternando para FP32 padrão por compatibilidade...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                        continue
 
                 print(joined_tail)
                 err_detail = " | ".join([ln.strip() for ln in tail_lines if ln.strip()][-3:])[:260]
                 raise RuntimeError(f"Falha ao interpolar parte {idx}/{total_parts}" + (f": {err_detail}" if err_detail else ""))
 
-            frames_done_before = min(total_out_frames, frames_done_before + part_out_frames)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=gpu_workers) as gpu_pool:
+            futures = [gpu_pool.submit(_run_part_w, idx, part_path) for idx, part_path in enumerate(parts, start=1)]
+            for fut in futures:
+                fut.result()
 
         report(api_base, job_id, token, video_title, orig_name, "encoding_video", 86, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Unindo partes e codificando vídeo final...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
         interp_parts = [ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0]
@@ -2474,7 +3065,10 @@ def process_job(job, api_base=API_BASE):
 
         file_size = os.path.getsize(output_video)
         if source_drive_id:
-            drive_out_name = f"{os.path.splitext(orig_name)[0]}_{job.get('targetFps', 60)}fps.{output_ext}"
+            _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(orig_name)[0], flags=re.IGNORECASE).strip() or os.path.splitext(orig_name)[0]
+            _fps_val = round(float(job.get("targetFps") or (detected_fps * mult)), 2)
+            _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
+            drive_out_name = f"{_stem}_{_fps_lbl}fps.{output_ext}"
             report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Salvando vídeo interpolado direto no Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
             def _on_worker_drive_up(frac):
                 report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)

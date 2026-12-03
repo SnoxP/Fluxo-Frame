@@ -9,6 +9,7 @@ import type {
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
+  buildVideoTitleWithFps,
   calculateTargetSpecs,
   describeFormatConversion,
   formatBytes,
@@ -25,6 +26,7 @@ interface NewJobModalProps {
 
 export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreate }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastAutoTitleRef = useRef('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [title, setTitle] = useState('');
   const [fileName, setFileName] = useState('meu_video.mp4');
@@ -57,22 +59,51 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
     crf: 16,
   });
 
+  const syncAutoTitleForSpecs = (
+    targetFileName: string,
+    nextSourceFps: number,
+    nextMultiplier: 2 | 4 | 8,
+    nextDurationSec: number,
+    nextWidth: number,
+    nextHeight: number,
+    nextCodec: OutputCodec
+  ) => {
+    const nextTargetFps = calculateTargetSpecs({
+      sourceFps: nextSourceFps,
+      multiplier: nextMultiplier,
+      durationSec: nextDurationSec,
+      width: nextWidth,
+      height: nextHeight,
+      engine,
+      codec: nextCodec,
+      crf: 16,
+    }).targetFps;
+    const nextAuto = buildVideoTitleWithFps(targetFileName, nextTargetFps);
+    setTitle((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed || trimmed === lastAutoTitleRef.current) {
+        lastAutoTitleRef.current = nextAuto;
+        return nextAuto;
+      }
+      return prev;
+    });
+  };
+
   const handleFileChange = async (file: File | null) => {
     if (!file) return;
+    const nextCodec = getDefaultCodecForFileName(file.name);
     setSelectedFile(file);
     setFileName(file.name);
     setFileSizeBytes(file.size);
-    setCodec(getDefaultCodecForFileName(file.name));
-    if (!title.trim()) {
-      const cleanName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
-      setTitle(cleanName);
-    }
+    setCodec(nextCodec);
+    syncAutoTitleForSpecs(file.name, sourceFps, multiplier, durationSec, width, height, nextCodec);
     setError(null);
 
     const info = await inspectVideoFile(file, { width, height, durationSec });
     setWidth(info.width);
     setHeight(info.height);
     setDurationSec(info.durationSec);
+    const resolvedSourceFps = info.sourceFps ?? sourceFps;
     if (info.sourceFps !== null) {
       setSourceFps(info.sourceFps);
       setFpsDetectedReal(true);
@@ -80,6 +111,15 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
       setFpsDetectedReal(false);
     }
     setDetectedFrames(info.totalFrames);
+    syncAutoTitleForSpecs(
+      file.name,
+      resolvedSourceFps,
+      multiplier,
+      info.durationSec,
+      info.width,
+      info.height,
+      nextCodec
+    );
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -113,6 +153,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
         selectedFile
       );
       setSelectedFile(null);
+      lastAutoTitleRef.current = '';
       setTitle('');
       onClose();
     } catch (err) {
@@ -214,7 +255,20 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
                   <button
                     key={mult}
                     type="button"
-                    onClick={() => setMultiplier(mult)}
+                    onClick={() => {
+                      setMultiplier(mult);
+                      if (selectedFile) {
+                        syncAutoTitleForSpecs(
+                          selectedFile.name,
+                          sourceFps,
+                          mult,
+                          durationSec,
+                          width,
+                          height,
+                          codec
+                        );
+                      }
+                    }}
                     className={`rounded-lg py-1.5 text-xs font-semibold transition-all whitespace-nowrap ${
                       multiplier === mult
                         ? 'btn-cyan-glow text-white'
@@ -278,7 +332,21 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
                     min={1}
                     max={240}
                     value={sourceFps}
-                    onChange={(e) => setSourceFps(Math.max(1, Number(e.target.value) || 24))}
+                    onChange={(e) => {
+                      const nextFps = Math.max(1, Number(e.target.value) || 24);
+                      setSourceFps(nextFps);
+                      if (selectedFile) {
+                        syncAutoTitleForSpecs(
+                          selectedFile.name,
+                          nextFps,
+                          multiplier,
+                          durationSec,
+                          width,
+                          height,
+                          codec
+                        );
+                      }
+                    }}
                     className="w-full rounded-lg border border-white/[0.08] bg-[#080B11] px-3.5 py-2 font-mono text-sm text-white tabular-nums focus:border-sky-500/70 focus:outline-none"
                   />
                 </div>

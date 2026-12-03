@@ -74,9 +74,37 @@ export function isReusableDeadlineOrTransientError(message: string): boolean {
     upper.includes('DEADLINE_EXCEEDED') ||
     upper.includes('UNAVAILABLE') ||
     upper.includes('TIMEOUT') ||
-    upper.includes('504') ||
-    upper.includes('503')
+    upper.includes('TIMED OUT') ||
+    upper.includes('TERMINATED') ||
+    upper.includes('ABORTED') ||
+    upper.includes('FETCH FAILED') ||
+    upper.includes('ECONNRESET') ||
+    upper.includes('ECONNABORTED') ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('EPIPE') ||
+    upper.includes('UND_ERR') ||
+    upper.includes('SOCKET') ||
+    upper.includes('OTHER SIDE CLOSED') ||
+    upper.includes('CONNECTION CLOSED') ||
+    upper.includes('502') ||
+    upper.includes('503') ||
+    upper.includes('504')
   );
+}
+
+export function shouldMonitorActiveColabAfterError(params: {
+  errorMessage: string;
+  execStartedAtMs: number;
+  lastWebhookAtMs: number;
+  currentStage: string;
+}): boolean {
+  if (!isReusableDeadlineOrTransientError(params.errorMessage)) {
+    return false;
+  }
+  if (params.lastWebhookAtMs >= params.execStartedAtMs) {
+    return true;
+  }
+  return params.currentStage !== 'idle' && params.currentStage !== 'connecting_gpu';
 }
 
 export function parseMcpRpcResponse(rawText: string): Record<string, unknown> {
@@ -456,6 +484,19 @@ export function translateColabErrorToPortuguese(rawMessage: string): string {
   }
   if (lower.includes('permission_denied') || lower.includes('403')) {
     return `Acesso ao Google Colab recusado pelo Google (${compactDetail}). Verifique se a API Colaboratory está ativada no projeto e se todas as permissões foram marcadas no login.`;
+  }
+  if (
+    lower === 'terminated' ||
+    lower.includes('terminated') ||
+    lower.includes('econnreset') ||
+    lower.includes('other side closed') ||
+    lower.includes('socket') ||
+    lower.includes('fetch failed') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout')
+  ) {
+    return `A conexão de monitoramento com o Google Colab caiu ou atingiu o tempo limite (${compactDetail}).`;
   }
   return rawMessage;
 }

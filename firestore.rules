@@ -244,15 +244,8 @@ service cloud.firestore {
             && incoming().progressPercent == 0)
           ||
           (incoming().status == 'running'
-            && incoming().stage in [
-              'connecting_gpu',
-              'downloading_source',
-              'installing_rife',
-              'extracting_frames',
-              'interpolating',
-              'encoding_video',
-              'uploading_result'
-            ])
+            && incoming().stage != 'completed'
+            && incoming().stage != 'error')
           ||
           (incoming().status == 'error')
         )
@@ -309,12 +302,16 @@ service cloud.firestore {
         && incoming().status == 'completed'
         && incoming().stage == 'completed'
         && incoming().progressPercent == 100
-        && incoming().hasUploadedResult == existing().hasUploadedResult
+        && (
+          incoming().hasUploadedResult == existing().hasUploadedResult
+          || (existing().hasUploadedResult == false && incoming().hasUploadedResult == true)
+        )
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'title',
           'fileName',
           'fileSizeBytes',
           'hasUploadedSource',
+          'hasUploadedResult',
           'storageMode',
           'driveFolderId',
           'sourceDriveFileId',
@@ -338,6 +335,9 @@ service cloud.firestore {
           'audioMode',
           'chunkDurationSec',
           'queuedForWorker',
+          'status',
+          'stage',
+          'progressPercent',
           'currentFrame',
           'totalTargetFrames',
           'currentPart',

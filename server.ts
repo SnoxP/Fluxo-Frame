@@ -19,8 +19,10 @@ import {
   buildColabNotebook,
   buildColabSnippet,
   buildColabWorkerNotebook,
+  buildOutputFileNameWithFps,
+  buildVideoTitleWithFps,
   calculateTargetSpecs,
-  getOutputExtensionForCodec,
+  isAutoVideoTitleForFile,
   normalizeWorkerBaseUrls,
 } from './src/utils/interpolation.ts';
 import {
@@ -31,6 +33,7 @@ import {
   isReusableDeadlineOrTransientError,
   parseColabGpuInspectOutput,
   selectGpuSpecs,
+  shouldMonitorActiveColabAfterError,
   translateColabErrorToPortuguese,
   verifyGoogleOAuthToken,
 } from './src/utils/colabMcp.ts';
@@ -328,6 +331,9 @@ const googleColabRuntimes = new Map<string, GoogleColabRuntimeEntry>();
 // Recently canceled job IDs so in-flight Colab workers abort and cannot resurrect canceled runs
 const canceledJobIds = new Set<string>();
 
+// Last timestamp (ms) a real Colab webhook arrived per jobId, used to detect live progress when HTTP control streams drop
+const lastColabWebhookMs = new Map<string, number>();
+
 function isGuestOwner(ownerId?: string | null): boolean {
   return !ownerId || ownerId === 'guest' || ownerId.startsWith('guest_');
 }
@@ -555,8 +561,12 @@ function applyProgressUpdate(job: VideoJob, body: ProgressWebhookPayload): Video
     updated.totalParts = Math.max(1, Math.round(body.totalParts));
   }
   if (typeof body.sourceFps === 'number' && Number.isFinite(body.sourceFps) && body.sourceFps >= 1 && body.sourceFps <= 240) {
+    const prevTargetFps = updated.targetFps;
     updated.sourceFps = Math.round(body.sourceFps * 100) / 100;
     updated.targetFps = Math.round(updated.sourceFps * updated.multiplier * 100) / 100;
+    if (isAutoVideoTitleForFile(job.title, job.fileName, prevTargetFps)) {
+      updated.title = buildVideoTitleWithFps(job.fileName, updated.targetFps);
+    }
   }
   if (typeof body.processingFps === 'number' && Number.isFinite(body.processingFps)) {
     updated.processingFps = Math.max(0, Number(body.processingFps.toFixed(1)));
@@ -847,6 +857,7 @@ async function startServer() {
     if (canceledJobIds.has(job.id)) {
       return res.status(409).json({ error: 'Tarefa cancelada pelo usuário.', canceled: true });
     }
+    lastColabWebhookMs.set(job.id, Date.now());
 
     const chunkIndex = Math.max(0, Math.floor(Number(req.query.index) || 0));
     const totalChunks = Math.max(1, Math.min(2000, Math.floor(Number(req.query.total) || 1)));
@@ -926,6 +937,7 @@ async function startServer() {
     if (canceledJobIds.has(job.id)) {
       return res.status(409).json({ error: 'Tarefa cancelada pelo usuário.', canceled: true });
     }
+    lastColabWebhookMs.set(job.id, Date.now());
 
     let filePath: string;
     try {
@@ -1098,6 +1110,7 @@ async function startServer() {
     if (!isValidDriveId(body.driveFileId)) {
       return res.status(400).json({ error: 'ID do vídeo final no Google Drive inválido.' });
     }
+    lastColabWebhookMs.set(job.id, Date.now());
 
     stopSimulation(job.id);
     const now = new Date().toISOString();
@@ -1631,8 +1644,10 @@ async function startServer() {
         logLevel: 'info',
       });
 
+      const execStartedAt = Date.now();
       let attempt = 0;
       let recreatedSession = false;
+      let completedViaMonitor = false;
       let execRes: { stdout: string; stderr: string; executionError: string | null } | null = null;
       while (attempt < 12) {
         const current = isJobStillActive();
@@ -1653,9 +1668,12 @@ async function startServer() {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const lowerMsg = msg.toLowerCase();
+          const lastHookMs = lastColabWebhookMs.get(jobId) ?? 0;
+
           if (
             reusingSession &&
             !recreatedSession &&
+            lastHookMs < execStartedAt &&
             (lowerMsg.includes('not_found') || lowerMsg.includes('404') || lowerMsg.includes('session'))
           ) {
             recreatedSession = true;
@@ -1669,6 +1687,89 @@ async function startServer() {
             });
             continue;
           }
+
+          if (
+            shouldMonitorActiveColabAfterError({
+              errorMessage: msg,
+              execStartedAtMs: execStartedAt,
+              lastWebhookAtMs: lastHookMs,
+              currentStage: current.stage,
+            })
+          ) {
+            updateJobState({
+              logMessage:
+                'Conexão de controle com o Colab oscilou; mantendo acompanhamento ao vivo pelo progresso da GPU...',
+              logLevel: 'info',
+            });
+
+            let lastRuntimeCheckMs = 0;
+            while (true) {
+              await new Promise((r) => setTimeout(r, 3000));
+              const watched = jobs.find((j) => j.id === jobId);
+              if (
+                !watched ||
+                canceledJobIds.has(jobId) ||
+                watched.status === 'completed' ||
+                watched.hasUploadedResult ||
+                watched.status === 'waiting_colab' ||
+                watched.status === 'error'
+              ) {
+                completedViaMonitor = true;
+                break;
+              }
+
+              workerStates.set(ownerId, {
+                lastSeenMs: Date.now(),
+                lastSeenAt: new Date().toISOString(),
+                gpuName: gpuLabel,
+                vramTotalMb: workerStates.get(ownerId)?.vramTotalMb ?? null,
+              });
+
+              const latestHook = Math.max(lastColabWebhookMs.get(jobId) ?? 0, execStartedAt);
+              const silentMs = Date.now() - latestHook;
+
+              if (silentMs > 45_000 && Date.now() - lastRuntimeCheckMs > 30_000) {
+                lastRuntimeCheckMs = Date.now();
+                try {
+                  const rtInfo = await client.getRuntime(runtime.name);
+                  if (!rtInfo || rtInfo.state === 'ERROR' || rtInfo.state === 'DELETING') {
+                    await new Promise((r) => setTimeout(r, 2500));
+                    const recheck = jobs.find((j) => j.id === jobId);
+                    if (
+                      recheck &&
+                      !canceledJobIds.has(jobId) &&
+                      recheck.status !== 'completed' &&
+                      !recheck.hasUploadedResult &&
+                      recheck.status !== 'error' &&
+                      recheck.status !== 'waiting_colab'
+                    ) {
+                      updateJobState({
+                        status: 'error',
+                        errorMessage:
+                          'O runtime do Google Colab foi encerrado inesperadamente durante o processamento.',
+                        logMessage:
+                          'O runtime do Google Colab encerrou ou desconectou durante o processamento.',
+                        logLevel: 'error',
+                      });
+                    }
+                    completedViaMonitor = true;
+                    break;
+                  }
+                } catch {
+                  // Ignore transient MCP polling error while checking runtime health
+                }
+              }
+
+              if (silentMs > 300_000) {
+                throw new Error('O Google Colab ficou sem responder por mais de 5 minutos.');
+              }
+            }
+
+            if (completedViaMonitor) {
+              break;
+            }
+          }
+
           if (isReusableDeadlineOrTransientError(msg) && isJobStillActive()) {
             attempt += 1;
             await new Promise((r) => setTimeout(r, 1200));
@@ -1678,8 +1779,12 @@ async function startServer() {
         }
       }
 
-      const finalCheck = jobs.find((j) => j.id === jobId);
-      if (!finalCheck || canceledJobIds.has(jobId) || finalCheck.status === 'completed') {
+      if (completedViaMonitor) {
+        return;
+      }
+
+      let finalCheck = jobs.find((j) => j.id === jobId);
+      if (!finalCheck || canceledJobIds.has(jobId) || finalCheck.status === 'completed' || finalCheck.hasUploadedResult || finalCheck.status === 'error' || finalCheck.status === 'waiting_colab') {
         return;
       }
 
@@ -1692,6 +1797,22 @@ async function startServer() {
           logLevel: 'error',
         });
         return;
+      }
+
+      // Brief grace wait in case the final upload webhook (/result or /result/drive) arrives right as execute_code returns
+      for (let waitIdx = 0; waitIdx < 12; waitIdx++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        finalCheck = jobs.find((j) => j.id === jobId);
+        if (
+          !finalCheck ||
+          canceledJobIds.has(jobId) ||
+          finalCheck.status === 'completed' ||
+          finalCheck.hasUploadedResult ||
+          finalCheck.status === 'error' ||
+          finalCheck.status === 'waiting_colab'
+        ) {
+          return;
+        }
       }
 
       updateJobState({
@@ -2395,6 +2516,7 @@ async function startServer() {
       return res.status(403).json({ error: 'Acesso negado.' });
     }
     stopSimulation(req.params.id);
+    lastColabWebhookMs.delete(req.params.id);
     const [removed] = jobs.splice(idx, 1);
     saveJobs(jobs);
 
@@ -2454,11 +2576,10 @@ async function startServer() {
     }
     res.setHeader('Cache-Control', 'no-store');
     if (req.query.download === '1') {
-      const base = job.fileName.replace(/\.[^.]+$/, '').replace(/["\r\n]/g, '');
-      const ext = getOutputExtensionForCodec(job.codec);
+      const outName = buildOutputFileNameWithFps(job.fileName, job.targetFps, job.codec);
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="${base}_${job.targetFps}fps.${ext}"`
+        `attachment; filename="${outName}"`
       );
     }
     if (job.codec === 'gif') {
@@ -2503,6 +2624,7 @@ async function startServer() {
     if (canceledJobIds.has(job.id)) {
       return res.json({ ...job, canceled: true });
     }
+    lastColabWebhookMs.set(job.id, Date.now());
 
     const updated = applyProgressUpdate(job, body);
     jobs[idx] = updated;

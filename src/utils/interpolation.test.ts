@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
@@ -7,9 +8,12 @@ import {
   buildColabSnippet,
   buildColabWorkerNotebook,
   buildColabWorkerSnippet,
+  buildOutputFileNameWithFps,
+  buildVideoTitleWithFps,
   calculateChunkPlan,
   calculateInterpolationSteps,
   calculateTargetSpecs,
+  cleanVideoTitleBase,
   computeVideoSyncAction,
   describeFormatConversion,
   detectMp4FpsFromBuffer,
@@ -22,6 +26,8 @@ import {
   getQualityAssuranceRecommendation,
   getStageLabel,
   inspectGifFromBuffer,
+  isAutoVideoTitleForFile,
+  isGenericOrAutoVideoTitle,
   isGifFileName,
   normalizeWorkerBaseUrls,
 } from './interpolation';
@@ -651,3 +657,99 @@ test('Colab snippets parallelize preparation, use shallow git clone, skip instal
   assert.match(singlePy, /_report_lock = threading\.Lock\(\)/);
   assert.match(singlePy, /if True:\n\s+fut_src = prep_pool\.submit\(_download_source_task\)/);
 });
+
+test('buildVideoTitleWithFps and buildOutputFileNameWithFps format video name + fps cleanly', () => {
+  assert.equal(cleanVideoTitleBase('cena_anime-01.mp4'), 'cena anime 01');
+  assert.equal(cleanVideoTitleBase('gameplay_30fps.mp4'), 'gameplay');
+  assert.equal(buildVideoTitleWithFps('cena_anime.mp4', 60), 'cena anime 60fps');
+  assert.equal(
+    buildVideoTitleWithFps('a33743721f0b53478c72ae4ad04267f0.mp4', 95.92),
+    'a33743721f0b53478c72ae4ad04267f0 95.92fps'
+  );
+  assert.equal(buildVideoTitleWithFps('gameplay_30fps.mp4', 120), 'gameplay 120fps');
+
+  assert.equal(buildOutputFileNameWithFps('gameplay_30fps.mp4', 120, 'h264'), 'gameplay_120fps.mp4');
+  assert.equal(buildOutputFileNameWithFps('meme.gif', 48, 'gif'), 'meme_48fps.gif');
+  assert.equal(buildOutputFileNameWithFps('iphone.MOV', 60, 'mov'), 'iphone_60fps.mov');
+});
+
+test('isAutoVideoTitleForFile and isGenericOrAutoVideoTitle track auto titles without overwriting custom user titles', () => {
+  assert.equal(isAutoVideoTitleForFile('Nova Interpolação', 'video_entrada.mp4', 60), false);
+  assert.equal(isGenericOrAutoVideoTitle('Nova Interpolação', 'video_entrada.mp4', 60), true);
+
+  assert.equal(isAutoVideoTitleForFile('cena anime 60fps', 'cena_anime.mp4', 60), true);
+  assert.equal(isAutoVideoTitleForFile('cena anime 120fps', 'cena_anime.mp4', 60), true);
+  assert.equal(isAutoVideoTitleForFile('cena anime', 'cena_anime.mp4', 60), true);
+
+  assert.equal(isAutoVideoTitleForFile('Minha Edição Final', 'cena_anime.mp4', 60), false);
+  assert.equal(isGenericOrAutoVideoTitle('Minha Edição Final', 'cena_anime.mp4', 60), false);
+});
+
+test('Colab snippets enable GPU turbo pipeline (FP16 Tensor Cores, TF32, NVENC pipe, parallel workers, auto-chunking, cached telemetry)', () => {
+  const wholeJob: VideoJob = {
+    ...sampleJob,
+    chunkDurationSec: 0,
+    uhdMode: false,
+  };
+  const singlePy = buildColabSnippet(wholeJob, 'https://fluxo-frame.onrender.com');
+  const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_turbo');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /def detect_rife_fp16_flag/);
+    assert.match(py, /"--fp16"/);
+    assert.match(py, /def probe_torch_cuda/);
+    assert.match(py, /def has_nvenc_encoder/);
+    assert.match(py, /def compute_gpu_workers/);
+    assert.match(py, /def ensure_rife_turbo_runner/);
+    assert.match(py, /_fluxo_rife_runner\.py/);
+    assert.match(py, /torch\.backends\.cudnn\.benchmark = True/);
+    assert.match(py, /allow_tf32 = True/);
+    assert.match(py, /class _FastPipeVideoWriter:/);
+    assert.match(py, /"h264_nvenc", "-preset", "p1"/);
+    assert.match(py, /"libx264", "-preset", "ultrafast"/);
+    assert.match(py, /sys\.executable, "_fluxo_rife_runner\.py"/);
+    assert.match(py, /_http_session = requests\.Session\(\)/);
+    assert.match(py, /_gpu_stats_cache/);
+    assert.match(py, /_last_http_report_ts/);
+    assert.match(py, /"-c:v", "h264_nvenc", "-preset", "p2"/);
+    assert.match(py, /"-threads", "0"/);
+    assert.match(py, /effective_chunk_sec = max\(3, int\(math\.ceil\(norm_dur \/ 4\)\)\)/);
+    assert.match(py, /ThreadPoolExecutor\(max_workers=gpu_workers\)/);
+    assert.match(py, /Modo Turbo ativado:/);
+  }
+});
+
+test('Generated Colab Python scripts and embedded runner parse cleanly and compute_gpu_workers scales by VRAM and resolution', () => {
+  const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+  if (pyCheck.status !== 0) return;
+
+  const singlePy = buildColabSnippet({ ...sampleJob, chunkDurationSec: 0 }, 'https://fluxo-frame.onrender.com');
+  const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_ast');
+  const astScript = [
+    'import ast, json, re, sys',
+    'data = json.load(sys.stdin)',
+    'for key in ("single", "worker"):',
+    '    src = data[key]',
+    '    tree = ast.parse(src)',
+    '    m = re.search(r\'runner_code = """(.*?)"""\', src, re.S)',
+    '    assert m, f"runner_code missing in {key}"',
+    '    ast.parse(m.group(1))',
+    '    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "compute_gpu_workers")',
+    '    ns = {}',
+    '    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<test>", "exec"), ns)',
+    '    fn = ns["compute_gpu_workers"]',
+    '    assert fn(False, 15360, 1920, 1080, 4) == 1',
+    '    assert fn(True, 15360, 1920, 1080, 1) == 1',
+    '    assert fn(True, 15360, 3840, 2160, 4) == 1',
+    '    assert fn(True, 15360, 1920, 1080, 4) == 2',
+    '    assert fn(True, 22528, 1920, 1080, 4) == 3',
+    '    assert fn(True, 8192, 1920, 1080, 4) == 1',
+  ].join('\n');
+
+  const res = spawnSync('python3', ['-c', astScript], {
+    input: JSON.stringify({ single: singlePy, worker: workerPy }),
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout || 'python3 validation failed');
+});
+
