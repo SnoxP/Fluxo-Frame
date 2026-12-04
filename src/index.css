@@ -39,17 +39,12 @@
 
 .studio-ambient-bg {
   background-color: #050712;
-  background-image:
-    radial-gradient(ellipse 75% 48% at 68% -8%, rgba(79, 70, 229, 0.24), transparent 68%),
-    radial-gradient(ellipse 52% 38% at 92% 12%, rgba(56, 189, 248, 0.14), transparent 64%),
-    radial-gradient(ellipse 55% 40% at 15% 95%, rgba(124, 58, 237, 0.12), transparent 68%);
+  background-image: radial-gradient(ellipse 75% 48% at 68% -8%, rgba(79, 70, 229, 0.22), transparent 68%);
 }
 
 .sidebar-ambient-bg {
   background-color: #070a18;
-  background-image:
-    radial-gradient(ellipse 95% 45% at 0% 100%, rgba(79, 70, 229, 0.24), transparent 68%),
-    radial-gradient(ellipse 80% 35% at 100% 0%, rgba(56, 189, 248, 0.07), transparent 65%);
+  background-image: radial-gradient(ellipse 95% 45% at 0% 100%, rgba(79, 70, 229, 0.2), transparent 68%);
 }
 
 .monitor-grid-bg {

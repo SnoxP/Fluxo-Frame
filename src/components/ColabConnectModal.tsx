@@ -221,9 +221,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                     : 'text-rose-400'
               }`}
             >
-              <Radio
-                className={`h-3.5 w-3.5 ${activeJob?.status === 'running' ? 'animate-pulse' : ''}`}
-              />
+              <Radio className="h-3.5 w-3.5" />
               {activeJob?.status === 'running'
                 ? `Rodando no Colab (${activeJob.progressPercent.toFixed(0)}%)`
                 : workerStatus.connected

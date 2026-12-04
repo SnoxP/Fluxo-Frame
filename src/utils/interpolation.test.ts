@@ -846,6 +846,7 @@ test('Colab snippets cleanly separate Step 2/3/4 progress, enable Direct Stream 
     assert.match(py, /\("Direct Stream Copy",\s*\["-c:v",\s*"copy"\]\)/);
     assert.match(py, /except BaseException as e:/);
     assert.match(py, /"-g", gop_str/);
+    assert.match(py, /"-bf", "0", "-maxrate", "45M", "-bufsize", "90M"/);
   }
 });
 

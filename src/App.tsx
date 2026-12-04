@@ -508,7 +508,14 @@ export default function App() {
             }
           }
         }
-        return sortJobsNewestFirst(Array.from(byId.values()));
+        const nextList = sortJobsNewestFirst(Array.from(byId.values()));
+        if (
+          nextList.length === prev.length &&
+          nextList.every((item, idx) => item === prev[idx])
+        ) {
+          return prev;
+        }
+        return nextList;
       });
     },
     [scheduleFirestoreSync]
@@ -694,7 +701,15 @@ export default function App() {
       fetch('/api/worker/status', { headers: authHeaders(), cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
         .then((st: WorkerStatus | null) => {
-          if (st) setWorkerStatus(st);
+          if (!st) return;
+          setWorkerStatus((prev) =>
+            prev.connected === st.connected &&
+            prev.gpuName === st.gpuName &&
+            prev.vramTotalMb === st.vramTotalMb &&
+            prev.lastSeenAt === st.lastSeenAt
+              ? prev
+              : st
+          );
         })
         .catch(() => {});
     }, 12000);
@@ -1029,6 +1044,11 @@ export default function App() {
   const performDeleteJob = async (targetJob: VideoJob, alsoDeleteFromDrive: boolean) => {
     setDeletingDriveJob(true);
     setDeleteDriveError(null);
+    const pendingSyncTimer = firestoreSyncTimersRef.current.get(targetJob.id);
+    if (pendingSyncTimer) {
+      clearTimeout(pendingSyncTimer);
+      firestoreSyncTimersRef.current.delete(targetJob.id);
+    }
     try {
       if (alsoDeleteFromDrive && googleAccessToken) {
         const driveIds = Array.from(
@@ -1041,9 +1061,14 @@ export default function App() {
 
       const res = await fetch(`/api/jobs/${targetJob.id}`, {
         method: 'DELETE',
-        headers: authHeaders(),
+        headers: {
+          ...authHeaders(),
+          ...(targetJob.token ? { 'X-Job-Token': targetJob.token } : {}),
+        },
       });
-      if (!res.ok) {
+      // 404 means the job is already absent on this ephemeral server instance;
+      // still proceed to remove it from Firestore and local history.
+      if (!res.ok && res.status !== 404) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errBody.error || 'Não foi possível excluir a tarefa.');
       }
@@ -1055,6 +1080,7 @@ export default function App() {
       sessionJobIdsRef.current.delete(targetJob.id);
       syncedCloudIdsRef.current.delete(targetJob.id);
       hydratedServerIdsRef.current.delete(targetJob.id);
+      recentlyCreatedIdsRef.current.delete(targetJob.id);
       setJobs((prev) => {
         const next = prev.filter((j) => j.id !== targetJob.id);
         if (activeJobId === targetJob.id) {
@@ -1065,9 +1091,12 @@ export default function App() {
       });
       setPendingDeleteDriveJob(null);
     } catch (err) {
-      setDeleteDriveError(
-        err instanceof Error ? err.message : 'Erro ao excluir arquivos do Google Drive.'
-      );
+      const msg = err instanceof Error ? err.message : 'Erro ao excluir tarefa do histórico.';
+      if (pendingDeleteDriveJob || alsoDeleteFromDrive || targetJob.sourceDriveFileId || targetJob.resultDriveFileId) {
+        setDeleteDriveError(msg);
+      } else {
+        appendErrorToLogs(targetJob.id, msg, { context: 'Falha ao excluir do histórico', syncCloud: false });
+      }
     } finally {
       setDeletingDriveJob(false);
     }
@@ -1576,7 +1605,7 @@ export default function App() {
                       <span className="inline-flex items-center gap-2 rounded-xl border border-indigo-300/[0.15] bg-[#0B1022]/90 px-3.5 py-2 text-xs font-semibold shadow-sm whitespace-nowrap">
                         {displayedJob.status === 'running' && (
                           <span className="inline-flex items-center gap-1.5 text-sky-300">
-                            <span className="h-2 w-2 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
+                            <span className="h-2 w-2 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]" aria-hidden="true" />
                             Processando ({displayedJob.progressPercent.toFixed(0)}%)
                           </span>
                         )}

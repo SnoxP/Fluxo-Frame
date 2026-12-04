@@ -87,6 +87,13 @@ const CODEC_LABELS: Record<OutputCodec, string> = {
   gif: 'GIF Animado',
 };
 
+const LOG_TIME_FORMATTER = new Intl.DateTimeFormat('pt-BR', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
 export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   job,
   isDraft = false,
@@ -447,7 +454,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-400/30 bg-indigo-950/25 px-3.5 py-2.5 text-xs text-slate-200"
               >
                 <div className="flex items-center gap-2">
-                  <Cloud className="h-4 w-4 shrink-0 text-sky-400 animate-pulse" />
+                  <Cloud className="h-4 w-4 shrink-0 text-sky-400" />
                   <span>
                     Logado como <strong className="text-white">{googleUser.email}</strong> · restaurando acesso ao Google Drive e Colab...
                   </span>
@@ -967,7 +974,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     }`}
                   >
                     {job.status === 'running' && (
-                      <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
+                      <span className="h-1.5 w-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)]" aria-hidden="true" />
                     )}
                     {job.status === 'completed' && (
                       <CheckCircle2 className="h-3 w-3 text-emerald-400" aria-hidden="true" />
@@ -1174,7 +1181,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               </button>
               {job.status === 'running' && (
                 <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-sky-300">
-                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" aria-hidden="true" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)]" aria-hidden="true" />
                   Sincronizado
                 </span>
               )}
@@ -1190,10 +1197,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   <p className="text-slate-500">Nenhum evento registrado ainda. Ao iniciar no Colab, os logs aparecerão aqui em tempo real.</p>
                 ) : (
                   <ul className="space-y-1.5">
-                    {job.logs.map((entry) => {
-                      const time = new Date(entry.timestamp).toLocaleTimeString('pt-BR', {
-                        hour12: false,
-                      });
+                    {job.logs.slice(-150).map((entry) => {
+                      const time = LOG_TIME_FORMATTER.format(new Date(entry.timestamp));
                       const levelCls =
                         entry.level === 'error'
                           ? 'text-rose-300'

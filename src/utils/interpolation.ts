@@ -1316,8 +1316,8 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             gop_str = str(max(24, min(120, int(round(self.fps)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
             else:
                 if use_nvenc:
                     enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
@@ -1639,12 +1639,12 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
 def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
@@ -2534,8 +2534,8 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             gop_str = str(max(24, min(120, int(round(self.fps)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
             else:
                 if use_nvenc:
                     enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
@@ -2857,12 +2857,12 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
 def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
