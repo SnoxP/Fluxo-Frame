@@ -17,6 +17,7 @@ import {
   computeVideoSyncAction,
   describeFormatConversion,
   detectMp4FpsFromBuffer,
+  evaluateComparePlaybackSync,
   formatBytes,
   formatDuration,
   formatEta,
@@ -194,6 +195,62 @@ test('computeVideoSyncAction returns none, nudge, and seek thresholds accurately
     targetTime: 4.0,
     playbackRate: 1,
   });
+});
+
+test('evaluateComparePlaybackSync respects seeking state, seek cooldown, and calm thresholds', () => {
+  assert.deepEqual(
+    evaluateComparePlaybackSync({
+      masterTime: 5.0,
+      slaveTime: 5.05,
+      nowMs: 3000,
+      lastSeekAtMs: 0,
+    }),
+    { action: 'none', playbackRate: 1 }
+  );
+
+  assert.deepEqual(
+    evaluateComparePlaybackSync({
+      masterTime: 5.0,
+      slaveTime: 5.15,
+      nowMs: 3000,
+      lastSeekAtMs: 0,
+    }),
+    { action: 'nudge', playbackRate: 0.96 }
+  );
+
+  // Within cooldown: nudges instead of thrashing with overlapping seeks
+  assert.deepEqual(
+    evaluateComparePlaybackSync({
+      masterTime: 5.0,
+      slaveTime: 5.5,
+      nowMs: 2000,
+      lastSeekAtMs: 1200,
+    }),
+    { action: 'nudge', playbackRate: 0.96 }
+  );
+
+  // Past cooldown: issues single hard seek
+  assert.deepEqual(
+    evaluateComparePlaybackSync({
+      masterTime: 5.0,
+      slaveTime: 5.5,
+      nowMs: 3000,
+      lastSeekAtMs: 1200,
+    }),
+    { action: 'seek', targetTime: 5.0, playbackRate: 1 }
+  );
+
+  // While either decoder is already seeking or unbuffered: no-op
+  assert.deepEqual(
+    evaluateComparePlaybackSync({
+      masterTime: 5.0,
+      slaveTime: 6.2,
+      slaveSeeking: true,
+      nowMs: 5000,
+      lastSeekAtMs: 0,
+    }),
+    { action: 'none', playbackRate: 1 }
+  );
 });
 
 test('ENGINE_DESCRIPTIONS and CODEC_DESCRIPTIONS cover all options', () => {
@@ -788,6 +845,7 @@ test('Colab snippets cleanly separate Step 2/3/4 progress, enable Direct Stream 
     assert.match(py, /Interpolação GPU 100% concluída/);
     assert.match(py, /\("Direct Stream Copy",\s*\["-c:v",\s*"copy"\]\)/);
     assert.match(py, /except BaseException as e:/);
+    assert.match(py, /"-g", gop_str/);
   }
 });
 

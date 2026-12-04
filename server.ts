@@ -2639,7 +2639,7 @@ async function startServer() {
     if (!fs.existsSync(filePath)) {
       return res.status(404).json({ error: 'Arquivo de entrada não enviado ao servidor.' });
     }
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
     if (/\.gif$/i.test(job.fileName)) {
       return res.sendFile(filePath, { headers: { 'Content-Type': 'image/gif' } });
     }
@@ -2662,7 +2662,7 @@ async function startServer() {
     if (!fs.existsSync(filePath)) {
       return res.status(404).json({ error: 'Vídeo interpolado ainda não disponível no servidor.' });
     }
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
     if (req.query.download === '1') {
       const outName = buildOutputFileNameWithFps(job.fileName, job.targetFps, job.codec);
       res.setHeader(

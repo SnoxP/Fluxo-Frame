@@ -500,6 +500,56 @@ export function computeVideoSyncAction(masterTime: number, slaveTime: number): V
   return { action: 'none', playbackRate: 1 };
 }
 
+export interface ComparePlaybackSyncInput {
+  masterTime: number;
+  slaveTime: number;
+  masterSeeking?: boolean;
+  slaveSeeking?: boolean;
+  masterReadyState?: number;
+  slaveReadyState?: number;
+  nowMs: number;
+  lastSeekAtMs: number;
+  seekCooldownMs?: number;
+  hardDriftSec?: number;
+  nudgeDriftSec?: number;
+}
+
+/**
+ * Calmer dual-video compare sync guard: prevents overlapping seeks while
+ * either decoder is seeking, enforces a seek cooldown, and leaves playbackRate
+ * locked at 1.0 within 90ms so high-FPS hardware playback stays stutter-free.
+ */
+export function evaluateComparePlaybackSync({
+  masterTime,
+  slaveTime,
+  masterSeeking = false,
+  slaveSeeking = false,
+  masterReadyState = 4,
+  slaveReadyState = 4,
+  nowMs,
+  lastSeekAtMs,
+  seekCooldownMs = 1500,
+  hardDriftSec = 0.35,
+  nudgeDriftSec = 0.09,
+}: ComparePlaybackSyncInput): VideoSyncAction {
+  if (!Number.isFinite(masterTime) || !Number.isFinite(slaveTime)) {
+    return { action: 'none', playbackRate: 1 };
+  }
+  if (masterSeeking || slaveSeeking || masterReadyState < 2 || slaveReadyState < 2) {
+    return { action: 'none', playbackRate: 1 };
+  }
+  const diff = slaveTime - masterTime;
+  const absDiff = Math.abs(diff);
+
+  if (absDiff > hardDriftSec && nowMs - lastSeekAtMs >= seekCooldownMs) {
+    return { action: 'seek', targetTime: masterTime, playbackRate: 1 };
+  }
+  if (absDiff > nudgeDriftSec) {
+    return { action: 'nudge', playbackRate: diff > 0 ? 0.96 : 1.04 };
+  }
+  return { action: 'none', playbackRate: 1 };
+}
+
 function readAscii(view: DataView, offset: number, len: number): string {
   let out = '';
   for (let i = 0; i < len && offset + i < view.byteLength; i++) {
@@ -1263,14 +1313,15 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
+            gop_str = str(max(24, min(120, int(round(self.fps)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p"])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p"])
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
             else:
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
             for enc_args in enc_candidates:
                 err_fh = None
                 proc = None
@@ -1584,15 +1635,16 @@ def build_final_video_candidates(codec, crf, target_fps=60):
         return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
     if codec == "prores":
         return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
+    gop_str = str(max(24, min(120, int(round(float(target_fps) if target_fps else 60.0)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p"]))
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
     return candidates
 
 def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
@@ -2479,14 +2531,15 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
+            gop_str = str(max(24, min(120, int(round(self.fps)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p"])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p"])
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
             else:
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
             for enc_args in enc_candidates:
                 err_fh = None
                 proc = None
@@ -2800,15 +2853,16 @@ def build_final_video_candidates(codec, crf, target_fps=60):
         return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
     if codec == "prores":
         return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
+    gop_str = str(max(24, min(120, int(round(float(target_fps) if target_fps else 60.0)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p"]))
+        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
+    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str]))
     return candidates
 
 def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):

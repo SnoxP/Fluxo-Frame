@@ -1386,6 +1386,27 @@ export default function App() {
     }
   };
 
+  const handleGoogleConnectRef = useRef<(() => Promise<void>) | null>(null);
+  handleGoogleConnectRef.current = () => handleGoogleConnect();
+  const handleGoogleConnectStable = useCallback(
+    () => (handleGoogleConnectRef.current ? handleGoogleConnectRef.current() : Promise.resolve()),
+    []
+  );
+
+  const handleReportError = useCallback(
+    (msg: string, jobId?: string) => {
+      appendErrorToLogs(jobId ?? activeJobIdRef.current, msg, { syncCloud: false });
+    },
+    [appendErrorToLogs]
+  );
+
+  const handleOpenColabAutoOrTab = useCallback(
+    (tab?: 'auto' | 'manual') => {
+      openColabModal(tab ?? 'auto');
+    },
+    [openColabModal]
+  );
+
   if (routePath === '/privacidade') {
     return <LegalPage mode="privacy" onNavigate={navigateTo} />;
   }
@@ -1410,37 +1431,7 @@ export default function App() {
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col studio-ambient-bg overflow-hidden">
-        {/* Decorative sweeping aurora wave backdrop */}
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 1440 360"
-          preserveAspectRatio="none"
-          className="pointer-events-none absolute inset-x-0 top-0 h-80 w-full opacity-75"
-        >
-          <defs>
-            <linearGradient id="auroraWave1" x1="0%" y1="0%" x2="100%" y2="0%">
-              <stop offset="0%" stopColor="rgba(56,189,248,0)" />
-              <stop offset="45%" stopColor="rgba(99,102,241,0.24)" />
-              <stop offset="78%" stopColor="rgba(56,189,248,0.28)" />
-              <stop offset="100%" stopColor="rgba(139,92,246,0)" />
-            </linearGradient>
-            <linearGradient id="auroraWave2" x1="0%" y1="100%" x2="100%" y2="0%">
-              <stop offset="10%" stopColor="rgba(124,58,237,0)" />
-              <stop offset="55%" stopColor="rgba(124,58,237,0.18)" />
-              <stop offset="90%" stopColor="rgba(37,99,235,0.2)" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M0,120 C260,190 480,30 820,95 C1090,145 1260,35 1440,85 L1440,0 L0,0 Z"
-            fill="url(#auroraWave1)"
-          />
-          <path
-            d="M0,210 C320,115 620,245 960,130 C1180,55 1330,110 1440,145 L1440,0 L0,0 Z"
-            fill="url(#auroraWave2)"
-          />
-        </svg>
-
-        <header className="relative z-10 flex h-16 items-center justify-between gap-8 border-b border-indigo-300/[0.1] bg-[#070A18]/75 backdrop-blur-md px-4 sm:px-8 shrink-0">
+        <header className="relative z-10 flex h-16 items-center justify-between gap-8 border-b border-indigo-300/[0.1] bg-[#070A18]/95 px-4 sm:px-8 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -1622,7 +1613,7 @@ export default function App() {
                   googleLoginExpiresAt={googleLoginExpiresAt}
                   restoringGoogleOAuth={restoringGoogleOAuth}
                   colabBusy={colabAuthBusy}
-                  onGoogleConnect={() => handleGoogleConnect()}
+                  onGoogleConnect={handleGoogleConnectStable}
                   onGoogleDisconnect={() => handleGoogleDisconnect()}
                   onUploadSource={handleUploadSource}
                   onCreateAndUpload={handleCreateAndUpload}
@@ -1631,10 +1622,8 @@ export default function App() {
                   onCancel={handleCancel}
                   onSimulate={handleSimulate}
                   onReset={handleReset}
-                  onReportError={(msg, jobId) =>
-                    appendErrorToLogs(jobId ?? activeJobIdRef.current, msg, { syncCloud: false })
-                  }
-                  onOpenColabModal={(tab) => openColabModal(tab ?? 'auto')}
+                  onReportError={handleReportError}
+                  onOpenColabModal={handleOpenColabAutoOrTab}
                 />
               </div>
             )}
@@ -1708,7 +1697,7 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="drive-delete-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
         >
           <div className="w-full max-w-md rounded-2xl border border-indigo-300/[0.18] bg-[#0B1022] p-6 shadow-2xl">
             <div className="flex items-start gap-3">

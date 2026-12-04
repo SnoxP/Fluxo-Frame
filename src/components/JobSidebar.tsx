@@ -294,7 +294,7 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
       {mobileOpen && (
         <div className="fixed inset-0 z-40 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+            className="fixed inset-0 bg-black/75"
             onClick={onCloseMobile}
             aria-hidden="true"
           />

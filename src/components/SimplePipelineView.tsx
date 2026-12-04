@@ -1,26 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cloud,
-  Cpu,
-  Download,
-  ExternalLink,
-  FileVideo,
   Film,
-  Layers,
   Lock,
   LogOut,
-  Maximize2,
-  Minimize2,
-  MonitorPlay,
-  Pause,
   Pencil,
   Play,
   RotateCcw,
-  ShieldCheck,
   SlidersHorizontal,
   Terminal,
   Upload,
@@ -36,22 +26,19 @@ import type {
   WorkerStatus,
 } from '../types/interpolation';
 import { GoogleSignInButton } from './GoogleSignInButton';
-import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
+import { VideoMonitor } from './VideoMonitor';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
-  buildOutputFileNameWithFps,
   buildVideoTitleWithFps,
   calculateChunkPlan,
   calculateInterpolationSteps,
   calculateTargetSpecs,
-  computeVideoSyncAction,
   describeFormatConversion,
   formatBytes,
   formatDuration,
   formatEta,
   getDefaultCodecForFileName,
-  getQualityAssuranceRecommendation,
   getStageLabel,
   inspectVideoFile,
   isAutoVideoTitleForFile,
@@ -84,13 +71,6 @@ interface SimplePipelineViewProps {
   onReset: (jobId: string) => Promise<void>;
   onReportError?: (message: string, jobId?: string) => void;
   onOpenColabModal: (tab?: 'auto' | 'manual') => void;
-}
-
-function formatVideoClock(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '0:00.0';
-  const mins = Math.floor(sec / 60);
-  const rem = sec % 60;
-  return `${mins}:${rem < 10 ? '0' : ''}${rem.toFixed(1)}`;
 }
 
 const ENGINE_LABELS: Record<InterpolationEngine, string> = {
@@ -133,11 +113,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const progressSectionRef = useRef<HTMLElement>(null);
   const logsRef = useRef<HTMLDivElement>(null);
-  const origVideoRef = useRef<HTMLVideoElement>(null);
-  const interpVideoRef = useRef<HTMLVideoElement>(null);
-  const compareContainerRef = useRef<HTMLDivElement>(null);
-  const compareBoxRef = useRef<HTMLDivElement>(null);
-  const draggingSplitRef = useRef(false);
   const uploadingRef = useRef(false);
   const prevJobIdRef = useRef(job.id);
   const prevStatusRef = useRef(job.status);
@@ -156,71 +131,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
-  const [compareMode, setCompareMode] = useState(false);
-  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
-  const [isOverlayFullscreen, setIsOverlayFullscreen] = useState(false);
-  const [splitPct, setSplitPct] = useState(50);
-  const [playing, setPlaying] = useState(true);
-  const [compareTime, setCompareTime] = useState(0);
-  const [compareDuration, setCompareDuration] = useState(job.durationSec);
-  const [isBuffering, setIsBuffering] = useState(false);
-  const [syncDriftMs, setSyncDriftMs] = useState(0);
-  const [driveSourceBlobUrl, setDriveSourceBlobUrl] = useState<string | null>(null);
-  const [driveResultBlobUrl, setDriveResultBlobUrl] = useState<string | null>(null);
-  const [driveMediaLoading, setDriveMediaLoading] = useState(false);
-  const [driveMediaError, setDriveMediaError] = useState<string | null>(null);
-  const [driveReloadTick, setDriveReloadTick] = useState(0);
-
-  const isCompareFullscreen = isNativeFullscreen || isOverlayFullscreen;
-
-  useEffect(() => {
-    const onFullscreenChange = () => {
-      setIsNativeFullscreen(
-        Boolean(compareContainerRef.current && document.fullscreenElement === compareContainerRef.current)
-      );
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsOverlayFullscreen(false);
-      }
-    };
-    document.addEventListener('fullscreenchange', onFullscreenChange);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('fullscreenchange', onFullscreenChange);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!compareMode) {
-      setIsOverlayFullscreen(false);
-      if (document.fullscreenElement && document.fullscreenElement === compareContainerRef.current) {
-        void document.exitFullscreen().catch(() => {});
-      }
-    }
-  }, [compareMode, job.id]);
-
-  const toggleCompareFullscreen = async () => {
-    const el = compareContainerRef.current;
-    if (!el) return;
-    if (isCompareFullscreen) {
-      setIsOverlayFullscreen(false);
-      if (document.fullscreenElement === el) {
-        await document.exitFullscreen().catch(() => {});
-      }
-      return;
-    }
-    try {
-      if (typeof el.requestFullscreen === 'function') {
-        await el.requestFullscreen();
-        return;
-      }
-    } catch {
-      // Fallback to full-viewport overlay when native fullscreen is restricted (e.g., iframe)
-    }
-    setIsOverlayFullscreen(true);
-  };
 
   useEffect(() => {
     setTitleDraft(job.title);
@@ -256,248 +166,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     }
   }, [showLogs, job.logs.length]);
 
-  const tokenQuery = `token=${encodeURIComponent(job.token)}&v=${encodeURIComponent(job.updatedAt)}`;
-  const securedResultUrl = job.resultUrl ? `${job.resultUrl}?${tokenQuery}` : undefined;
-  const securedSourceUrl = job.sourceUrl ? `${job.sourceUrl}?${tokenQuery}` : undefined;
-
-  useEffect(() => {
-    let active = true;
-    let createdSourceUrl: string | null = null;
-    let createdResultUrl: string | null = null;
-
-    const needsSourceDrive = Boolean(job.sourceDriveFileId && !securedSourceUrl);
-    const needsResultDrive = Boolean(job.hasUploadedResult && job.resultDriveFileId && !securedResultUrl);
-
-    if (!googleAccessToken || (!needsSourceDrive && !needsResultDrive)) {
-      setDriveSourceBlobUrl(null);
-      setDriveResultBlobUrl(null);
-      setDriveMediaLoading(false);
-      setDriveMediaError(null);
-      return () => {};
-    }
-
-    setDriveMediaLoading(true);
-    setDriveMediaError(null);
-
-    (async () => {
-      try {
-        const [srcUrl, resUrl] = await Promise.all([
-          needsSourceDrive && job.sourceDriveFileId
-            ? fetchDriveFileBlobUrl(job.sourceDriveFileId, googleAccessToken)
-            : Promise.resolve(null),
-          needsResultDrive && job.resultDriveFileId
-            ? fetchDriveFileBlobUrl(job.resultDriveFileId, googleAccessToken)
-            : Promise.resolve(null),
-        ]);
-        if (!active) {
-          if (srcUrl) URL.revokeObjectURL(srcUrl);
-          if (resUrl) URL.revokeObjectURL(resUrl);
-          return;
-        }
-        createdSourceUrl = srcUrl;
-        createdResultUrl = resUrl;
-        setDriveSourceBlobUrl(srcUrl);
-        setDriveResultBlobUrl(resUrl);
-      } catch (err) {
-        if (active) {
-          const msg =
-            err instanceof Error ? err.message : 'Erro ao carregar vídeo do Google Drive.';
-          setDriveMediaError(msg);
-          onReportError?.(`Google Drive: ${msg}`, job.id);
-          setDriveSourceBlobUrl(null);
-          setDriveResultBlobUrl(null);
-        }
-      } finally {
-        if (active) {
-          setDriveMediaLoading(false);
-        }
-      }
-    })();
-
-    return () => {
-      active = false;
-      if (createdSourceUrl) URL.revokeObjectURL(createdSourceUrl);
-      if (createdResultUrl) URL.revokeObjectURL(createdResultUrl);
-    };
-  }, [
-    googleAccessToken,
-    job.sourceDriveFileId,
-    job.resultDriveFileId,
-    job.hasUploadedResult,
-    securedSourceUrl,
-    securedResultUrl,
-    driveReloadTick,
-  ]);
-
-  const effectiveResultUrl = securedResultUrl ?? driveResultBlobUrl ?? undefined;
-  const effectiveSourceUrl = securedSourceUrl ?? driveSourceBlobUrl ?? undefined;
-
-  const syncPlayState = useCallback(async (shouldPlay: boolean) => {
-    const v1 = origVideoRef.current;
-    const v2 = interpVideoRef.current;
-    if (!v1 || !v2) return;
-
-    if (!shouldPlay) {
-      v1.pause();
-      v2.pause();
-      v1.playbackRate = 1;
-      v2.playbackRate = 1;
-      if (Number.isFinite(v2.currentTime)) {
-        v1.currentTime = v2.currentTime;
-        setCompareTime(v2.currentTime);
-        setSyncDriftMs(0);
-      }
-      return;
-    }
-
-    if (v1.readyState < 3 || v2.readyState < 3) {
-      setIsBuffering(true);
-      v1.pause();
-      v2.pause();
-      return;
-    }
-
-    setIsBuffering(false);
-    v1.playbackRate = 1;
-    v2.playbackRate = 1;
-    if (Math.abs(v1.currentTime - v2.currentTime) > 0.04) {
-      v1.currentTime = v2.currentTime;
-    }
-    try {
-      await Promise.all([v2.play(), v1.play()]);
-    } catch {
-      // Autoplay or transient seek interruption
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!compareMode) return;
-    setCompareTime(0);
-    setSyncDriftMs(0);
-    setIsBuffering(true);
-    const v1 = origVideoRef.current;
-    const v2 = interpVideoRef.current;
-    if (v1 && v2) {
-      v1.currentTime = 0;
-      v2.currentTime = 0;
-      if (playing && v1.readyState >= 3 && v2.readyState >= 3) {
-        void syncPlayState(true);
-      }
-    }
-  }, [compareMode, job.id, effectiveResultUrl, playing, syncPlayState]);
-
-  useEffect(() => {
-    if (!compareMode || !playing) return;
-    let rafId = 0;
-    let lastUiUpdate = 0;
-
-    const tick = (ts: number) => {
-      const v1 = origVideoRef.current;
-      const v2 = interpVideoRef.current;
-      if (v1 && v2 && !v2.paused && !v1.paused && v1.readyState >= 2 && v2.readyState >= 2) {
-        const sync = computeVideoSyncAction(v2.currentTime, v1.currentTime);
-        if (sync.action === 'seek' && sync.targetTime !== undefined) {
-          v1.playbackRate = 1;
-          v1.currentTime = sync.targetTime;
-        } else if (v1.playbackRate !== sync.playbackRate) {
-          v1.playbackRate = sync.playbackRate;
-        }
-
-        if (ts - lastUiUpdate >= 60) {
-          lastUiUpdate = ts;
-          setCompareTime(v2.currentTime);
-          setSyncDriftMs(Math.round(Math.abs(v1.currentTime - v2.currentTime) * 1000));
-        }
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [compareMode, playing]);
-
-  const handleVideoCanPlay = () => {
-    const v1 = origVideoRef.current;
-    const v2 = interpVideoRef.current;
-    if (!v1 || !v2) return;
-    if (Number.isFinite(v2.duration) && v2.duration > 0) {
-      setCompareDuration(v2.duration);
-    }
-    if (v1.readyState >= 3 && v2.readyState >= 3) {
-      setIsBuffering(false);
-      if (playing && (v1.paused || v2.paused)) {
-        void syncPlayState(true);
-      }
-    }
-  };
-
-  const handleVideoWaiting = () => {
-    const v1 = origVideoRef.current;
-    const v2 = interpVideoRef.current;
-    setIsBuffering(true);
-    v1?.pause();
-    v2?.pause();
-  };
-
-  const handleMasterEnded = () => {
-    const v1 = origVideoRef.current;
-    const v2 = interpVideoRef.current;
-    if (!v1 || !v2) return;
-    v1.playbackRate = 1;
-    v2.playbackRate = 1;
-    v1.currentTime = 0;
-    v2.currentTime = 0;
-    setCompareTime(0);
-    if (playing) {
-      void syncPlayState(true);
-    }
-  };
-
-  const handleScrub = (nextTime: number) => {
-    const v1 = origVideoRef.current;
-    const v2 = interpVideoRef.current;
-    setCompareTime(nextTime);
-    setSyncDriftMs(0);
-    if (v2) v2.currentTime = nextTime;
-    if (v1) {
-      v1.playbackRate = 1;
-      v1.currentTime = nextTime;
-    }
-  };
-
-  const updateSplitFromPointer = (clientX: number) => {
-    const box = compareBoxRef.current;
-    if (!box) return;
-    const rect = box.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const pct = ((clientX - rect.left) / rect.width) * 100;
-    setSplitPct(Math.max(5, Math.min(95, Math.round(pct))));
-  };
-
   const chunkPlan = calculateChunkPlan(job.durationSec, job.chunkDurationSec, job.fileSizeBytes);
-  const hasRealResult = Boolean(job.hasUploadedResult && effectiveResultUrl);
-  const hasPendingDriveAuth = Boolean(
-    !googleAccessToken &&
-      ((job.hasUploadedResult && job.resultDriveFileId && !effectiveResultUrl) ||
-        (job.hasUploadedSource && job.sourceDriveFileId && !effectiveSourceUrl && !job.hasUploadedResult))
-  );
-  const driveDownloadName =
-    job.resultFileName ||
-    buildOutputFileNameWithFps(job.fileName, job.targetFps, job.codec);
   const sourceIsGif = isGifFileName(job.fileName);
-  const resultIsGif = job.codec === 'gif';
-  const canCompareVideos = Boolean(
-    hasRealResult && job.hasUploadedSource && effectiveSourceUrl && !sourceIsGif && !resultIsGif
-  );
   const conversionInfo = describeFormatConversion(job.fileName, job.codec);
-  const qa = getQualityAssuranceRecommendation({
-    width: job.width,
-    height: job.height,
-    targetFps: job.targetFps,
-    codec: job.codec,
-    crf: job.crf,
-    hasUploadedResult: Boolean(job.hasUploadedResult && (effectiveResultUrl || job.resultDriveFileId)),
-  });
   const estimatedInputFrames = Math.max(1, Math.round(job.sourceFps * job.durationSec));
 
   const commitTitleChange = async () => {
@@ -522,7 +193,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     setUploadPct(0);
     setUploadErr(null);
     setStartErr(null);
-    setCompareMode(false);
     setFpsInspectNote(null);
 
     try {
@@ -1547,434 +1217,37 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         </section>
       </div>
 
-      {/* RIGHT STUDIO MONITOR COLUMN: Step 3 (Output, Source Preview & Synchronized Comparator) */}
-      <section className="studio-surface rounded-2xl p-6 xl:col-span-5">
-        <div className="flex flex-col gap-3">
-          <div className="flex items-start gap-3">
-            <span
-              aria-hidden="true"
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-[0_0_16px_rgba(56,189,248,0.5)] ring-1 ring-white/20"
-            >
-              <Play className="h-3.5 w-3.5 fill-current" />
-            </span>
-            <div>
-              <h2 className="font-display text-base font-semibold tracking-tight text-white">
-                3. Saída do Vídeo Interpolado
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-400 leading-relaxed">
-                {hasRealResult
-                  ? `Vídeo pronto em ${job.targetFps} fps (${job.multiplier}x). Compare sincronizado ou baixe abaixo.`
-                  : job.status === 'completed'
-                    ? 'Simulação concluída. Processe um vídeo real pelo Colab para liberar o download do MP4.'
-                    : 'Assim que o Colab finalizar a interpolação, o vídeo aparecerá aqui para download.'}
-              </p>
-            </div>
-          </div>
-
-          {(hasRealResult || (job.hasUploadedSource && effectiveSourceUrl) || job.resultDriveFileId) && (
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {canCompareVideos && (
-                <button
-                  type="button"
-                  onClick={() => setCompareMode((v) => !v)}
-                  className="rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white whitespace-nowrap"
-                >
-                  {compareMode ? 'Mostrar Só Saída' : 'Comparar Antes / Depois'}
-                </button>
-              )}
-
-              {hasRealResult && effectiveResultUrl && (
-                <a
-                  href={job.resultDriveFileId ? effectiveResultUrl : `${job.resultUrl}?download=1&${tokenQuery}`}
-                  download={job.resultDriveFileId ? driveDownloadName : undefined}
-                  className="btn-emerald-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  {resultIsGif
-                    ? `Baixar GIF (${Math.min(50, job.targetFps)} fps)`
-                    : `Baixar Vídeo (${job.targetFps} fps)`}
-                </a>
-              )}
-
-              {job.resultDriveFileId && (
-                <a
-                  href={`https://drive.google.com/file/d/${encodeURIComponent(job.resultDriveFileId)}/view`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/60 hover:text-white whitespace-nowrap"
-                >
-                  <ExternalLink className="h-3.5 w-3.5 text-emerald-400" />
-                  Abrir no Drive
-                </a>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* 16:9 Cinema Monitor Viewport */}
-        <div className="mt-5 overflow-hidden rounded-xl border border-indigo-300/[0.16] bg-[#050814]">
-          {hasRealResult && effectiveResultUrl ? (
-            compareMode && canCompareVideos && effectiveSourceUrl ? (
-              <div
-                ref={compareContainerRef}
-                data-testid="video-compare-container"
-                className={
-                  isCompareFullscreen
-                    ? 'fixed inset-0 z-50 flex h-screen w-screen flex-col bg-[#040712]'
-                    : 'flex flex-col'
-                }
-              >
-                <div
-                  ref={compareBoxRef}
-                  onPointerDown={(e) => {
-                    draggingSplitRef.current = true;
-                    updateSplitFromPointer(e.clientX);
-                  }}
-                  onPointerMove={(e) => {
-                    if (draggingSplitRef.current) updateSplitFromPointer(e.clientX);
-                  }}
-                  onPointerUp={() => {
-                    draggingSplitRef.current = false;
-                  }}
-                  onPointerLeave={() => {
-                    draggingSplitRef.current = false;
-                  }}
-                  className={`relative w-full overflow-hidden select-none cursor-ew-resize bg-black ${
-                    isCompareFullscreen ? 'flex-1 min-h-0' : 'aspect-video'
-                  }`}
-                >
-                  <video
-                    ref={interpVideoRef}
-                    src={effectiveResultUrl}
-                    muted
-                    playsInline
-                    preload="auto"
-                    onCanPlay={handleVideoCanPlay}
-                    onLoadedMetadata={handleVideoCanPlay}
-                    onWaiting={handleVideoWaiting}
-                    onEnded={handleMasterEnded}
-                    className="h-full w-full object-contain pointer-events-none"
-                  />
-                  <div
-                    className="absolute inset-0 overflow-hidden pointer-events-none"
-                    style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
-                  >
-                    <video
-                      ref={origVideoRef}
-                      src={effectiveSourceUrl}
-                      muted
-                      playsInline
-                      preload="auto"
-                      onCanPlay={handleVideoCanPlay}
-                      onWaiting={handleVideoWaiting}
-                      className="h-full w-full object-contain"
-                    />
-                  </div>
-                  <div
-                    className="pointer-events-none absolute inset-y-0 w-0.5 bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)]"
-                    style={{ left: `${splitPct}%` }}
-                  />
-                  <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-slate-200">
-                    Original · {job.sourceFps} fps
-                  </span>
-                  <span className="pointer-events-none absolute right-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
-                    Interpolado · {job.targetFps} fps
-                  </span>
-                  {isBuffering && (
-                    <span className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded bg-black/80 px-2.5 py-1 text-[11px] text-sky-300">
-                      Sincronizando quadros...
-                    </span>
-                  )}
-                </div>
-
-                {/* Synchronized Timeline Scrubber */}
-                <div className="flex items-center gap-3 border-t border-white/[0.06] bg-[#0A0F1A] px-4 py-2.5 shrink-0">
-                  <span className="font-mono text-[11px] text-slate-300 tabular-nums shrink-0">
-                    {formatVideoClock(compareTime)}
-                  </span>
-                  <input
-                    aria-label="Linha do tempo sincronizada"
-                    type="range"
-                    min={0}
-                    max={compareDuration > 0 ? compareDuration : job.durationSec}
-                    step={0.01}
-                    value={Math.min(compareTime, compareDuration > 0 ? compareDuration : job.durationSec)}
-                    onChange={(e) => handleScrub(Number(e.target.value))}
-                    className="w-full accent-sky-400"
-                  />
-                  <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
-                    {formatVideoClock(compareDuration > 0 ? compareDuration : job.durationSec)}
-                  </span>
-                </div>
-
-                {/* Play/Pause, Split & Fullscreen Controls */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2.5 shrink-0">
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !playing;
-                        setPlaying(next);
-                        void syncPlayState(next);
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#141B29] px-3 py-1.5 text-xs text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white"
-                    >
-                      {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-                      {playing ? 'Pausar' : 'Reproduzir'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleScrub(0)}
-                      className="rounded-md border border-white/[0.08] bg-[#141B29] px-2.5 py-1.5 text-[11px] text-slate-400 transition-colors hover:text-white"
-                    >
-                      Início
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2 flex-1 min-w-[140px] max-w-xs">
-                    <span className="text-[11px] text-slate-400 whitespace-nowrap">Divisor</span>
-                    <input
-                      aria-label="Divisor Antes e Depois"
-                      type="range"
-                      min={5}
-                      max={95}
-                      value={splitPct}
-                      onChange={(e) => setSplitPct(Number(e.target.value))}
-                      className="w-full accent-sky-400"
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                      {isBuffering ? 'Sincronizando...' : `Sync Δ ${syncDriftMs} ms`}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void toggleCompareFullscreen()}
-                      aria-label={isCompareFullscreen ? 'Sair da tela cheia' : 'Abrir comparação em tela cheia'}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-indigo-300/[0.18] bg-[#141B29] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white whitespace-nowrap"
-                    >
-                      {isCompareFullscreen ? (
-                        <>
-                          <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
-                          Sair da tela cheia
-                        </>
-                      ) : (
-                        <>
-                          <Maximize2 className="h-3.5 w-3.5 text-sky-400" />
-                          Tela cheia
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : resultIsGif ? (
-              <div className="relative bg-black">
-                <img
-                  key={effectiveResultUrl}
-                  src={effectiveResultUrl}
-                  alt={job.title}
-                  className="aspect-video w-full bg-black object-contain"
-                />
-                <span className="pointer-events-none absolute right-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
-                  GIF Interpolado · {Math.min(50, job.targetFps)} fps
-                </span>
-              </div>
-            ) : (
-              <video
-                key={effectiveResultUrl}
-                src={effectiveResultUrl}
-                controls
-                playsInline
-                className="aspect-video w-full bg-black object-contain"
-              />
-            )
-          ) : driveMediaLoading ? (
-            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/12 text-sky-300 animate-pulse">
-                <Cloud className="h-5 w-5" />
-              </div>
-              <p className="mt-3.5 font-display text-sm font-semibold text-white">
-                Carregando vídeo direto do seu Google Drive...
-              </p>
-              <p className="mt-1 max-w-xs text-xs text-slate-400 leading-relaxed">
-                Transferência direta navegador ↔ Google Drive sem passar pelo servidor.
-              </p>
-            </div>
-          ) : driveMediaError ? (
-            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
-              <AlertCircle className="h-8 w-8 text-rose-400" />
-              <p className="mt-3 font-display text-sm font-semibold text-white">
-                Não foi possível ler o vídeo do Google Drive
-              </p>
-              <p className="mt-1 max-w-xs text-xs text-rose-300 leading-relaxed">{driveMediaError}</p>
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setDriveReloadTick((t) => t + 1)}
-                  className="rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-white hover:border-sky-400/60"
-                >
-                  Tentar carregar novamente
-                </button>
-                {onGoogleConnect && (
-                  <GoogleSignInButton
-                    onClick={() => void onGoogleConnect()}
-                    disabled={colabBusy}
-                    label={colabBusy ? 'Conectando...' : 'Reconectar com Google'}
-                  />
-                )}
-              </div>
-            </div>
-          ) : hasPendingDriveAuth ? (
-            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-emerald-400/35 bg-emerald-500/12 text-emerald-300">
-                <Cloud className="h-5 w-5" />
-              </div>
-              <p className="mt-3.5 font-display text-sm font-semibold text-white">
-                {job.hasUploadedResult ? 'Vídeo salvo no seu Google Drive' : 'Vídeo de entrada no Google Drive'}
-              </p>
-              <p className="mt-1 max-w-xs text-xs text-slate-300 leading-relaxed">
-                Conecte sua conta Google para assistir e baixar direto do Drive (0 MB no servidor).
-              </p>
-              {onGoogleConnect && (
-                <div className="mt-4">
-                  <GoogleSignInButton
-                    onClick={() => void onGoogleConnect()}
-                    disabled={colabBusy}
-                    label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
-                  />
-                </div>
-              )}
-            </div>
-          ) : job.hasUploadedSource && effectiveSourceUrl ? (
-            <div className="relative bg-black">
-              {sourceIsGif ? (
-                <img
-                  key={effectiveSourceUrl}
-                  src={effectiveSourceUrl}
-                  alt={job.title}
-                  className="aspect-video w-full bg-black object-contain"
-                />
-              ) : (
-                <video
-                  key={effectiveSourceUrl}
-                  src={effectiveSourceUrl}
-                  controls
-                  playsInline
-                  className="aspect-video w-full bg-black object-contain"
-                />
-              )}
-              <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] text-slate-200">
-                Original · {job.sourceFps} fps{sourceIsGif ? ' (GIF)' : ''}
-              </span>
-            </div>
-          ) : (
-            <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/12 text-sky-300 shadow-[0_0_24px_-4px_rgba(56,189,248,0.5)]">
-                <MonitorPlay className="h-5 w-5" />
-              </div>
-              <p className="mt-3.5 font-display text-sm font-semibold text-white">
-                Monitor de Saída e Comparação
-              </p>
-              <p className="mt-1 max-w-xs text-xs text-slate-400 leading-relaxed">
-                Aguardando arquivo final processado pelo Colab ({job.targetFps} fps · {job.codec.toUpperCase()}).
-              </p>
-              <p className="mt-3 font-mono text-xs font-semibold text-sky-300 tabular-nums">
-                {job.sourceFps} fps → {job.targetFps} fps ({job.multiplier}x)
-              </p>
-            </div>
-          )}
-        </div>
-
-        {/* Clean Specification Hairline Table */}
-        <dl className="mt-3.5 divide-y divide-indigo-300/[0.08] border-t border-indigo-300/[0.08] text-xs">
-          <div className="flex items-center justify-between py-2">
-            <dt className="inline-flex items-center gap-2 text-slate-400">
-              <Film className="h-3.5 w-3.5 text-sky-400/80" aria-hidden="true" />
-              Taxa de quadros
-            </dt>
-            <dd className="font-mono font-semibold text-white tabular-nums">
-              {job.sourceFps} → {job.targetFps} fps ({job.multiplier}x)
-            </dd>
-          </div>
-          <div className="flex items-center justify-between py-2">
-            <dt className="inline-flex items-center gap-2 text-slate-400">
-              <Cpu className="h-3.5 w-3.5 text-indigo-400/85" aria-hidden="true" />
-              Modelo de IA
-            </dt>
-            <dd className="font-medium text-slate-100">{ENGINE_LABELS[job.engine]}</dd>
-          </div>
-          <div className="flex items-center justify-between py-2">
-            <dt className="inline-flex items-center gap-2 text-slate-400">
-              <FileVideo className="h-3.5 w-3.5 text-violet-400/85" aria-hidden="true" />
-              Formato de saída
-            </dt>
-            <dd className="font-medium text-slate-100">{CODEC_LABELS[job.codec]}</dd>
-          </div>
-          <div className="flex items-center justify-between py-2">
-            <dt className="inline-flex items-center gap-2 text-slate-400">
-              <Layers className="h-3.5 w-3.5 text-sky-400/80" aria-hidden="true" />
-              Segmentação Colab
-            </dt>
-            <dd className="font-mono text-slate-200 tabular-nums">
-              {job.chunkDurationSec > 0 ? `Partes de ${job.chunkDurationSec}s` : 'Sem dividir'}
-            </dd>
-          </div>
-        </dl>
-
-        {/* Quality Assurance Recommendation Indicator */}
-        <div
-          data-testid="quality-assurance-indicator"
-          className={`mt-3.5 rounded-xl border px-4 py-3 ${
-            hasRealResult
-              ? 'border-emerald-400/35 bg-emerald-950/20 shadow-[0_0_24px_-10px_rgba(16,185,129,0.45)]'
-              : 'border-indigo-300/[0.14] bg-[#070B1A]/90'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ShieldCheck
-                className={`h-4 w-4 shrink-0 ${
-                  hasRealResult ? 'text-emerald-400' : 'text-sky-400'
-                }`}
-              />
-              <h3 className="font-display text-xs font-semibold tracking-tight text-white">
-                {qa.label}
-              </h3>
-            </div>
-            <span
-              className={`font-mono text-[11px] font-medium ${
-                hasRealResult ? 'text-emerald-300' : 'text-sky-300'
-              }`}
-            >
-              {qa.statusLabel}
-            </span>
-          </div>
-
-          <dl className="mt-2 divide-y divide-indigo-300/[0.08] border-t border-indigo-300/[0.08] text-xs">
-            <div className="flex items-center justify-between gap-3 py-1.5">
-              <dt className="text-slate-400 shrink-0">Codec ideal</dt>
-              <dd className="truncate text-right font-mono text-[11px] font-medium text-slate-100">
-                {qa.recommendedCodec}
-              </dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 py-1.5">
-              <dt className="text-slate-400 shrink-0">Bitrate ideal</dt>
-              <dd className="text-right font-mono text-[11px] font-medium text-slate-100 tabular-nums">
-                {qa.idealBitrateRange} · {qa.crfGuidance}
-              </dd>
-            </div>
-          </dl>
-
-          <p className="mt-2 text-xs leading-relaxed text-slate-300">
-            {qa.downloadAdvice}
-          </p>
-          <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
-            {qa.sharingNote}
-          </p>
-        </div>
-      </section>
+      {/* RIGHT STUDIO MONITOR COLUMN: Step 3 (Memoized Output, Source Preview & Synchronized Comparator) */}
+      <VideoMonitor
+        jobId={job.id}
+        title={job.title}
+        fileName={job.fileName}
+        fileSizeBytes={job.fileSizeBytes}
+        token={job.token}
+        sourceFps={job.sourceFps}
+        targetFps={job.targetFps}
+        multiplier={job.multiplier}
+        durationSec={job.durationSec}
+        width={job.width}
+        height={job.height}
+        engine={job.engine}
+        codec={job.codec}
+        crf={job.crf}
+        chunkDurationSec={job.chunkDurationSec}
+        status={job.status}
+        hasUploadedSource={job.hasUploadedSource}
+        hasUploadedResult={job.hasUploadedResult}
+        sourceUrl={job.sourceUrl}
+        resultUrl={job.resultUrl}
+        resultFileName={job.resultFileName}
+        sourceDriveFileId={job.sourceDriveFileId}
+        resultDriveFileId={job.resultDriveFileId}
+        completedAt={job.completedAt}
+        googleAccessToken={googleAccessToken}
+        colabBusy={colabBusy}
+        onGoogleConnect={onGoogleConnect}
+        onReportError={onReportError}
+      />
     </div>
   );
 };
