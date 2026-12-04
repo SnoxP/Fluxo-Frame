@@ -32,12 +32,13 @@ import {
   COLAB_SILENT_TIMEOUT_MS,
   ColabMcpClient,
   ColabMcpError,
+  buildColabProcessCheckPython,
+  buildDetachedColabLauncher,
   evaluateColabSilentWatchdog,
   isAiStudioOrPrivateUrl,
   isReusableDeadlineOrTransientError,
   parseColabGpuInspectOutput,
   selectGpuSpecs,
-  shouldMonitorActiveColabAfterError,
   translateColabErrorToPortuguese,
   verifyGoogleOAuthToken,
 } from './src/utils/colabMcp.ts';
@@ -1647,21 +1648,26 @@ async function startServer() {
       });
 
       let keepaliveClient: ColabMcpClient | null = null;
+      const getKeepaliveClient = async (): Promise<ColabMcpClient> => {
+        if (!keepaliveClient) {
+          keepaliveClient = new ColabMcpClient({
+            accessToken: googleToken,
+            projectId: GOOGLE_CLOUD_PROJECT_ID,
+          });
+          await keepaliveClient.initialize();
+        }
+        return keepaliveClient;
+      };
+
       const sendColabKeepalive = async () => {
         if (keepaliveStopped || keepaliveInFlight || !isJobStillActive()) return;
         keepaliveInFlight = true;
         try {
-          if (!keepaliveClient) {
-            keepaliveClient = new ColabMcpClient({
-              accessToken: googleToken,
-              projectId: GOOGLE_CLOUD_PROJECT_ID,
-            });
-            await keepaliveClient.initialize();
-          }
+          const kaClient = await getKeepaliveClient();
           if (keepaliveStopped || !isJobStillActive()) return;
-          await keepaliveClient.getRuntime(runtime.name).catch(() => null);
+          await kaClient.getRuntime(runtime.name).catch(() => null);
           if (!keepaliveSessionName) {
-            keepaliveSessionName = await keepaliveClient.createSession(runtime.name);
+            keepaliveSessionName = await kaClient.createSession(runtime.name);
             const curRt = googleColabRuntimes.get(ownerId);
             if (curRt && curRt.runtimeName === runtime.name) {
               googleColabRuntimes.set(ownerId, {
@@ -1671,7 +1677,7 @@ async function startServer() {
               });
             }
           }
-          await keepaliveClient.executeCode({
+          await kaClient.executeCode({
             session: keepaliveSessionName,
             code: COLAB_KEEPALIVE_PYTHON,
             executionId: crypto.randomUUID(),
@@ -1680,6 +1686,8 @@ async function startServer() {
           const kaMsg = kaErr instanceof Error ? kaErr.message.toLowerCase() : '';
           if (kaMsg.includes('not_found') || kaMsg.includes('404') || kaMsg.includes('session')) {
             keepaliveSessionName = '';
+          } else {
+            keepaliveClient = null;
           }
         } finally {
           keepaliveInFlight = false;
@@ -1695,21 +1703,21 @@ async function startServer() {
       const pythonCode = buildColabSnippet(latestJob, resolvedApiBase, {
         driveAccessToken: googleToken,
       });
-      const executionId = crypto.randomUUID();
+      const launcherCode = buildDetachedColabLauncher(pythonCode, jobId);
       updateJobState({
         status: 'running',
         stage: 'connecting_gpu',
         progressPercent: 8,
-        logMessage: `Sessão Colab pronta. Executando pipeline RIFE em paralelo (servidor: ${resolvedApiBase})...`,
+        logMessage: `Sessão Colab pronta. Iniciando pipeline RIFE em segundo plano (servidor: ${resolvedApiBase})...`,
         logLevel: 'info',
       });
 
       const execStartedAt = Date.now();
       let attempt = 0;
       let recreatedSession = false;
-      let completedViaMonitor = false;
+      let launchedInMonitor = false;
       let execRes: { stdout: string; stderr: string; executionError: string | null } | null = null;
-      while (attempt < 12) {
+      while (attempt < 4) {
         const current = isJobStillActive();
         if (!current) return;
         workerStates.set(ownerId, {
@@ -1721,8 +1729,8 @@ async function startServer() {
         try {
           execRes = await client.executeCode({
             session: sessionName,
-            code: pythonCode,
-            executionId,
+            code: launcherCode,
+            executionId: crypto.randomUUID(),
           });
           break;
         } catch (err) {
@@ -1749,104 +1757,12 @@ async function startServer() {
             continue;
           }
 
-          if (
-            shouldMonitorActiveColabAfterError({
-              errorMessage: msg,
-              execStartedAtMs: execStartedAt,
-              lastWebhookAtMs: lastHookMs,
-              currentStage: current.stage,
-            })
-          ) {
-            updateJobState({
-              logMessage:
-                'Conexão de controle com o Colab oscilou; mantendo sessão aquecida e acompanhamento ao vivo pelo progresso da GPU...',
-              logLevel: 'info',
-            });
-
-            let lastRuntimeCheckMs = 0;
-            let keepaliveNoticeSent = false;
-            while (true) {
-              await new Promise((r) => setTimeout(r, 3000));
-              const watched = jobs.find((j) => j.id === jobId);
-              if (
-                !watched ||
-                canceledJobIds.has(jobId) ||
-                watched.status === 'completed' ||
-                watched.hasUploadedResult ||
-                watched.status === 'waiting_colab' ||
-                watched.status === 'error'
-              ) {
-                completedViaMonitor = true;
-                break;
-              }
-
-              workerStates.set(ownerId, {
-                lastSeenMs: Date.now(),
-                lastSeenAt: new Date().toISOString(),
-                gpuName: gpuLabel,
-                vramTotalMb: workerStates.get(ownerId)?.vramTotalMb ?? null,
-              });
-
-              const latestHook = Math.max(lastColabWebhookMs.get(jobId) ?? 0, execStartedAt);
-              const silentMs = Date.now() - latestHook;
-
-              if (silentMs > 45_000 && Date.now() - lastRuntimeCheckMs > 30_000) {
-                lastRuntimeCheckMs = Date.now();
-                try {
-                  const rtInfo = await client.getRuntime(runtime.name);
-                  const decision = !rtInfo
-                    ? 'runtime_dead'
-                    : evaluateColabSilentWatchdog({
-                        silentMs,
-                        runtimeState: rtInfo.state,
-                      });
-                  if (decision === 'runtime_dead') {
-                    await new Promise((r) => setTimeout(r, 2500));
-                    const recheck = jobs.find((j) => j.id === jobId);
-                    if (
-                      recheck &&
-                      !canceledJobIds.has(jobId) &&
-                      recheck.status !== 'completed' &&
-                      !recheck.hasUploadedResult &&
-                      recheck.status !== 'error' &&
-                      recheck.status !== 'waiting_colab'
-                    ) {
-                      updateJobState({
-                        status: 'error',
-                        errorMessage:
-                          'O runtime do Google Colab foi encerrado inesperadamente durante o processamento.',
-                        logMessage:
-                          'O runtime do Google Colab encerrou ou desconectou durante o processamento.',
-                        logLevel: 'error',
-                      });
-                    }
-                    completedViaMonitor = true;
-                    break;
-                  }
-                  if (!keepaliveNoticeSent && silentMs > 90_000) {
-                    keepaliveNoticeSent = true;
-                    updateJobState({
-                      logMessage:
-                        'Runtime do Colab segue ativo; mantendo sessão aquecida enquanto a GPU conclui o processamento...',
-                      logLevel: 'info',
-                    });
-                  }
-                } catch {
-                  // Ignore transient MCP polling error while checking runtime health
-                }
-              }
-
-              if (evaluateColabSilentWatchdog({ silentMs, timeoutMs: COLAB_SILENT_TIMEOUT_MS }) === 'silent_timeout') {
-                throw new Error('O Google Colab ficou sem responder por mais de 10 minutos.');
-              }
-            }
-
-            if (completedViaMonitor) {
-              break;
-            }
+          if (lastHookMs >= execStartedAt) {
+            launchedInMonitor = true;
+            break;
           }
 
-          if (isReusableDeadlineOrTransientError(msg) && isJobStillActive()) {
+          if (isReusableDeadlineOrTransientError(msg) && attempt < 3 && isJobStillActive()) {
             attempt += 1;
             await new Promise((r) => setTimeout(r, 1200));
             continue;
@@ -1855,50 +1771,141 @@ async function startServer() {
         }
       }
 
-      if (completedViaMonitor) {
-        return;
-      }
-
-      let finalCheck = jobs.find((j) => j.id === jobId);
-      if (!finalCheck || canceledJobIds.has(jobId) || finalCheck.status === 'completed' || finalCheck.hasUploadedResult || finalCheck.status === 'error' || finalCheck.status === 'waiting_colab') {
-        return;
-      }
-
-      if (execRes?.executionError) {
+      if (!launchedInMonitor && execRes?.executionError) {
         const translated = translateColabErrorToPortuguese(execRes.executionError);
         updateJobState({
           status: 'error',
           errorMessage: translated,
-          logMessage: `Erro durante execução no Colab: ${translated}`,
+          logMessage: `Erro ao iniciar execução no Colab: ${translated}`,
           logLevel: 'error',
         });
         return;
       }
 
-      // Brief grace wait in case the final upload webhook (/result or /result/drive) arrives right as execute_code returns
-      for (let waitIdx = 0; waitIdx < 12; waitIdx++) {
-        await new Promise((r) => setTimeout(r, 1000));
-        finalCheck = jobs.find((j) => j.id === jobId);
+      let checkClient: ColabMcpClient | null = client;
+      let lastRuntimeCheckMs = 0;
+      let keepaliveNoticeSent = false;
+      while (true) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const watched = jobs.find((j) => j.id === jobId);
         if (
-          !finalCheck ||
+          !watched ||
           canceledJobIds.has(jobId) ||
-          finalCheck.status === 'completed' ||
-          finalCheck.hasUploadedResult ||
-          finalCheck.status === 'error' ||
-          finalCheck.status === 'waiting_colab'
+          watched.status === 'completed' ||
+          watched.hasUploadedResult ||
+          watched.status === 'waiting_colab' ||
+          watched.status === 'error'
         ) {
           return;
         }
-      }
 
-      updateJobState({
-        status: 'error',
-        errorMessage:
-          'A execução no Google Colab terminou sem enviar o vídeo final ao servidor. Verifique se a URL pública do site está acessível.',
-        logMessage:
-          'Execução finalizada sem upload de resultado. Confirme que o Colab consegue alcançar a URL pública do FluxoFrame.',
-        logLevel: 'error',
-      });
+        workerStates.set(ownerId, {
+          lastSeenMs: Date.now(),
+          lastSeenAt: new Date().toISOString(),
+          gpuName: gpuLabel,
+          vramTotalMb: workerStates.get(ownerId)?.vramTotalMb ?? null,
+        });
+
+        const latestHook = Math.max(lastColabWebhookMs.get(jobId) ?? 0, execStartedAt);
+        const silentMs = Date.now() - latestHook;
+
+        if (silentMs > 45_000 && Date.now() - lastRuntimeCheckMs > 30_000) {
+          lastRuntimeCheckMs = Date.now();
+          try {
+            if (!checkClient) {
+              checkClient = new ColabMcpClient({
+                accessToken: googleToken,
+                projectId: GOOGLE_CLOUD_PROJECT_ID,
+              });
+              await checkClient.initialize();
+            }
+            const rtInfo = await checkClient.getRuntime(runtime.name);
+            const decision = !rtInfo
+              ? 'runtime_dead'
+              : evaluateColabSilentWatchdog({
+                  silentMs,
+                  runtimeState: rtInfo.state,
+                });
+            if (decision === 'runtime_dead') {
+              await new Promise((r) => setTimeout(r, 2500));
+              const recheck = jobs.find((j) => j.id === jobId);
+              if (
+                recheck &&
+                !canceledJobIds.has(jobId) &&
+                recheck.status !== 'completed' &&
+                !recheck.hasUploadedResult &&
+                recheck.status !== 'error' &&
+                recheck.status !== 'waiting_colab'
+              ) {
+                updateJobState({
+                  status: 'error',
+                  errorMessage:
+                    'O runtime do Google Colab foi encerrado inesperadamente durante o processamento.',
+                  logMessage:
+                    'O runtime do Google Colab encerrou ou desconectou durante o processamento.',
+                  logLevel: 'error',
+                });
+              }
+              return;
+            }
+
+            if (silentMs > 55_000) {
+              const procCheck = await checkClient
+                .executeCode({
+                  session: sessionName,
+                  code: buildColabProcessCheckPython(jobId),
+                  executionId: crypto.randomUUID(),
+                })
+                .catch(() => null);
+
+              if (procCheck?.stdout && procCheck.stdout.includes('FLUXO_PROC_DEAD:')) {
+                await new Promise((r) => setTimeout(r, 2500));
+                const recheck = jobs.find((j) => j.id === jobId);
+                if (
+                  recheck &&
+                  !canceledJobIds.has(jobId) &&
+                  recheck.status !== 'completed' &&
+                  !recheck.hasUploadedResult &&
+                  recheck.status !== 'error' &&
+                  recheck.status !== 'waiting_colab'
+                ) {
+                  const markerIdx = procCheck.stdout.indexOf('FLUXO_PROC_DEAD:');
+                  const rawTail = procCheck.stdout
+                    .slice(markerIdx + 'FLUXO_PROC_DEAD:'.length)
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(-260);
+                  const errMsg = rawTail
+                    ? `O processo no Google Colab encerrou antes de concluir: ${rawTail}`
+                    : 'O processo no Google Colab encerrou inesperadamente durante a etapa atual.';
+                  updateJobState({
+                    status: 'error',
+                    errorMessage: errMsg,
+                    logMessage: errMsg,
+                    logLevel: 'error',
+                  });
+                }
+                return;
+              }
+            }
+
+            if (!keepaliveNoticeSent && silentMs > 90_000) {
+              keepaliveNoticeSent = true;
+              updateJobState({
+                logMessage:
+                  'Runtime e processo do Colab seguem ativos em segundo plano; mantendo sessão aquecida enquanto a GPU conclui...',
+                logLevel: 'info',
+              });
+            }
+          } catch {
+            checkClient = null;
+          }
+        }
+
+        if (evaluateColabSilentWatchdog({ silentMs, timeoutMs: COLAB_SILENT_TIMEOUT_MS }) === 'silent_timeout') {
+          throw new Error('O Google Colab ficou sem responder por mais de 10 minutos.');
+        }
+      }
     } catch (err) {
       if (canceledJobIds.has(jobId)) return;
       const current = jobs.find((j) => j.id === jobId);

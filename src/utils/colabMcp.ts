@@ -92,9 +92,88 @@ export function isReusableDeadlineOrTransientError(message: string): boolean {
   );
 }
 
-export const COLAB_KEEPALIVE_INTERVAL_MS = 65_000;
+export const COLAB_KEEPALIVE_INTERVAL_MS = 45_000;
 export const COLAB_SILENT_TIMEOUT_MS = 600_000;
 export const COLAB_KEEPALIVE_PYTHON = 'import time; print("ff_keepalive", int(time.time()))';
+
+function sanitizeColabJobSlug(jobId: string): string {
+  return jobId.replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
+}
+
+export function buildDetachedColabLauncher(pythonCode: string, jobId: string): string {
+  const safeJob = sanitizeColabJobSlug(jobId);
+  const b64 = Buffer.from(pythonCode, 'utf8').toString('base64');
+  return [
+    'import base64, glob, os, subprocess, sys, time',
+    '_base_dir = "/content" if os.path.isdir("/content") else "."',
+    `for _old in glob.glob(os.path.join(_base_dir, "_fluxo_*")):`,
+    '    try:',
+    '        if time.time() - os.path.getmtime(_old) > 86400:',
+    '            os.remove(_old)',
+    '    except Exception:',
+    '        pass',
+    `_script_path = os.path.join(_base_dir, "_fluxo_${safeJob}.py")`,
+    `_log_path = os.path.join(_base_dir, "_fluxo_${safeJob}.log")`,
+    `with open(_script_path, "wb") as _sf:`,
+    `    _sf.write(base64.b64decode("${b64}"))`,
+    '_log_fh = open(_log_path, "wb")',
+    '_proc = subprocess.Popen(',
+    '    [sys.executable, "-u", _script_path],',
+    '    stdin=subprocess.DEVNULL,',
+    '    stdout=_log_fh,',
+    '    stderr=subprocess.STDOUT,',
+    '    cwd=_base_dir,',
+    '    start_new_session=True,',
+    '    close_fds=True,',
+    ')',
+    '_log_fh.close()',
+    'time.sleep(1.5)',
+    '_rc = _proc.poll()',
+    'if _rc is not None:',
+    '    try:',
+    '        with open(_log_path, "r", encoding="utf-8", errors="ignore") as _lf:',
+    '            _tail = _lf.read()[-800:].strip()',
+    '    except Exception:',
+    '        _tail = ""',
+    '    raise RuntimeError(f"Pipeline Colab encerrou na inicializacao (codigo {_rc}): {_tail}")',
+    'print(f"FLUXO_LAUNCHED:{_proc.pid}")',
+  ].join('\n');
+}
+
+export function buildColabProcessCheckPython(jobId: string): string {
+  const safeJob = sanitizeColabJobSlug(jobId);
+  return [
+    'import os',
+    '_base_dir = "/content" if os.path.isdir("/content") else "."',
+    `_target = "_fluxo_${safeJob}.py"`,
+    `_log_path = os.path.join(_base_dir, "_fluxo_${safeJob}.log")`,
+    '_alive_pid = None',
+    'for _entry in os.listdir("/proc"):',
+    '    if not _entry.isdigit():',
+    '        continue',
+    '    try:',
+    '        with open(f"/proc/{_entry}/cmdline", "rb") as _cf:',
+    '            _cmd = _cf.read().decode("utf-8", errors="ignore")',
+    '        if _target in _cmd:',
+    '            with open(f"/proc/{_entry}/status", "r", encoding="utf-8", errors="ignore") as _stf:',
+    '                _st = _stf.read()',
+    '            if "State:\\tZ" not in _st and "State:\\tX" not in _st:',
+    '                _alive_pid = _entry',
+    '                break',
+    '    except Exception:',
+    '        continue',
+    'if _alive_pid:',
+    '    print(f"FLUXO_PROC_ALIVE:{_alive_pid}")',
+    'else:',
+    '    _tail = ""',
+    '    try:',
+    '        with open(_log_path, "r", encoding="utf-8", errors="ignore") as _lf:',
+    '            _tail = _lf.read()[-500:].strip()',
+    '    except Exception:',
+    '        pass',
+    '    print("FLUXO_PROC_DEAD:" + _tail)',
+  ].join('\n');
+}
 
 export type ColabMonitorDecision = 'ok' | 'runtime_dead' | 'silent_timeout';
 

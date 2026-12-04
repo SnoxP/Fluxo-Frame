@@ -774,4 +774,21 @@ test('Generated Colab Python scripts and embedded runner parse cleanly and enfor
   assert.equal(res.status, 0, res.stderr || res.stdout || 'python3 validation failed');
 });
 
+test('Colab snippets cleanly separate Step 2/3/4 progress, enable Direct Stream Copy for H.264/MOV, and catch BaseException', () => {
+  const singlePy = buildColabSnippet(sampleJob, 'https://fluxo-frame.onrender.com');
+  const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_steps');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /256x256:d=0\.05,format=yuv420p/);
+    assert.match(py, /FLUXO_TARGET_CODEC/);
+    assert.match(py, /FLUXO_TARGET_CRF/);
+    assert.match(py, /Normalizando vídeo de entrada antes da GPU:/);
+    assert.doesNotMatch(py, /"extracting_frames",\s*pct_now,\s*shown_frames,\s*est_norm_frames/);
+    assert.match(py, /pct = 28\.0 \+ overall_frac \* 58\.0/);
+    assert.match(py, /Interpolação GPU 100% concluída/);
+    assert.match(py, /\("Direct Stream Copy",\s*\["-c:v",\s*"copy"\]\)/);
+    assert.match(py, /except BaseException as e:/);
+  }
+});
+
 

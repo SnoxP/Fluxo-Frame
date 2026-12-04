@@ -5,7 +5,9 @@ import {
   COLAB_KEEPALIVE_PYTHON,
   COLAB_SILENT_TIMEOUT_MS,
   ColabMcpClient,
+  buildColabProcessCheckPython,
   buildColabSiteUrl,
+  buildDetachedColabLauncher,
   evaluateColabSilentWatchdog,
   isAiStudioOrPrivateUrl,
   isReusableDeadlineOrTransientError,
@@ -17,6 +19,7 @@ import {
   shouldMonitorActiveColabAfterError,
   translateColabErrorToPortuguese,
 } from './colabMcp.ts';
+import { spawnSync } from 'node:child_process';
 
 test('parseMcpRpcResponse parses both JSON-RPC and SSE data payloads', () => {
   const plain = parseMcpRpcResponse(
@@ -308,5 +311,28 @@ test('keepalive constants and evaluateColabSilentWatchdog enforce 10-minute sile
   assert.equal(evaluateColabSilentWatchdog({ silentMs: 45_000, runtimeState: 'ERROR' }), 'runtime_dead');
   assert.equal(evaluateColabSilentWatchdog({ silentMs: 45_000, runtimeState: 'DELETING' }), 'runtime_dead');
   assert.equal(evaluateColabSilentWatchdog({ silentMs: 45_000, runtimeState: 'TERMINATED' }), 'runtime_dead');
+});
+
+test('buildDetachedColabLauncher and buildColabProcessCheckPython generate valid detached Python scripts', () => {
+  const launcher = buildDetachedColabLauncher('print("hello_fluxo")\n', 'job_abc/123');
+  assert.match(launcher, /_fluxo_job_abc123\.py/);
+  assert.match(launcher, /start_new_session=True/);
+  assert.match(launcher, /stdin=subprocess\.DEVNULL/);
+  assert.match(launcher, /FLUXO_LAUNCHED:/);
+
+  const checker = buildColabProcessCheckPython('job_abc/123');
+  assert.match(checker, /_fluxo_job_abc123\.py/);
+  assert.match(checker, /FLUXO_PROC_ALIVE:/);
+  assert.match(checker, /FLUXO_PROC_DEAD:/);
+
+  const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+  if (pyCheck.status === 0) {
+    const parseRes = spawnSync(
+      'python3',
+      ['-c', 'import ast, json, sys; d=json.load(sys.stdin); ast.parse(d["l"]); ast.parse(d["c"])'],
+      { input: JSON.stringify({ l: launcher, c: checker }), encoding: 'utf8' }
+    );
+    assert.equal(parseRes.status, 0, parseRes.stderr || 'Python AST parse failed');
+  }
 });
 

@@ -1164,7 +1164,7 @@ def has_nvenc_encoder():
         res = subprocess.run(
             [
                 "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=black:s=128x128:d=0.05",
+                "-f", "lavfi", "-i", "color=black:s=256x256:d=0.05,format=yuv420p",
                 "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-"
             ],
             stdin=subprocess.DEVNULL,
@@ -1260,10 +1260,17 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                 self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
+            target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
+            target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
-            if use_nvenc:
-                enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
-            enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
+            if target_codec in ("h264", "mov"):
+                if use_nvenc:
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p"])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p"])
+            else:
+                if use_nvenc:
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
             for enc_args in enc_candidates:
                 err_fh = None
                 proc = None
@@ -1829,7 +1836,7 @@ try:
                 "-c:v", "copy", "-an", "parts_in/part_0000.mp4"
             ], "preparar MP4")
     else:
-        report("extracting_frames", 22, 0, est_norm_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando {ORIG_EXT.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
+        report("extracting_frames", 22, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando {ORIG_EXT.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
         gop = max(2, int(round(base_fps * 2)))
         norm_tail = ["-f", "segment", "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if effective_chunk_sec > 0 else ["parts_in/part_0000.mp4"]
         norm_base = [
@@ -1837,14 +1844,16 @@ try:
             "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
             "-vsync", "cfr", "-r", fps_str,
         ]
-        norm_start_ts = time.time()
+        last_norm_log_ts = [0.0]
         def _on_norm_progress(frac, f_cur, f_fps):
             pct_now = 22.0 + frac * 5.0
-            shown_frames = min(est_norm_frames, max(f_cur, int(round(frac * est_norm_frames))))
-            elapsed_n = max(0.1, time.time() - norm_start_ts)
-            eff_fps = f_fps if f_fps > 0 else (shown_frames / elapsed_n)
-            eta_n = int(max(0, (est_norm_frames - shown_frames) / max(0.5, eff_fps))) if eff_fps > 0.2 else None
-            report("extracting_frames", pct_now, shown_frames, est_norm_frames, eff_fps, eta_n, source_fps=detected_fps)
+            norm_pct = min(100, int(round(frac * 100)))
+            now_n = time.time()
+            norm_log = None
+            if (now_n - last_norm_log_ts[0]) >= 3.0 or frac >= 0.99:
+                last_norm_log_ts[0] = now_n
+                norm_log = f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando vídeo de entrada antes da GPU: {norm_pct}%"
+            report("extracting_frames", pct_now, 0, est_out_frames, 0.0, None, log=norm_log, source_fps=detected_fps)
 
         norm_done = False
         if nvenc_ok:
@@ -1858,7 +1867,7 @@ try:
             except Exception as nv_err:
                 for leftover in glob.glob("parts_in/part_*.mp4"):
                     os.remove(leftover)
-                report("extracting_frames", 22, 0, est_norm_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
+                report("extracting_frames", 22, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
         if not norm_done:
             cpu_cmd = norm_base + [
                 "-c:v", "libx264", "-preset", "superfast", "-crf", "12", "-threads", "0",
@@ -1943,6 +1952,8 @@ try:
 
             sub_env = os.environ.copy()
             sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
+            sub_env["FLUXO_TARGET_CODEC"] = OUTPUT_CODEC
+            sub_env["FLUXO_TARGET_CRF"] = str(TARGET_CRF)
             if disable_pipe:
                 sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
 
@@ -1986,7 +1997,7 @@ try:
                         elapsed = max(0.1, now_loop - start_ts)
                         fps_now = cur_out / elapsed
                         eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
-                        pct = 28 + overall_frac * 56
+                        pct = 28.0 + overall_frac * 58.0
                         report("interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
                     continue
                 if line is None:
@@ -2007,7 +2018,7 @@ try:
                     elapsed = max(0.1, time.time() - start_ts)
                     fps_now = cur_out / elapsed
                     eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
-                    pct = 28 + overall_frac * 56
+                    pct = 28.0 + overall_frac * 58.0
                     last_hb_ts = time.time()
                     report("interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
             try:
@@ -2053,7 +2064,10 @@ try:
         for fut in futures:
             fut.result()
 
-    report("encoding_video", 86, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Unindo partes e codificando vídeo final...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+    final_interp_fps = total_out_frames / max(0.1, time.time() - start_ts)
+    report("interpolating", 86, total_out_frames, total_out_frames, final_interp_fps, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Interpolação GPU 100% concluída ({total_out_frames:,} quadros).", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+
+    report("encoding_video", 86, total_out_frames, total_out_frames, 0.0, None, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Unindo partes e finalizando vídeo...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
     interp_parts = [ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0]
     if not interp_parts:
         raise RuntimeError("Nenhuma parte interpolada válida foi gerada para união final.")
@@ -2061,19 +2075,40 @@ try:
         for ip in interp_parts:
             cf.write(f"file '{os.path.abspath(ip)}'\\n")
 
+    can_stream_copy = False
+    if OUTPUT_CODEC in ("h264", "mov"):
+        try:
+            ip_metas = [probe_media(ip) for ip in interp_parts]
+            first_m = ip_metas[0]
+            can_stream_copy = (
+                first_m["v_codec"] == "h264"
+                and first_m["pix_fmt"] == "yuv420p"
+                and all(
+                    m["v_codec"] == "h264"
+                    and m["pix_fmt"] == "yuv420p"
+                    and m["width"] == first_m["width"]
+                    and m["height"] == first_m["height"]
+                    for m in ip_metas
+                )
+            )
+        except Exception:
+            can_stream_copy = False
+    enc_candidates = build_final_video_candidates(OUTPUT_CODEC, TARGET_CRF, TARGET_FPS)
+    if can_stream_copy:
+        enc_candidates = [("Direct Stream Copy", ["-c:v", "copy"])] + enc_candidates
+
     audio_args = build_audio_args(RAW_INPUT, meta["audio_codec"], OUTPUT_EXT, AUDIO_COPY, OUTPUT_CODEC)
     faststart_args = ["-movflags", "+faststart"] if OUTPUT_EXT in ("mp4", "mov") else []
     def _on_enc_progress(frac, f_cur, f_fps):
         pct_now = 86.0 + frac * 5.0
-        shown_f = min(total_out_frames, max(f_cur, int(round(frac * total_out_frames))))
-        report("encoding_video", pct_now, shown_f, total_out_frames, f_fps, None, cur_part=total_parts, tot_parts=total_parts)
+        report("encoding_video", pct_now, total_out_frames, total_out_frames, 0.0, None, cur_part=total_parts, tot_parts=total_parts)
     audio_attempts = [audio_args, ["-an"]] if audio_args != ["-an"] else [audio_args]
     enc_done = False
     last_enc_err = None
     for a_idx, cur_audio in enumerate(audio_attempts):
         if a_idx > 0:
-            report("encoding_video", 88, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso ao copiar/converter faixa de áudio ({last_enc_err}). Finalizando vídeo sem áudio...", level="warn", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
-        for enc_name, c_args in build_final_video_candidates(OUTPUT_CODEC, TARGET_CRF, TARGET_FPS):
+            report("encoding_video", 88, total_out_frames, total_out_frames, 0.0, None, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Aviso ao copiar/converter faixa de áudio ({last_enc_err}). Finalizando vídeo sem áudio...", level="warn", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        for enc_name, c_args in enc_candidates:
             ff_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt"] + cur_audio + c_args + faststart_args + [OUTPUT_VIDEO]
             try:
                 run_ffmpeg_with_progress(ff_cmd, f"codificar vídeo final ({enc_name})", norm_dur, _on_enc_progress)
@@ -2131,7 +2166,7 @@ try:
     report("completed", 100, total_out_frames, total_out_frames, 0, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Concluído! Disponível no site para baixar.", level="success", status="completed", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
 except JobCanceledError as c_err:
     print(f"\\n[{JOB_TITLE}] {c_err}")
-except Exception as e:
+except BaseException as e:
     report("error", 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Erro no Colab: {e}", level="error", status="error", error_message=str(e), force_ui=True)
     raise
 finally:
@@ -2345,7 +2380,7 @@ def has_nvenc_encoder():
         res = subprocess.run(
             [
                 "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=black:s=128x128:d=0.05",
+                "-f", "lavfi", "-i", "color=black:s=256x256:d=0.05,format=yuv420p",
                 "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-"
             ],
             stdin=subprocess.DEVNULL,
@@ -2441,10 +2476,17 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                 self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
+            target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
+            target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
-            if use_nvenc:
-                enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
-            enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
+            if target_codec in ("h264", "mov"):
+                if use_nvenc:
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p"])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p"])
+            else:
+                if use_nvenc:
+                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p"])
+                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p"])
             for enc_args in enc_candidates:
                 err_fh = None
                 proc = None
@@ -3147,7 +3189,7 @@ def process_job(job, api_base=API_BASE):
                     "-c:v", "copy", "-an", "parts_in/part_0000.mp4"
                 ], "preparar MP4")
         else:
-            report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, est_norm_frames, log=f"[{video_title} · {orig_name}] Normalizando {orig_ext.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
+            report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, total_out_est, log=f"[{video_title} · {orig_name}] Normalizando {orig_ext.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
             gop = max(2, int(round(base_fps * 2)))
             norm_tail = ["-f", "segment", "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if effective_chunk_sec > 0 else ["parts_in/part_0000.mp4"]
             norm_base = [
@@ -3155,14 +3197,16 @@ def process_job(job, api_base=API_BASE):
                 "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
                 "-vsync", "cfr", "-r", fps_str,
             ]
-            norm_start_ts = time.time()
+            last_norm_log_ts = [0.0]
             def _on_norm_progress(frac, f_cur, f_fps):
                 pct_now = 22.0 + frac * 5.0
-                shown_frames = min(est_norm_frames, max(f_cur, int(round(frac * est_norm_frames))))
-                elapsed_n = max(0.1, time.time() - norm_start_ts)
-                eff_fps = f_fps if f_fps > 0 else (shown_frames / elapsed_n)
-                eta_n = int(max(0, (est_norm_frames - shown_frames) / max(0.5, eff_fps))) if eff_fps > 0.2 else None
-                report(api_base, job_id, token, video_title, orig_name, "extracting_frames", pct_now, shown_frames, est_norm_frames, eff_fps, eta_n, source_fps=detected_fps)
+                norm_pct = min(100, int(round(frac * 100)))
+                now_n = time.time()
+                norm_log = None
+                if (now_n - last_norm_log_ts[0]) >= 3.0 or frac >= 0.99:
+                    last_norm_log_ts[0] = now_n
+                    norm_log = f"[{video_title} · {orig_name}] Normalizando vídeo de entrada antes da GPU: {norm_pct}%"
+                report(api_base, job_id, token, video_title, orig_name, "extracting_frames", pct_now, 0, total_out_est, 0.0, None, log=norm_log, source_fps=detected_fps)
 
             norm_done = False
             if nvenc_ok:
@@ -3176,7 +3220,7 @@ def process_job(job, api_base=API_BASE):
                 except Exception as nv_err:
                     for leftover in glob.glob("parts_in/part_*.mp4"):
                         os.remove(leftover)
-                    report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, est_norm_frames, log=f"[{video_title} · {orig_name}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
+                    report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, total_out_est, log=f"[{video_title} · {orig_name}] Aviso NVENC ({nv_err}) — alternando para CPU libx264...", level="warn", source_fps=detected_fps, force_ui=True)
             if not norm_done:
                 cpu_cmd = norm_base + [
                     "-c:v", "libx264", "-preset", "superfast", "-crf", "12", "-threads", "0",
@@ -3261,6 +3305,8 @@ def process_job(job, api_base=API_BASE):
 
                 sub_env = os.environ.copy()
                 sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
+                sub_env["FLUXO_TARGET_CODEC"] = codec
+                sub_env["FLUXO_TARGET_CRF"] = str(crf)
                 if disable_pipe:
                     sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
 
@@ -3304,7 +3350,7 @@ def process_job(job, api_base=API_BASE):
                             elapsed = max(0.1, now_loop - start_ts)
                             fps_now = cur_out / elapsed
                             eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
-                            pct = 28 + overall_frac * 56
+                            pct = 28.0 + overall_frac * 58.0
                             report(api_base, job_id, token, video_title, orig_name, "interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
                         continue
                     if line is None:
@@ -3325,7 +3371,7 @@ def process_job(job, api_base=API_BASE):
                         elapsed = max(0.1, time.time() - start_ts)
                         fps_now = cur_out / elapsed
                         eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
-                        pct = 28 + overall_frac * 56
+                        pct = 28.0 + overall_frac * 58.0
                         last_hb_ts = time.time()
                         report(api_base, job_id, token, video_title, orig_name, "interpolating", pct, cur_out, total_out_frames, fps_now, eta_sec, cur_part=idx, tot_parts=total_parts)
                 try:
@@ -3371,7 +3417,10 @@ def process_job(job, api_base=API_BASE):
             for fut in futures:
                 fut.result()
 
-        report(api_base, job_id, token, video_title, orig_name, "encoding_video", 86, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Unindo partes e codificando vídeo final...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        final_interp_fps = total_out_frames / max(0.1, time.time() - start_ts)
+        report(api_base, job_id, token, video_title, orig_name, "interpolating", 86, total_out_frames, total_out_frames, final_interp_fps, 0, log=f"[{video_title} · {orig_name}] Interpolação GPU 100% concluída ({total_out_frames:,} quadros).", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+
+        report(api_base, job_id, token, video_title, orig_name, "encoding_video", 86, total_out_frames, total_out_frames, 0.0, None, log=f"[{video_title} · {orig_name}] Unindo partes e finalizando vídeo...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
         interp_parts = [ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0]
         if not interp_parts:
             raise RuntimeError("Nenhuma parte interpolada válida foi gerada para união final.")
@@ -3379,20 +3428,41 @@ def process_job(job, api_base=API_BASE):
             for ip in interp_parts:
                 cf.write(f"file '{os.path.abspath(ip)}'\\n")
 
+        target_fps_val = float(job.get("targetFps") or (detected_fps * mult))
+        can_stream_copy = False
+        if codec in ("h264", "mov"):
+            try:
+                ip_metas = [probe_media(ip) for ip in interp_parts]
+                first_m = ip_metas[0]
+                can_stream_copy = (
+                    first_m["v_codec"] == "h264"
+                    and first_m["pix_fmt"] == "yuv420p"
+                    and all(
+                        m["v_codec"] == "h264"
+                        and m["pix_fmt"] == "yuv420p"
+                        and m["width"] == first_m["width"]
+                        and m["height"] == first_m["height"]
+                        for m in ip_metas
+                    )
+                )
+            except Exception:
+                can_stream_copy = False
+        enc_candidates = build_final_video_candidates(codec, crf, target_fps_val)
+        if can_stream_copy:
+            enc_candidates = [("Direct Stream Copy", ["-c:v", "copy"])] + enc_candidates
+
         audio_args = build_audio_args(raw_input, meta["audio_codec"], output_ext, audio_copy, codec)
         faststart_args = ["-movflags", "+faststart"] if output_ext in ("mp4", "mov") else []
         def _on_enc_progress(frac, f_cur, f_fps):
             pct_now = 86.0 + frac * 5.0
-            shown_f = min(total_out_frames, max(f_cur, int(round(frac * total_out_frames))))
-            report(api_base, job_id, token, video_title, orig_name, "encoding_video", pct_now, shown_f, total_out_frames, f_fps, None, cur_part=total_parts, tot_parts=total_parts)
+            report(api_base, job_id, token, video_title, orig_name, "encoding_video", pct_now, total_out_frames, total_out_frames, 0.0, None, cur_part=total_parts, tot_parts=total_parts)
         audio_attempts = [audio_args, ["-an"]] if audio_args != ["-an"] else [audio_args]
         enc_done = False
         last_enc_err = None
         for a_idx, cur_audio in enumerate(audio_attempts):
             if a_idx > 0:
-                report(api_base, job_id, token, video_title, orig_name, "encoding_video", 88, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Aviso ao copiar/converter faixa de áudio ({last_enc_err}). Finalizando vídeo sem áudio...", level="warn", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
-            target_fps_val = float(job.get("targetFps") or (detected_fps * mult))
-            for enc_name, c_args in build_final_video_candidates(codec, crf, target_fps_val):
+                report(api_base, job_id, token, video_title, orig_name, "encoding_video", 88, total_out_frames, total_out_frames, 0.0, None, log=f"[{video_title} · {orig_name}] Aviso ao copiar/converter faixa de áudio ({last_enc_err}). Finalizando vídeo sem áudio...", level="warn", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+            for enc_name, c_args in enc_candidates:
                 ff_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt"] + cur_audio + c_args + faststart_args + [output_video]
                 try:
                     run_ffmpeg_with_progress(ff_cmd, f"codificar vídeo final ({enc_name})", norm_dur, _on_enc_progress)
@@ -3451,7 +3521,7 @@ def process_job(job, api_base=API_BASE):
         print(f"\\n[{video_title} · {orig_name}] Finalizado! Aguardando próximo vídeo do site...")
     except JobCanceledError as c_err:
         print(f"\\n[{video_title}] {c_err} Aguardando próximo vídeo...")
-    except Exception as e:
+    except BaseException as e:
         report(api_base, job_id, token, video_title, orig_name, "error", 0, log=f"[{video_title} · {orig_name}] Erro no Colab: {e}", level="error", status="error", error_message=str(e), force_ui=True)
         print(f"[{video_title}] Erro: {e}")
     finally:
