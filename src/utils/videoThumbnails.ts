@@ -71,6 +71,59 @@ export function computeThumbnailDimensions(
   return { width, height };
 }
 
+export interface FramePixelAnalysis {
+  unpainted: boolean;
+  nearBlack: boolean;
+}
+
+export function analyzeFrameRgba(rgba: ArrayLike<number>): FramePixelAnalysis {
+  const totalPixels = Math.floor(rgba.length / 4);
+  if (totalPixels <= 0) {
+    return { unpainted: true, nearBlack: true };
+  }
+  const step = Math.max(1, Math.floor(totalPixels / 64));
+  let hasAlpha = false;
+  let hasVisibleColor = false;
+
+  for (let p = 0; p < totalPixels; p += step) {
+    const idx = p * 4;
+    const r = rgba[idx] ?? 0;
+    const g = rgba[idx + 1] ?? 0;
+    const b = rgba[idx + 2] ?? 0;
+    const a = rgba[idx + 3] ?? 0;
+    if (a > 0) {
+      hasAlpha = true;
+      if (r > 8 || g > 8 || b > 8) {
+        hasVisibleColor = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    unpainted: !hasAlpha,
+    nearBlack: !hasVisibleColor,
+  };
+}
+
+export function pickDriveThumbnailCandidates(
+  resultDriveFileId?: string,
+  sourceDriveFileId?: string
+): string[] {
+  const out: string[] = [];
+  if (resultDriveFileId && resultDriveFileId.trim()) {
+    out.push(resultDriveFileId.trim());
+  }
+  if (
+    sourceDriveFileId &&
+    sourceDriveFileId.trim() &&
+    !out.includes(sourceDriveFileId.trim())
+  ) {
+    out.push(sourceDriveFileId.trim());
+  }
+  return out;
+}
+
 const THUMB_DB_NAME = 'fluxoframe_thumbs_v1';
 const THUMB_STORE_NAME = 'thumbnails';
 const THUMB_UPDATED_EVENT = 'fluxoframe:thumbnail-updated';
@@ -151,9 +204,7 @@ export async function deleteCachedJobThumbnail(jobId: string): Promise<void> {
   });
 }
 
-export function onThumbnailCacheUpdated(
-  cb: (jobId: string) => void
-): () => void {
+export function onThumbnailCacheUpdated(cb: (jobId: string) => void): () => void {
   if (typeof window === 'undefined') return () => {};
   const handler = (ev: Event) => {
     const detail = (ev as CustomEvent<{ jobId?: string }>).detail;
@@ -163,41 +214,67 @@ export function onThumbnailCacheUpdated(
   return () => window.removeEventListener(THUMB_UPDATED_EVENT, handler);
 }
 
-function canvasElementToJpegBlob(
+interface CanvasCaptureResult {
+  blob: Blob | null;
+  unpainted: boolean;
+  nearBlack: boolean;
+}
+
+function canvasElementToJpeg(
   source: HTMLVideoElement | HTMLImageElement,
   srcW: number,
   srcH: number
-): Promise<Blob | null> {
+): Promise<CanvasCaptureResult> {
   if (typeof document === 'undefined' || srcW <= 0 || srcH <= 0) {
-    return Promise.resolve(null);
+    return Promise.resolve({ blob: null, unpainted: true, nearBlack: true });
   }
   const { width, height } = computeThumbnailDimensions(srcW, srcH);
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return Promise.resolve(null);
+  if (!ctx) {
+    return Promise.resolve({ blob: null, unpainted: true, nearBlack: true });
+  }
   try {
     ctx.drawImage(source, 0, 0, width, height);
+    const imgData = ctx.getImageData(0, 0, width, height).data;
+    const analysis = analyzeFrameRgba(imgData);
+    if (analysis.unpainted) {
+      return Promise.resolve({ blob: null, unpainted: true, nearBlack: true });
+    }
     return new Promise((resolve) => {
       try {
-        canvas.toBlob((blob) => resolve(blob), 'image/jpeg', 0.72);
+        canvas.toBlob(
+          (blob) =>
+            resolve({
+              blob,
+              unpainted: false,
+              nearBlack: analysis.nearBlack,
+            }),
+          'image/jpeg',
+          0.76
+        );
       } catch {
-        resolve(null);
+        resolve({ blob: null, unpainted: true, nearBlack: true });
       }
     });
   } catch {
-    return Promise.resolve(null);
+    return Promise.resolve({ blob: null, unpainted: true, nearBlack: true });
   }
 }
 
 export async function captureFirstFrameFromVideoElement(
-  video: HTMLVideoElement
+  video: HTMLVideoElement,
+  options?: { allowNearBlack?: boolean }
 ): Promise<Blob | null> {
   if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return null;
   }
-  return canvasElementToJpegBlob(video, video.videoWidth, video.videoHeight);
+  const result = await canvasElementToJpeg(video, video.videoWidth, video.videoHeight);
+  if (result.unpainted) return null;
+  if (result.nearBlack && !options?.allowNearBlack) return null;
+  return result.blob;
 }
 
 export async function extractFirstFrameFromUrl(
@@ -218,9 +295,9 @@ export async function extractFirstFrameFromUrl(
       }, 6000);
       img.onload = async () => {
         clearTimeout(timer);
-        const blob = await canvasElementToJpegBlob(img, img.naturalWidth, img.naturalHeight);
+        const res = await canvasElementToJpeg(img, img.naturalWidth, img.naturalHeight);
         img.src = '';
-        resolve(blob);
+        resolve(res.unpainted ? null : res.blob);
       };
       img.onerror = () => {
         clearTimeout(timer);
@@ -233,7 +310,7 @@ export async function extractFirstFrameFromUrl(
 
   return new Promise((resolve) => {
     const video = document.createElement('video');
-    video.preload = 'metadata';
+    video.preload = 'auto';
     video.muted = true;
     video.playsInline = true;
     if (!url.startsWith('blob:') && !url.startsWith('data:')) {
@@ -241,8 +318,13 @@ export async function extractFirstFrameFromUrl(
     }
 
     let settled = false;
+    let triedMidSeek = false;
     const cleanup = () => {
       clearTimeout(timer);
+      video.oncanplay = null;
+      video.onloadeddata = null;
+      video.onseeked = null;
+      video.onerror = null;
       video.removeAttribute('src');
       try {
         video.load();
@@ -257,24 +339,57 @@ export async function extractFirstFrameFromUrl(
       resolve(blob);
     };
 
-    const timer = setTimeout(() => finish(null), 8000);
+    const timer = setTimeout(() => finish(null), 10000);
 
-    const grab = async () => {
-      const blob = await captureFirstFrameFromVideoElement(video);
-      finish(blob);
-    };
-
-    video.onloadeddata = () => {
-      if (video.currentTime > 0.05) {
-        video.onseeked = () => void grab();
+    const grab = async (allowNearBlackFallback: boolean) => {
+      if (settled || video.readyState < 2 || video.videoWidth <= 0) return;
+      const res = await canvasElementToJpeg(video, video.videoWidth, video.videoHeight);
+      if (!res.unpainted && !res.nearBlack && res.blob) {
+        finish(res.blob);
+        return;
+      }
+      // If frame 0 is unpainted or black fade-in, seek briefly into the clip to get a real frame
+      if (
+        !triedMidSeek &&
+        Number.isFinite(video.duration) &&
+        video.duration > 0.2
+      ) {
+        triedMidSeek = true;
+        const targetSec = Math.min(0.4, Math.max(0.08, video.duration * 0.05));
+        video.onseeked = () => {
+          requestAnimationFrame(() => void grab(true));
+        };
         try {
-          video.currentTime = 0;
+          video.currentTime = targetSec;
           return;
         } catch {
-          // Fall through to grab current frame
+          // Fall through
         }
       }
-      void grab();
+      if (allowNearBlackFallback && !res.unpainted && res.blob) {
+        finish(res.blob);
+        return;
+      }
+      if (!res.unpainted && res.blob) {
+        finish(res.blob);
+        return;
+      }
+      finish(null);
+    };
+
+    const onFrameReady = () => {
+      if (settled) return;
+      requestAnimationFrame(() => void grab(false));
+    };
+
+    video.oncanplay = onFrameReady;
+    video.onloadeddata = () => {
+      // Wait briefly for canplay/paint, or capture if canplay doesn't fire quickly
+      setTimeout(() => {
+        if (!settled && video.readyState >= 2) {
+          onFrameReady();
+        }
+      }, 120);
     };
     video.onerror = () => finish(null);
     video.src = url;
@@ -313,24 +428,95 @@ export async function captureAndCacheFirstFrameFromVideoUrl(
   return false;
 }
 
-export async function fetchDriveThumbnailUrl(
+export interface DriveFileThumbMeta {
+  thumbnailLink: string | null;
+  sizeBytes: number | null;
+  mimeType: string | null;
+}
+
+export async function fetchDriveFileThumbMeta(
   fileId: string,
   accessToken: string
-): Promise<string | null> {
+): Promise<DriveFileThumbMeta | null> {
   if (!fileId || !accessToken) return null;
   try {
     const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=thumbnailLink,hasThumbnail`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=thumbnailLink,hasThumbnail,size,mimeType`,
       {
         headers: { Authorization: `Bearer ${accessToken}` },
       }
     );
     if (!res.ok) return null;
-    const data = (await res.json()) as { thumbnailLink?: string; hasThumbnail?: boolean };
-    if (data.thumbnailLink && typeof data.thumbnailLink === 'string') {
-      return data.thumbnailLink;
-    }
+    const data = (await res.json()) as {
+      thumbnailLink?: string;
+      hasThumbnail?: boolean;
+      size?: string;
+      mimeType?: string;
+    };
+    const parsedSize = data.size ? Number(data.size) : NaN;
+    return {
+      thumbnailLink:
+        data.thumbnailLink && typeof data.thumbnailLink === 'string'
+          ? data.thumbnailLink
+          : null,
+      sizeBytes: Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : null,
+      mimeType: typeof data.mimeType === 'string' ? data.mimeType : null,
+    };
+  } catch {
     return null;
+  }
+}
+
+export async function fetchDriveThumbnailUrl(
+  fileId: string,
+  accessToken: string
+): Promise<string | null> {
+  const meta = await fetchDriveFileThumbMeta(fileId, accessToken);
+  return meta?.thumbnailLink ?? null;
+}
+
+const MAX_FULL_DRIVE_THUMB_DOWNLOAD_BYTES = 30 * 1024 * 1024;
+const PARTIAL_DRIVE_THUMB_BYTES = 8 * 1024 * 1024;
+
+export async function extractFirstFrameFromDriveFile(
+  fileId: string,
+  accessToken: string,
+  opts?: { sizeBytes?: number | null; mimeType?: string | null; isGif?: boolean }
+): Promise<Blob | null> {
+  if (typeof URL === 'undefined' || !fileId || !accessToken) return null;
+  const usePartial =
+    typeof opts?.sizeBytes === 'number' &&
+    opts.sizeBytes > MAX_FULL_DRIVE_THUMB_DOWNLOAD_BYTES &&
+    !opts?.isGif;
+
+  try {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${accessToken}`,
+    };
+    if (usePartial) {
+      headers.Range = `bytes=0-${PARTIAL_DRIVE_THUMB_BYTES - 1}`;
+    }
+
+    const res = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+      { headers }
+    );
+    if (!res.ok) return null;
+
+    const rawBlob = await res.blob();
+    if (!rawBlob || rawBlob.size <= 0) return null;
+
+    const typedBlob =
+      opts?.mimeType && rawBlob.type !== opts.mimeType
+        ? new Blob([rawBlob], { type: opts.mimeType })
+        : rawBlob;
+
+    const objUrl = URL.createObjectURL(typedBlob);
+    try {
+      return await extractFirstFrameFromUrl(objUrl, Boolean(opts?.isGif));
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
   } catch {
     return null;
   }

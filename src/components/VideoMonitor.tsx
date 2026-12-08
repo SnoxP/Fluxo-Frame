@@ -108,6 +108,10 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const capturedJobRef = useRef<string | null>(null);
 
   useEffect(() => {
+    capturedJobRef.current = null;
+  }, [jobId, mediaUrl]);
+
+  useEffect(() => {
     if (isGif) return;
     const onVisibilityChange = () => {
       if (document.hidden && videoRef.current && !videoRef.current.paused) {
@@ -126,17 +130,21 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const handleCaptureVideoFirstFrame = useCallback(() => {
     if (!jobId || jobId === '__draft__' || capturedJobRef.current === jobId) return;
     const video = videoRef.current;
-    if (!video) return;
+    if (!video || video.readyState < 2 || video.videoWidth <= 0) return;
     capturedJobRef.current = jobId;
-    void (async () => {
-      const existing = await getCachedJobThumbnailBlob(jobId);
-      if (existing) return;
-      const blob = await captureFirstFrameFromVideoElement(video);
-      if (blob) {
-        await saveJobThumbnailBlob(jobId, blob);
-      }
-    })();
-  }, [jobId]);
+    requestAnimationFrame(() => {
+      void (async () => {
+        const existing = await getCachedJobThumbnailBlob(jobId);
+        if (existing) return;
+        const blob = await captureFirstFrameFromVideoElement(video);
+        if (blob) {
+          await saveJobThumbnailBlob(jobId, blob);
+          return;
+        }
+        await captureAndCacheFirstFrameFromVideoUrl(jobId, mediaUrl, false);
+      })();
+    });
+  }, [jobId, mediaUrl]);
 
   const handleCaptureGifFirstFrame = useCallback(() => {
     if (!jobId || jobId === '__draft__' || capturedJobRef.current === jobId) return;
@@ -175,7 +183,7 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
         playsInline
         preload="metadata"
         disablePictureInPicture
-        onLoadedData={handleCaptureVideoFirstFrame}
+        onCanPlay={handleCaptureVideoFirstFrame}
         className="aspect-video w-full bg-black object-contain"
       />
       {fpsLabel && (

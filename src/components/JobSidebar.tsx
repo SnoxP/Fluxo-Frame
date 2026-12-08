@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,14 +14,17 @@ import {
 import type { VideoJob } from '../types/interpolation';
 import { getStatusLabel, isGifFileName } from '../utils/interpolation';
 import {
+  type DriveFileThumbMeta,
   HISTORY_GRID_MODES,
   type HistoryGridMode,
+  extractFirstFrameFromDriveFile,
   extractFirstFrameFromUrl,
-  fetchDriveThumbnailUrl,
+  fetchDriveFileThumbMeta,
   getCachedJobThumbnailBlob,
   getHistoryGridConfig,
   normalizeHistoryGridMode,
   onThumbnailCacheUpdated,
+  pickDriveThumbnailCandidates,
   saveJobThumbnailBlob,
 } from '../utils/videoThumbnails';
 
@@ -46,6 +49,16 @@ const HISTORY_GRID_STORAGE_KEY = 'fluxoframe_history_grid';
 interface CachedThumbEntry {
   url: string;
   revocable: boolean;
+}
+
+function scheduleRevokeUrl(url: string): void {
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked URL
+    }
+  }, 1500);
 }
 
 function readStoredGridMode(): HistoryGridMode {
@@ -74,9 +87,14 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [gridMode, setGridMode] = useState<HistoryGridMode>(readStoredGridMode);
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
+  const [fallbackTick, setFallbackTick] = useState(0);
 
+  const jobsRef = useRef<VideoJob[]>(jobs);
+  jobsRef.current = jobs;
   const thumbEntriesRef = useRef<Map<string, CachedThumbEntry>>(new Map());
   const attemptedResolveRef = useRef<Set<string>>(new Set());
+  const failedExternalUrlsRef = useRef<Set<string>>(new Set());
+  const needsDirectExtractionRef = useRef<Set<string>>(new Set());
 
   const gridLayout = useMemo(() => getHistoryGridConfig(gridMode), [gridMode]);
 
@@ -111,14 +129,34 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
         const blob = await getCachedJobThumbnailBlob(updatedJobId);
         if (!blob) return;
         const prev = thumbEntriesRef.current.get(updatedJobId);
-        if (prev?.revocable) {
-          URL.revokeObjectURL(prev.url);
-        }
         const nextUrl = URL.createObjectURL(blob);
         thumbEntriesRef.current.set(updatedJobId, { url: nextUrl, revocable: true });
         setThumbMap((curr) => ({ ...curr, [updatedJobId]: nextUrl }));
+        if (prev?.revocable) {
+          scheduleRevokeUrl(prev.url);
+        }
       })();
     });
+  }, []);
+
+  const handleThumbImgError = useCallback((jobId: string, failedUrl: string) => {
+    if (!failedUrl || failedUrl.startsWith('blob:') || failedUrl.startsWith('data:')) {
+      return;
+    }
+    failedExternalUrlsRef.current.add(failedUrl);
+    needsDirectExtractionRef.current.add(jobId);
+
+    const existing = thumbEntriesRef.current.get(jobId);
+    if (existing && existing.url === failedUrl) {
+      thumbEntriesRef.current.delete(jobId);
+    }
+    setThumbMap((curr) => {
+      if (curr[jobId] !== failedUrl) return curr;
+      const next = { ...curr };
+      delete next[jobId];
+      return next;
+    });
+    setFallbackTick((t) => t + 1);
   }, []);
 
   const jobMediaSignature = useMemo(
@@ -137,13 +175,14 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
   // Hydrate cached thumbnails from IndexedDB and sequentially resolve uncached ones
   useEffect(() => {
     let cancelled = false;
+    const currentJobs = jobsRef.current;
 
-    const activeIds = new Set(jobs.map((j) => j.id));
+    const activeIds = new Set(currentJobs.map((j) => j.id));
     let removedAny = false;
     for (const [id, entry] of thumbEntriesRef.current.entries()) {
       if (!activeIds.has(id)) {
         if (entry.revocable) {
-          URL.revokeObjectURL(entry.url);
+          scheduleRevokeUrl(entry.url);
         }
         thumbEntriesRef.current.delete(id);
         removedAny = true;
@@ -157,12 +196,12 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
       setThumbMap(nextSnapshot);
     }
 
-    if (jobs.length === 0) return () => {};
+    if (currentJobs.length === 0) return () => {};
 
     const resolveThumbnails = async () => {
       // 1. Hydrate from local IndexedDB first (zero network)
       const uncached: VideoJob[] = [];
-      for (const job of jobs) {
+      for (const job of currentJobs) {
         if (cancelled) return;
         const cachedEntry = thumbEntriesRef.current.get(job.id);
         if (cachedEntry?.revocable) continue;
@@ -170,52 +209,114 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
         const blob = await getCachedJobThumbnailBlob(job.id);
         if (cancelled) return;
         if (blob) {
-          if (cachedEntry?.revocable) {
-            URL.revokeObjectURL(cachedEntry.url);
-          }
           const objUrl = URL.createObjectURL(blob);
           thumbEntriesRef.current.set(job.id, { url: objUrl, revocable: true });
           setThumbMap((curr) => ({ ...curr, [job.id]: objUrl }));
-        } else if (!cachedEntry) {
+          needsDirectExtractionRef.current.delete(job.id);
+        } else if (!cachedEntry || needsDirectExtractionRef.current.has(job.id)) {
           uncached.push(job);
         }
       }
 
-      // 2. Sequentially fetch Drive thumbnailLink or extract first frame from server media URL
-      for (const job of uncached.slice(0, 24)) {
+      // 2. Sequentially resolve Drive thumbnailLink or extract first frame from Drive / server video
+      for (const job of uncached) {
         if (cancelled) return;
+        const forceDirect = needsDirectExtractionRef.current.has(job.id);
         const attemptKey = `${job.id}:${googleAccessToken ? '1' : '0'}:${
-          job.resultDriveFileId || job.sourceDriveFileId || job.resultUrl || job.sourceUrl || ''
-        }`;
-        if (attemptedResolveRef.current.has(attemptKey)) continue;
-        attemptedResolveRef.current.add(attemptKey);
+          job.resultDriveFileId || ''
+        }:${job.sourceDriveFileId || ''}:${job.resultUrl || ''}:${job.sourceUrl || ''}`;
+        if (!forceDirect && attemptedResolveRef.current.has(attemptKey)) continue;
 
-        const driveFileId = job.resultDriveFileId || job.sourceDriveFileId;
-        if (driveFileId && googleAccessToken) {
-          const driveThumb = await fetchDriveThumbnailUrl(driveFileId, googleAccessToken);
-          if (cancelled) return;
-          if (driveThumb) {
-            thumbEntriesRef.current.set(job.id, { url: driveThumb, revocable: false });
-            setThumbMap((curr) =>
-              curr[job.id] ? curr : { ...curr, [job.id]: driveThumb }
-            );
-            continue;
+        let resolved = false;
+        const driveCandidates = pickDriveThumbnailCandidates(
+          job.resultDriveFileId,
+          job.sourceDriveFileId
+        );
+
+        if (driveCandidates.length > 0 && googleAccessToken) {
+          const metas: Array<{ fileId: string; meta: DriveFileThumbMeta | null }> = [];
+
+          for (const fid of driveCandidates) {
+            if (cancelled) return;
+            const meta = await fetchDriveFileThumbMeta(fid, googleAccessToken);
+            if (cancelled) return;
+            metas.push({ fileId: fid, meta });
+            if (
+              !forceDirect &&
+              meta?.thumbnailLink &&
+              !failedExternalUrlsRef.current.has(meta.thumbnailLink)
+            ) {
+              thumbEntriesRef.current.set(job.id, {
+                url: meta.thumbnailLink,
+                revocable: false,
+              });
+              setThumbMap((curr) =>
+                curr[job.id] ? curr : { ...curr, [job.id]: meta.thumbnailLink! }
+              );
+              resolved = true;
+              break;
+            }
+          }
+
+          // Fallback: extract real frame 0 directly from the Drive video when thumbnailLink is absent or blocked
+          if (!resolved) {
+            for (const { fileId, meta } of metas) {
+              if (cancelled) return;
+              const isResultFile = fileId === job.resultDriveFileId;
+              const isGif =
+                (isResultFile ? job.codec === 'gif' : false) || isGifFileName(job.fileName);
+              const driveVideoBlob = await extractFirstFrameFromDriveFile(fileId, googleAccessToken, {
+                sizeBytes: meta?.sizeBytes,
+                mimeType: meta?.mimeType,
+                isGif,
+              });
+              if (cancelled) return;
+              if (driveVideoBlob) {
+                await saveJobThumbnailBlob(job.id, driveVideoBlob);
+                needsDirectExtractionRef.current.delete(job.id);
+                resolved = true;
+                break;
+              }
+            }
           }
         }
 
-        const rawMediaUrl = job.resultUrl || job.sourceUrl;
-        if (rawMediaUrl) {
-          const isGif =
-            (job.resultUrl ? job.codec === 'gif' : false) || isGifFileName(job.fileName);
-          const sep = rawMediaUrl.includes('?') ? '&' : '?';
-          const authedUrl = job.token
-            ? `${rawMediaUrl}${sep}token=${encodeURIComponent(job.token)}`
-            : rawMediaUrl;
-          const extractedBlob = await extractFirstFrameFromUrl(authedUrl, isGif);
-          if (cancelled) return;
-          if (extractedBlob) {
-            await saveJobThumbnailBlob(job.id, extractedBlob);
+        if (!resolved) {
+          const urlCandidates: Array<{ url: string; isGif: boolean }> = [];
+          if (job.resultUrl) {
+            urlCandidates.push({
+              url: job.resultUrl,
+              isGif: job.codec === 'gif' || isGifFileName(job.fileName),
+            });
           }
+          if (job.sourceUrl && job.sourceUrl !== job.resultUrl) {
+            urlCandidates.push({
+              url: job.sourceUrl,
+              isGif: isGifFileName(job.fileName),
+            });
+          }
+
+          for (const candidate of urlCandidates) {
+            if (cancelled) return;
+            const sep = candidate.url.includes('?') ? '&' : '?';
+            const authedUrl = job.token
+              ? `${candidate.url}${sep}token=${encodeURIComponent(job.token)}`
+              : candidate.url;
+            const extractedBlob = await extractFirstFrameFromUrl(authedUrl, candidate.isGif);
+            if (cancelled) return;
+            if (extractedBlob) {
+              await saveJobThumbnailBlob(job.id, extractedBlob);
+              needsDirectExtractionRef.current.delete(job.id);
+              resolved = true;
+              break;
+            }
+          }
+        }
+
+        // Only mark attempt complete if this effect run was NOT cancelled mid-flight
+        if (!cancelled) {
+          attemptedResolveRef.current.add(attemptKey);
+          needsDirectExtractionRef.current.delete(job.id);
         }
       }
     };
@@ -224,7 +325,7 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [jobs, jobMediaSignature, googleAccessToken]);
+  }, [jobMediaSignature, googleAccessToken, fallbackTick]);
 
   const filteredJobs = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -478,8 +579,8 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                         <img
                           src={thumbUrl}
                           alt={`Primeiro frame de ${job.title}`}
-                          loading="lazy"
                           referrerPolicy="no-referrer"
+                          onError={() => handleThumbImgError(job.id, thumbUrl)}
                           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                         />
                       ) : (
