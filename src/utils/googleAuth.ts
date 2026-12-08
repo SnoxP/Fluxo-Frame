@@ -10,13 +10,12 @@ import {
   type User,
 } from 'firebase/auth';
 import type { GoogleUserInfo } from '../types/interpolation';
+import { OAUTH_SESSION_TTL_MS, isGoogleSessionActive } from './googleAuthHelpers';
 
 export const COLAB_SCOPES = [
   'https://www.googleapis.com/auth/colaboratory',
   'https://www.googleapis.com/auth/drive.file',
 ];
-
-export const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
 
 const AUTH_META_DB = 'fluxoframe_auth_meta';
 const AUTH_META_STORE = 'session';
@@ -27,6 +26,7 @@ interface SavedGoogleLoginMeta {
   email: string;
   loginAt: number;
   expiresAt: number;
+  accessToken?: string | null;
 }
 
 function openAuthMetaDb(): Promise<IDBDatabase | null> {
@@ -241,23 +241,33 @@ export function initGoogleAuth(
       const now = Date.now();
       const existingMeta = await readLoginMeta();
       let expiresAt: number;
+      let restoredAccessToken: string | null = cachedGoogleAccessToken;
+
       if (existingMeta && existingMeta.uid === fbUser.uid) {
         expiresAt = existingMeta.expiresAt;
+        if (
+          !restoredAccessToken &&
+          typeof existingMeta.accessToken === 'string' &&
+          existingMeta.accessToken.trim().length > 20
+        ) {
+          restoredAccessToken = existingMeta.accessToken;
+        }
       } else {
         const lastSignInMs = fbUser.metadata.lastSignInTime
           ? Date.parse(fbUser.metadata.lastSignInTime)
           : NaN;
         const baseTs = Number.isFinite(lastSignInMs) ? lastSignInMs : now;
-        expiresAt = baseTs + TWO_WEEKS_MS;
+        expiresAt = baseTs + OAUTH_SESSION_TTL_MS;
         await writeLoginMeta({
           uid: fbUser.uid,
           email: fbUser.email || '',
           loginAt: baseTs,
           expiresAt,
+          accessToken: restoredAccessToken,
         });
       }
 
-      if (expiresAt <= now) {
+      if (!isGoogleSessionActive(expiresAt, now)) {
         cachedGoogleAccessToken = null;
         await clearLoginMeta();
         try {
@@ -269,13 +279,17 @@ export function initGoogleAuth(
         return;
       }
 
+      if (restoredAccessToken) {
+        cachedGoogleAccessToken = restoredAccessToken;
+      }
+
       try {
         const idToken = await fbUser.getIdToken();
         if (!cancelled) {
           onAuthRestored({
             user: mapFirebaseUser(fbUser),
             idToken,
-            accessToken: cachedGoogleAccessToken,
+            accessToken: restoredAccessToken,
             expiresAt,
           });
         }
@@ -316,12 +330,13 @@ export async function googleColabSignIn(loginHintEmail?: string): Promise<{
     }
     cachedGoogleAccessToken = credential.accessToken;
     const now = Date.now();
-    const expiresAt = now + TWO_WEEKS_MS;
+    const expiresAt = now + OAUTH_SESSION_TTL_MS;
     await writeLoginMeta({
       uid: result.user.uid,
       email: result.user.email || '',
       loginAt: now,
       expiresAt,
+      accessToken: cachedGoogleAccessToken,
     });
     const idToken = await result.user.getIdToken();
     return {
@@ -360,6 +375,22 @@ export async function getGoogleAccessToken(): Promise<string | null> {
 
 export function setInMemoryGoogleAccessToken(token: string | null): void {
   cachedGoogleAccessToken = token;
+}
+
+export async function saveGoogleOAuthSessionMeta(opts: {
+  uid: string;
+  email: string;
+  accessToken: string;
+  expiresAt: number;
+}): Promise<void> {
+  cachedGoogleAccessToken = opts.accessToken;
+  await writeLoginMeta({
+    uid: opts.uid,
+    email: opts.email,
+    loginAt: Date.now(),
+    expiresAt: opts.expiresAt,
+    accessToken: opts.accessToken,
+  });
 }
 
 export async function googleColabSignOut(): Promise<void> {

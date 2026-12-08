@@ -314,8 +314,11 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                               data-testid="google-login-validity"
                               className="mt-0.5 text-[11px] text-emerald-300/90"
                             >
-                              Login salvo por 14 dias · válido até{' '}
-                              {new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')}
+                              Sessão Google (Drive + Colab) ativa até{' '}
+                              {new Date(googleLoginExpiresAt).toLocaleTimeString('pt-BR', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
                             </p>
                           )}
                         </div>
@@ -332,31 +335,11 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                       </button>
                     </div>
 
-                    {!hasGoogleAccessToken && (
-                      <div
-                        data-testid="colab-token-reactivate-banner"
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-950/25 p-3.5 text-xs text-amber-100"
-                      >
-                        <p className="min-w-0 flex-1 leading-relaxed text-slate-200">
-                          Seu login Google continua salvo, mas a permissão temporária de 1 hora do Colab/Drive expirou após atualização ou tempo inativo.
-                        </p>
-                        <button
-                          type="button"
-                          disabled={colabBusy}
-                          onClick={() => void onGoogleConnect()}
-                          className="btn-indigo-glow inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50 shrink-0"
-                        >
-                          <Zap className="h-3.5 w-3.5 text-sky-300" />
-                          {colabBusy ? 'Reativando...' : 'Reativar acesso Colab / Drive'}
-                        </button>
-                      </div>
-                    )}
-
                     <div className="flex flex-wrap items-center gap-2.5 border-t border-indigo-300/[0.08] pt-3.5">
                       <button
                         type="button"
                         disabled={colabBusy}
-                        onClick={() => void (hasGoogleAccessToken ? onInspectColab() : onGoogleConnect())}
+                        onClick={() => void onInspectColab()}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-50"
                       >
                         <RefreshCw className={`h-3.5 w-3.5 text-sky-400 ${colabBusy ? 'animate-spin' : ''}`} />
@@ -366,7 +349,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                       <button
                         type="button"
                         disabled={colabBusy}
-                        onClick={() => void (hasGoogleAccessToken ? onProvisionRuntime() : onGoogleConnect())}
+                        onClick={() => void onProvisionRuntime()}
                         className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50"
                       >
                         <Cpu className="h-3.5 w-3.5" />
@@ -413,11 +396,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                                 type="button"
                                 data-testid="inspect-active-gpu-btn"
                                 disabled={colabBusy || inspectingGpuHardware}
-                                onClick={() =>
-                                  void (hasGoogleAccessToken
-                                    ? onInspectActiveGpu(activeRuntime.name)
-                                    : onGoogleConnect())
-                                }
+                                onClick={() => void onInspectActiveGpu(activeRuntime.name)}
                                 className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-sky-200 transition-colors hover:border-sky-300/70 hover:bg-sky-500/25 hover:text-white disabled:opacity-50"
                               >
                                 <RefreshCw

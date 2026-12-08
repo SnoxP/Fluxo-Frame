@@ -31,14 +31,21 @@ import {
   googleColabSignIn,
   googleColabSignOut,
   initGoogleAuth,
+  saveGoogleOAuthSessionMeta,
   setInMemoryGoogleAccessToken,
   type RestoredGoogleAuth,
 } from './utils/googleAuth';
+import { getRemainingGoogleSessionMs } from './utils/googleAuthHelpers';
 import {
+  GoogleDriveError,
   deleteDriveFile,
   ensureFluxoFrameDriveFolder,
   uploadVideoToDrive,
 } from './utils/googleDrive';
+import {
+  captureAndCacheFirstFrameFromFile,
+  deleteCachedJobThumbnail,
+} from './utils/videoThumbnails';
 import {
   createJobInFirestore,
   deleteJobFromFirestore,
@@ -122,6 +129,7 @@ export default function App() {
 
   const activeBearerTokenRef = useRef<string | null>(null);
   const handleInspectColabRef = useRef<((tokenOverride?: string) => Promise<void>) | null>(null);
+  const handleGoogleDisconnectRef = useRef<(() => Promise<void>) | null>(null);
   const googleUserRef = useRef<GoogleUserInfo | null>(null);
   googleUserRef.current = googleUser;
   const jobsRef = useRef<VideoJob[]>([]);
@@ -188,7 +196,11 @@ export default function App() {
   );
 
   const syncGoogleServerSession = useCallback(
-    async (idToken: string, accessToken: string | null) => {
+    async (
+      idToken: string,
+      accessToken: string | null,
+      userMeta?: { uid: string; email: string }
+    ) => {
       if (!accessToken) {
         setRestoringGoogleOAuth(true);
       }
@@ -203,23 +215,47 @@ export default function App() {
           },
           body: JSON.stringify({ idToken, accessToken }),
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (res.status === 401) {
+            void handleGoogleDisconnectRef.current?.();
+          }
+          return;
+        }
         const data = (await res.json()) as {
           token?: string;
           workerToken?: string;
-          expiresAt?: number;
+          expiresAt?: number | null;
+          oauthExpiresAt?: number | null;
           googleAccessToken?: string | null;
         };
         if (data.token) {
           setGuestSession({ token: data.token, workerToken: data.workerToken ?? '' });
         }
-        if (typeof data.expiresAt === 'number') {
-          setGoogleLoginExpiresAt(data.expiresAt);
+        const effectiveExpiresAt =
+          typeof data.oauthExpiresAt === 'number'
+            ? data.oauthExpiresAt
+            : typeof data.expiresAt === 'number'
+              ? data.expiresAt
+              : null;
+        if (effectiveExpiresAt !== null) {
+          setGoogleLoginExpiresAt(effectiveExpiresAt);
         }
-        if (!accessToken && data.googleAccessToken) {
-          setInMemoryGoogleAccessToken(data.googleAccessToken);
-          setGoogleAccessToken(data.googleAccessToken);
-          void handleInspectColabRef.current?.(data.googleAccessToken);
+        if (!accessToken) {
+          if (data.googleAccessToken) {
+            setInMemoryGoogleAccessToken(data.googleAccessToken);
+            setGoogleAccessToken(data.googleAccessToken);
+            if (userMeta && effectiveExpiresAt) {
+              void saveGoogleOAuthSessionMeta({
+                uid: userMeta.uid,
+                email: userMeta.email,
+                accessToken: data.googleAccessToken,
+                expiresAt: effectiveExpiresAt,
+              });
+            }
+            void handleInspectColabRef.current?.(data.googleAccessToken);
+          } else {
+            void handleGoogleDisconnectRef.current?.();
+          }
         }
       } catch {
         // Silent fallback; client auth state stays intact and can retry on next action
@@ -371,7 +407,10 @@ export default function App() {
           setGoogleAccessToken(restored.accessToken);
           void handleInspectColabRef.current?.(restored.accessToken);
         }
-        void syncGoogleServerSession(restored.idToken, restored.accessToken);
+        void syncGoogleServerSession(restored.idToken, restored.accessToken, {
+          uid: restored.user.uid,
+          email: restored.user.email,
+        });
       },
       () => {
         setGoogleUser(null);
@@ -397,6 +436,20 @@ export default function App() {
       }
     );
   }, [syncGoogleServerSession]);
+
+  // Automatically log out cleanly when the Google OAuth session lifetime expires
+  useEffect(() => {
+    if (!googleUser || !googleLoginExpiresAt) return;
+    const remainingMs = getRemainingGoogleSessionMs(googleLoginExpiresAt);
+    if (remainingMs <= 0) {
+      void handleGoogleDisconnectRef.current?.();
+      return;
+    }
+    const timer = setTimeout(() => {
+      void handleGoogleDisconnectRef.current?.();
+    }, remainingMs);
+    return () => clearTimeout(timer);
+  }, [googleUser, googleLoginExpiresAt]);
 
   // Live Firestore subscription strictly for the logged-in Google user
   useEffect(() => {
@@ -841,33 +894,41 @@ export default function App() {
     if (!googleUserRef.current) {
       throw new Error('Entre com sua conta Google antes de enviar um vídeo.');
     }
+    void captureAndCacheFirstFrameFromFile(jobId, file);
     await ensureJobHydratedOnServer(jobId);
     if (googleAccessToken) {
-      const folderId = await ensureFluxoFrameDriveFolder(googleAccessToken);
-      const { fileId } = await uploadVideoToDrive({
-        accessToken: googleAccessToken,
-        file,
-        folderId,
-        onProgress,
-      });
+      try {
+        const folderId = await ensureFluxoFrameDriveFolder(googleAccessToken);
+        const { fileId } = await uploadVideoToDrive({
+          accessToken: googleAccessToken,
+          file,
+          folderId,
+          onProgress,
+        });
 
-      const regRes = await fetch(`/api/jobs/${jobId}/drive-source`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({
-          driveFileId: fileId,
-          driveFolderId: folderId,
-          fileName: file.name,
-          fileSizeBytes: file.size,
-        }),
-      });
-      if (!regRes.ok) {
-        const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || 'Não foi possível vincular o vídeo do Google Drive à tarefa.');
+        const regRes = await fetch(`/api/jobs/${jobId}/drive-source`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify({
+            driveFileId: fileId,
+            driveFolderId: folderId,
+            fileName: file.name,
+            fileSizeBytes: file.size,
+          }),
+        });
+        if (!regRes.ok) {
+          const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Não foi possível vincular o vídeo do Google Drive à tarefa.');
+        }
+        const updated = (await regRes.json()) as VideoJob;
+        applyUpdatedJobState(updated);
+        return updated;
+      } catch (err) {
+        if (err instanceof GoogleDriveError && err.status === 401) {
+          void handleGoogleDisconnectRef.current?.();
+        }
+        throw err;
       }
-      const updated = (await regRes.json()) as VideoJob;
-      applyUpdatedJobState(updated);
-      return updated;
     }
 
     const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_BYTES));
@@ -1081,6 +1142,7 @@ export default function App() {
       syncedCloudIdsRef.current.delete(targetJob.id);
       hydratedServerIdsRef.current.delete(targetJob.id);
       recentlyCreatedIdsRef.current.delete(targetJob.id);
+      void deleteCachedJobThumbnail(targetJob.id);
       setJobs((prev) => {
         const next = prev.filter((j) => j.id !== targetJob.id);
         if (activeJobId === targetJob.id) {
@@ -1136,9 +1198,7 @@ export default function App() {
         const data = (await res.json().catch(() => ({}))) as ColabInspectResult & { error?: string };
         if (!res.ok) {
           if (res.status === 401) {
-            setInMemoryGoogleAccessToken(null);
-            setGoogleAccessToken(null);
-            setColabInspect(null);
+            void handleGoogleDisconnectRef.current?.();
           }
           throw new Error(data.error || 'Não foi possível verificar sua conta Google Colab.');
         }
@@ -1180,9 +1240,7 @@ export default function App() {
         headers: colabHeaders(googleAccessToken),
       });
       if (res.status === 401) {
-        setInMemoryGoogleAccessToken(null);
-        setGoogleAccessToken(null);
-        setColabInspect(null);
+        void handleGoogleDisconnectRef.current?.();
         return;
       }
       if (!res.ok) return;
@@ -1205,7 +1263,10 @@ export default function App() {
       setGoogleUser(gUser);
       setGoogleAccessToken(accessToken);
       setGoogleLoginExpiresAt(expiresAt);
-      await syncGoogleServerSession(idToken, accessToken);
+      await syncGoogleServerSession(idToken, accessToken, {
+        uid: gUser.uid,
+        email: gUser.email,
+      });
       await handleInspectColab(accessToken);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Falha ao conectar conta Google.';
@@ -1252,6 +1313,8 @@ export default function App() {
     }
   };
 
+  handleGoogleDisconnectRef.current = handleGoogleDisconnect;
+
   const handleInspectActiveGpu = async (runtimeName?: string) => {
     if (!googleAccessToken) return;
     setInspectingGpuHardware(true);
@@ -1267,10 +1330,7 @@ export default function App() {
       };
       if (!res.ok) {
         if (res.status === 401) {
-          setInMemoryGoogleAccessToken(null);
-          setGoogleAccessToken(null);
-          setColabInspect(null);
-          setColabGpuDetails(null);
+          void handleGoogleDisconnectRef.current?.();
         }
         throw new Error(data.error || 'Não foi possível inspecionar a GPU ativa no Google Colab.');
       }
@@ -1451,6 +1511,7 @@ export default function App() {
         activeJobId={activeJobId}
         isLoggedIn={Boolean(googleUser)}
         authResolved={authResolved}
+        googleAccessToken={googleAccessToken}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectJob={(jobId) => setActiveJobId(jobId)}
@@ -1497,7 +1558,10 @@ export default function App() {
                   onClick={() => openColabModal('auto')}
                   title={`Logado como ${googleUser.email}${
                     googleLoginExpiresAt
-                      ? ` · sessão salva até ${new Date(googleLoginExpiresAt).toLocaleDateString('pt-BR')}`
+                      ? ` · sessão ativa até ${new Date(googleLoginExpiresAt).toLocaleTimeString('pt-BR', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}`
                       : ''
                   }`}
                   className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.04] hover:text-white whitespace-nowrap shrink-0"
@@ -1643,7 +1707,6 @@ export default function App() {
                   restoringGoogleOAuth={restoringGoogleOAuth}
                   colabBusy={colabAuthBusy}
                   onGoogleConnect={handleGoogleConnectStable}
-                  onGoogleDisconnect={() => handleGoogleDisconnect()}
                   onUploadSource={handleUploadSource}
                   onCreateAndUpload={handleCreateAndUpload}
                   onSaveConfig={handleSaveConfig}

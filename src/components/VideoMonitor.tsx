@@ -23,6 +23,12 @@ import type {
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
+  captureAndCacheFirstFrameFromVideoUrl,
+  captureFirstFrameFromVideoElement,
+  getCachedJobThumbnailBlob,
+  saveJobThumbnailBlob,
+} from '../utils/videoThumbnails';
+import {
   buildOutputFileNameWithFps,
   evaluateComparePlaybackSync,
   getQualityAssuranceRecommendation,
@@ -82,6 +88,7 @@ const CODEC_LABELS: Record<OutputCodec, string> = {
 };
 
 interface SingleMediaPlayerProps {
+  jobId: string;
   mediaUrl: string;
   title: string;
   isGif: boolean;
@@ -90,6 +97,7 @@ interface SingleMediaPlayerProps {
 }
 
 const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
+  jobId,
   mediaUrl,
   title,
   isGif,
@@ -97,6 +105,7 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   fpsTone = 'result',
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const capturedJobRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (isGif) return;
@@ -114,12 +123,34 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
     };
   }, [isGif, mediaUrl]);
 
+  const handleCaptureVideoFirstFrame = useCallback(() => {
+    if (!jobId || jobId === '__draft__' || capturedJobRef.current === jobId) return;
+    const video = videoRef.current;
+    if (!video) return;
+    capturedJobRef.current = jobId;
+    void (async () => {
+      const existing = await getCachedJobThumbnailBlob(jobId);
+      if (existing) return;
+      const blob = await captureFirstFrameFromVideoElement(video);
+      if (blob) {
+        await saveJobThumbnailBlob(jobId, blob);
+      }
+    })();
+  }, [jobId]);
+
+  const handleCaptureGifFirstFrame = useCallback(() => {
+    if (!jobId || jobId === '__draft__' || capturedJobRef.current === jobId) return;
+    capturedJobRef.current = jobId;
+    void captureAndCacheFirstFrameFromVideoUrl(jobId, mediaUrl, true);
+  }, [jobId, mediaUrl]);
+
   if (isGif) {
     return (
       <div className="relative bg-black">
         <img
           src={mediaUrl}
           alt={title}
+          onLoad={handleCaptureGifFirstFrame}
           className="aspect-video w-full bg-black object-contain"
         />
         {fpsLabel && (
@@ -144,6 +175,7 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
         playsInline
         preload="metadata"
         disablePictureInPicture
+        onLoadedData={handleCaptureVideoFirstFrame}
         className="aspect-video w-full bg-black object-contain"
       />
       {fpsLabel && (
@@ -974,6 +1006,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             </div>
           ) : (
             <SingleMediaPlayer
+              jobId={jobId}
               mediaUrl={effectiveResultUrl}
               title={title}
               isGif={resultIsGif}
@@ -983,6 +1016,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
           )
         ) : hasRealResult && effectiveResultUrl ? (
           <SingleMediaPlayer
+            jobId={jobId}
             mediaUrl={effectiveResultUrl}
             title={title}
             isGif={resultIsGif}
@@ -1048,6 +1082,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
           </div>
         ) : hasUploadedSource && effectiveSourceUrl ? (
           <SingleMediaPlayer
+            jobId={jobId}
             mediaUrl={effectiveSourceUrl}
             title={title}
             isGif={sourceIsGif}

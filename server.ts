@@ -1309,10 +1309,12 @@ async function startServer() {
           : null;
 
       let activeGoogleAccessToken: string | null = null;
+      let activeOauthExpiresAt: number | null = null;
       const nowMs = Date.now();
       if (incomingAccessToken) {
         activeGoogleAccessToken = incomingAccessToken;
         const oauthExpMs = nowMs + OAUTH_COOKIE_TTL_MS;
+        activeOauthExpiresAt = oauthExpMs;
         googleOAuthMemoryCache.set(googleOwnerId, {
           accessToken: incomingAccessToken,
           expiresAtMs: oauthExpMs,
@@ -1327,6 +1329,7 @@ async function startServer() {
         const memEntry = googleOAuthMemoryCache.get(googleOwnerId);
         if (memEntry && memEntry.expiresAtMs > nowMs) {
           activeGoogleAccessToken = memEntry.accessToken;
+          activeOauthExpiresAt = memEntry.expiresAtMs;
         } else {
           const oauthCookie = parseCookies(req)[OAUTH_COOKIE_NAME];
           const decrypted = oauthCookie
@@ -1340,6 +1343,7 @@ async function startServer() {
             decrypted.exp > nowMs
           ) {
             activeGoogleAccessToken = decrypted.accessToken;
+            activeOauthExpiresAt = decrypted.exp;
             googleOAuthMemoryCache.set(googleOwnerId, {
               accessToken: decrypted.accessToken,
               expiresAtMs: decrypted.exp,
@@ -1348,7 +1352,8 @@ async function startServer() {
         }
       }
 
-      const exp = nowMs + TWO_WEEKS_MS;
+      const exp = activeOauthExpiresAt ?? nowMs + OAUTH_COOKIE_TTL_MS;
+      const sessionTtlSec = Math.max(60, Math.ceil((exp - nowMs) / 1000));
       const token = signToken({
         type: 'session',
         sub: googleOwnerId,
@@ -1357,13 +1362,14 @@ async function startServer() {
         exp,
       });
       const workerToken = signToken({ type: 'worker', sub: googleOwnerId, exp });
-      setAuthCookie(res, SESSION_COOKIE_NAME, token, TWO_WEEKS_SEC);
+      setAuthCookie(res, SESSION_COOKIE_NAME, token, sessionTtlSec);
 
       return res.json({
         token,
         workerToken,
         ownerId: googleOwnerId,
-        expiresAt: exp,
+        expiresAt: activeOauthExpiresAt,
+        oauthExpiresAt: activeOauthExpiresAt,
         googleAccessToken: activeGoogleAccessToken,
       });
     } catch (err) {
