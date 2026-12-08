@@ -25,7 +25,9 @@ import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
   captureAndCacheFirstFrameFromVideoUrl,
   captureFirstFrameFromVideoElement,
+  extractFirstFrameFromUrl,
   getCachedJobThumbnailBlob,
+  isImageBlobNearBlack,
   saveJobThumbnailBlob,
 } from '../utils/videoThumbnails';
 import {
@@ -96,6 +98,44 @@ interface SingleMediaPlayerProps {
   fpsTone?: 'source' | 'result';
 }
 
+type VideoWithFrameCallback = HTMLVideoElement & {
+  requestVideoFrameCallback?: (callback: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
+async function captureAndCacheNonBlackVideoFrame(
+  jobId: string,
+  video: HTMLVideoElement,
+  mediaUrl: string,
+  allowOffscreenFallback: boolean
+): Promise<'cached' | 'captured' | 'pending'> {
+  if (!jobId || jobId === '__draft__') return 'cached';
+
+  const existing = await getCachedJobThumbnailBlob(jobId);
+  if (existing) {
+    const black = await isImageBlobNearBlack(existing);
+    if (!black) return 'cached';
+  }
+
+  if (video.readyState >= 1 && video.videoWidth > 0 && video.videoHeight > 0) {
+    const blob = await captureFirstFrameFromVideoElement(video);
+    if (blob) {
+      await saveJobThumbnailBlob(jobId, blob);
+      return 'captured';
+    }
+  }
+
+  if (allowOffscreenFallback && mediaUrl) {
+    const extracted = await extractFirstFrameFromUrl(mediaUrl, false);
+    if (extracted) {
+      await saveJobThumbnailBlob(jobId, extracted);
+      return 'captured';
+    }
+  }
+
+  return 'pending';
+}
+
 const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   jobId,
   mediaUrl,
@@ -105,11 +145,17 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   fpsTone = 'result',
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const capturedJobRef = useRef<string | null>(null);
+  const capturedKeyRef = useRef<string | null>(null);
+  const capturingRef = useRef(false);
+  const offscreenTriedKeyRef = useRef<string | null>(null);
+  const lastTimeCheckMsRef = useRef(0);
+
+  const captureKey = `${jobId}:${mediaUrl}`;
 
   useEffect(() => {
-    capturedJobRef.current = null;
-  }, [jobId, mediaUrl]);
+    capturingRef.current = false;
+    lastTimeCheckMsRef.current = 0;
+  }, [captureKey]);
 
   useEffect(() => {
     if (isGif) return;
@@ -127,30 +173,85 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
     };
   }, [isGif, mediaUrl]);
 
-  const handleCaptureVideoFirstFrame = useCallback(() => {
-    if (!jobId || jobId === '__draft__' || capturedJobRef.current === jobId) return;
-    const video = videoRef.current;
-    if (!video || video.readyState < 2 || video.videoWidth <= 0) return;
-    capturedJobRef.current = jobId;
-    requestAnimationFrame(() => {
+  const attemptCaptureFromVideo = useCallback(
+    (allowOffscreen: boolean) => {
+      if (
+        !jobId ||
+        jobId === '__draft__' ||
+        capturedKeyRef.current === captureKey ||
+        capturingRef.current
+      ) {
+        return;
+      }
+      const video = videoRef.current;
+      if (!video || video.readyState < 1 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+        return;
+      }
+
+      const canOffscreen =
+        allowOffscreen && offscreenTriedKeyRef.current !== captureKey;
+      if (canOffscreen) {
+        offscreenTriedKeyRef.current = captureKey;
+      }
+
+      capturingRef.current = true;
       void (async () => {
-        const existing = await getCachedJobThumbnailBlob(jobId);
-        if (existing) return;
-        const blob = await captureFirstFrameFromVideoElement(video);
-        if (blob) {
-          await saveJobThumbnailBlob(jobId, blob);
-          return;
+        try {
+          if (!video.isConnected || videoRef.current !== video) return;
+          const status = await captureAndCacheNonBlackVideoFrame(
+            jobId,
+            video,
+            mediaUrl,
+            canOffscreen
+          );
+          if (status === 'cached' || status === 'captured') {
+            capturedKeyRef.current = captureKey;
+          }
+        } finally {
+          capturingRef.current = false;
         }
-        await captureAndCacheFirstFrameFromVideoUrl(jobId, mediaUrl, false);
       })();
-    });
-  }, [jobId, mediaUrl]);
+    },
+    [jobId, mediaUrl, captureKey]
+  );
+
+  useEffect(() => {
+    if (isGif || !jobId || jobId === '__draft__') return;
+    const video = videoRef.current as VideoWithFrameCallback | null;
+    if (!video || typeof video.requestVideoFrameCallback !== 'function') return;
+
+    let cancelled = false;
+    let handle = 0;
+
+    const armFrameCallback = () => {
+      if (cancelled || capturedKeyRef.current === captureKey) return;
+      handle = video.requestVideoFrameCallback(() => {
+        if (cancelled) return;
+        attemptCaptureFromVideo(false);
+        if (capturedKeyRef.current !== captureKey) {
+          armFrameCallback();
+        }
+      });
+    };
+
+    armFrameCallback();
+    return () => {
+      cancelled = true;
+      if (handle && typeof video.cancelVideoFrameCallback === 'function') {
+        try {
+          video.cancelVideoFrameCallback(handle);
+        } catch {
+          // Ignore cancel errors if element unmounted
+        }
+      }
+    };
+  }, [isGif, jobId, mediaUrl, captureKey, attemptCaptureFromVideo]);
 
   const handleCaptureGifFirstFrame = useCallback(() => {
-    if (!jobId || jobId === '__draft__' || capturedJobRef.current === jobId) return;
-    capturedJobRef.current = jobId;
+    if (!jobId || jobId === '__draft__' || capturedKeyRef.current === captureKey) return;
+    capturedKeyRef.current = captureKey;
     void captureAndCacheFirstFrameFromVideoUrl(jobId, mediaUrl, true);
-  }, [jobId, mediaUrl]);
+  }, [jobId, mediaUrl, captureKey]);
 
   if (isGif) {
     return (
@@ -181,9 +282,19 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
         src={mediaUrl}
         controls
         playsInline
-        preload="metadata"
+        preload="auto"
         disablePictureInPicture
-        onCanPlay={handleCaptureVideoFirstFrame}
+        onLoadedData={() => attemptCaptureFromVideo(false)}
+        onCanPlay={() => attemptCaptureFromVideo(true)}
+        onPlaying={() => attemptCaptureFromVideo(false)}
+        onSeeked={() => attemptCaptureFromVideo(false)}
+        onTimeUpdate={() => {
+          if (capturedKeyRef.current === captureKey) return;
+          const now = performance.now();
+          if (now - lastTimeCheckMsRef.current < 600) return;
+          lastTimeCheckMsRef.current = now;
+          attemptCaptureFromVideo(false);
+        }}
         className="aspect-video w-full bg-black object-contain"
       />
       {fpsLabel && (
@@ -489,12 +600,51 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     return () => clearInterval(timerId);
   }, [playing]);
 
+  const compareThumbCapturedKeyRef = useRef<string | null>(null);
+  const compareThumbCapturingRef = useRef(false);
+
+  const tryCaptureCompareThumb = useCallback(() => {
+    const v2 = interpVideoRef.current;
+    const captureKey = `${jobId}:${effectiveResultUrl}`;
+    if (
+      !v2 ||
+      !jobId ||
+      jobId === '__draft__' ||
+      compareThumbCapturedKeyRef.current === captureKey ||
+      compareThumbCapturingRef.current
+    ) {
+      return;
+    }
+    if (v2.readyState < 2 || v2.videoWidth <= 0) return;
+    compareThumbCapturingRef.current = true;
+    requestAnimationFrame(() => {
+      void (async () => {
+        try {
+          const status = await captureAndCacheNonBlackVideoFrame(
+            jobId,
+            v2,
+            effectiveResultUrl,
+            false
+          );
+          if (status === 'cached' || status === 'captured') {
+            compareThumbCapturedKeyRef.current = captureKey;
+          }
+        } finally {
+          compareThumbCapturingRef.current = false;
+        }
+      })();
+    });
+  }, [jobId, effectiveResultUrl]);
+
   const handleVideoCanPlay = useCallback(() => {
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (!v1 || !v2) return;
     if (Number.isFinite(v2.duration) && v2.duration > 0) {
       setCompareDuration(v2.duration);
+    }
+    if (v2.readyState >= 2) {
+      tryCaptureCompareThumb();
     }
     if (v1.readyState >= 2 && v2.readyState >= 2) {
       clearWaitingTimer();
@@ -503,7 +653,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
         void syncPlayState(true);
       }
     }
-  }, [clearWaitingTimer, syncPlayState]);
+  }, [clearWaitingTimer, syncPlayState, tryCaptureCompareThumb]);
 
   const handleVideoWaiting = useCallback(() => {
     if (!playingRef.current || waitingTimerRef.current) return;
@@ -519,12 +669,13 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
 
   const handleVideoPlaying = useCallback(() => {
     clearWaitingTimer();
+    tryCaptureCompareThumb();
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (v1 && v2 && v1.readyState >= 2 && v2.readyState >= 2) {
       setIsBuffering(false);
     }
-  }, [clearWaitingTimer]);
+  }, [clearWaitingTimer, tryCaptureCompareThumb]);
 
   const handleMasterEnded = useCallback(() => {
     const v1 = origVideoRef.current;
@@ -972,7 +1123,10 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
       </div>
 
       {/* 16:9 Cinema Monitor Viewport */}
-      <div className="mt-5 overflow-hidden rounded-xl border border-indigo-300/[0.16] bg-[#050814]">
+      <div
+        data-testid="video-monitor-viewport"
+        className="mt-5 overflow-hidden rounded-xl border border-indigo-300/[0.16] bg-[#050814]"
+      >
         {compareMode && hasRealResult && effectiveResultUrl && canCompareVideos ? (
           effectiveSourceUrl ? (
             <CompareMonitorPlayer

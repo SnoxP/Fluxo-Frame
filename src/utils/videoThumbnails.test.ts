@@ -29,7 +29,7 @@ test('getHistoryGridConfig and normalizeHistoryGridMode configure 1x1, 2x2, and 
   assert.ok(getHistoryGridConfig('3x3').gridClass.includes('grid-cols-3'));
 });
 
-test('analyzeFrameRgba detects unpainted, near-black, and valid visible frames', () => {
+test('analyzeFrameRgba detects unpainted, near-black, studio-black noise, and valid visible frames', () => {
   const unpainted = new Uint8ClampedArray(64 * 4);
   assert.deepEqual(analyzeFrameRgba(unpainted), { unpainted: true, nearBlack: true });
 
@@ -39,11 +39,29 @@ test('analyzeFrameRgba detects unpainted, near-black, and valid visible frames',
   }
   assert.deepEqual(analyzeFrameRgba(black), { unpainted: false, nearBlack: true });
 
+  // Typical FFmpeg H.264 TV-range black frame (RGB 16,16,16) + 1 stray artifact pixel must still be nearBlack
+  const studioBlackNoise = new Uint8ClampedArray(64 * 4);
+  for (let i = 0; i < 64; i++) {
+    studioBlackNoise[i * 4] = 16;
+    studioBlackNoise[i * 4 + 1] = 16;
+    studioBlackNoise[i * 4 + 2] = 16;
+    studioBlackNoise[i * 4 + 3] = 255;
+  }
+  studioBlackNoise[0] = 35;
+  studioBlackNoise[1] = 35;
+  studioBlackNoise[2] = 35;
+  assert.deepEqual(analyzeFrameRgba(studioBlackNoise), { unpainted: false, nearBlack: true });
+
+  // Visible scene with >= 4% bright pixels must pass
   const visible = new Uint8ClampedArray(64 * 4);
-  visible[0] = 90;
-  visible[1] = 140;
-  visible[2] = 220;
-  visible[3] = 255;
+  for (let i = 0; i < 64; i++) {
+    visible[i * 4 + 3] = 255;
+  }
+  for (let i = 0; i < 4; i++) {
+    visible[i * 4] = 90;
+    visible[i * 4 + 1] = 140;
+    visible[i * 4 + 2] = 220;
+  }
   assert.deepEqual(analyzeFrameRgba(visible), { unpainted: false, nearBlack: false });
 });
 

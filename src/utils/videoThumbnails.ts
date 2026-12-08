@@ -81,9 +81,9 @@ export function analyzeFrameRgba(rgba: ArrayLike<number>): FramePixelAnalysis {
   if (totalPixels <= 0) {
     return { unpainted: true, nearBlack: true };
   }
-  const step = Math.max(1, Math.floor(totalPixels / 64));
-  let hasAlpha = false;
-  let hasVisibleColor = false;
+  const step = Math.max(1, Math.floor(totalPixels / 256));
+  let alphaSamples = 0;
+  let visibleSamples = 0;
 
   for (let p = 0; p < totalPixels; p += step) {
     const idx = p * 4;
@@ -92,17 +92,25 @@ export function analyzeFrameRgba(rgba: ArrayLike<number>): FramePixelAnalysis {
     const b = rgba[idx + 2] ?? 0;
     const a = rgba[idx + 3] ?? 0;
     if (a > 0) {
-      hasAlpha = true;
-      if (r > 8 || g > 8 || b > 8) {
-        hasVisibleColor = true;
-        break;
+      alphaSamples++;
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const maxChan = Math.max(r, g, b);
+      if (luma > 20 || maxChan > 26) {
+        visibleSamples++;
       }
     }
   }
 
+  if (alphaSamples === 0) {
+    return { unpainted: true, nearBlack: true };
+  }
+
+  const minVisibleSamples = Math.max(3, Math.ceil(alphaSamples * 0.04));
+  const nearBlack = visibleSamples < minVisibleSamples;
+
   return {
-    unpainted: !hasAlpha,
-    nearBlack: !hasVisibleColor,
+    unpainted: false,
+    nearBlack,
   };
 }
 
@@ -125,6 +133,7 @@ export function pickDriveThumbnailCandidates(
 }
 
 const THUMB_DB_NAME = 'fluxoframe_thumbs_v1';
+const THUMB_DB_VERSION = 2;
 const THUMB_STORE_NAME = 'thumbnails';
 const THUMB_UPDATED_EVENT = 'fluxoframe:thumbnail-updated';
 
@@ -135,9 +144,12 @@ function openThumbDb(): Promise<IDBDatabase | null> {
   if (thumbDbPromise) return thumbDbPromise;
   thumbDbPromise = new Promise((resolve) => {
     try {
-      const req = indexedDB.open(THUMB_DB_NAME, 1);
-      req.onupgradeneeded = () => {
+      const req = indexedDB.open(THUMB_DB_NAME, THUMB_DB_VERSION);
+      req.onupgradeneeded = (event) => {
         const db = req.result;
+        if (event.oldVersion < 2 && db.objectStoreNames.contains(THUMB_STORE_NAME)) {
+          db.deleteObjectStore(THUMB_STORE_NAME);
+        }
         if (!db.objectStoreNames.contains(THUMB_STORE_NAME)) {
           db.createObjectStore(THUMB_STORE_NAME);
         }
@@ -264,11 +276,58 @@ function canvasElementToJpeg(
   }
 }
 
+export async function isImageBlobNearBlack(blob: Blob): Promise<boolean> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || !blob || blob.size <= 0) {
+    return true;
+  }
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    return await new Promise<boolean>((resolve) => {
+      const img = new Image();
+      const timer = setTimeout(() => {
+        img.src = '';
+        resolve(false);
+      }, 3000);
+      img.onload = () => {
+        clearTimeout(timer);
+        try {
+          const w = Math.min(160, Math.max(16, img.naturalWidth || 160));
+          const h = Math.min(90, Math.max(9, img.naturalHeight || 90));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(false);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          const data = ctx.getImageData(0, 0, w, h).data;
+          const analysis = analyzeFrameRgba(data);
+          resolve(analysis.unpainted || analysis.nearBlack);
+        } catch {
+          resolve(false);
+        } finally {
+          img.src = '';
+        }
+      };
+      img.onerror = () => {
+        clearTimeout(timer);
+        img.src = '';
+        resolve(true);
+      };
+      img.src = objUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
 export async function captureFirstFrameFromVideoElement(
   video: HTMLVideoElement,
   options?: { allowNearBlack?: boolean }
 ): Promise<Blob | null> {
-  if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+  if (!video || video.readyState < 1 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return null;
   }
   const result = await canvasElementToJpeg(video, video.videoWidth, video.videoHeight);
@@ -297,7 +356,7 @@ export async function extractFirstFrameFromUrl(
         clearTimeout(timer);
         const res = await canvasElementToJpeg(img, img.naturalWidth, img.naturalHeight);
         img.src = '';
-        resolve(res.unpainted ? null : res.blob);
+        resolve(!res.unpainted && !res.nearBlack ? res.blob : null);
       };
       img.onerror = () => {
         clearTimeout(timer);
@@ -318,7 +377,8 @@ export async function extractFirstFrameFromUrl(
     }
 
     let settled = false;
-    let triedMidSeek = false;
+    let seekAttempt = 0;
+    const seekOffsetsSec = [0.15, 0.55, 1.4];
     const cleanup = () => {
       clearTimeout(timer);
       video.oncanplay = null;
@@ -341,52 +401,50 @@ export async function extractFirstFrameFromUrl(
 
     const timer = setTimeout(() => finish(null), 10000);
 
-    const grab = async (allowNearBlackFallback: boolean) => {
+    const grab = async () => {
       if (settled || video.readyState < 2 || video.videoWidth <= 0) return;
       const res = await canvasElementToJpeg(video, video.videoWidth, video.videoHeight);
       if (!res.unpainted && !res.nearBlack && res.blob) {
         finish(res.blob);
         return;
       }
-      // If frame 0 is unpainted or black fade-in, seek briefly into the clip to get a real frame
+      // If frame 0 is unpainted or black fade-in, probe early offsets to find a real non-black frame
       if (
-        !triedMidSeek &&
+        seekAttempt < seekOffsetsSec.length &&
         Number.isFinite(video.duration) &&
-        video.duration > 0.2
+        video.duration > 0.15
       ) {
-        triedMidSeek = true;
-        const targetSec = Math.min(0.4, Math.max(0.08, video.duration * 0.05));
-        video.onseeked = () => {
-          requestAnimationFrame(() => void grab(true));
-        };
-        try {
-          video.currentTime = targetSec;
-          return;
-        } catch {
-          // Fall through
+        const candidateSec = seekOffsetsSec[seekAttempt] ?? 0.2;
+        seekAttempt++;
+        const targetSec = Math.min(video.duration * 0.7, Math.max(0.05, candidateSec));
+        if (Math.abs(targetSec - video.currentTime) > 0.02) {
+          video.onseeked = () => {
+            requestAnimationFrame(() => void grab());
+          };
+          try {
+            video.currentTime = targetSec;
+            return;
+          } catch {
+            // Fall through
+          }
         }
-      }
-      if (allowNearBlackFallback && !res.unpainted && res.blob) {
-        finish(res.blob);
-        return;
-      }
-      if (!res.unpainted && res.blob) {
-        finish(res.blob);
-        return;
       }
       finish(null);
     };
 
+    let startedGrab = false;
     const onFrameReady = () => {
-      if (settled) return;
-      requestAnimationFrame(() => void grab(false));
+      if (settled || startedGrab) return;
+      startedGrab = true;
+      video.oncanplay = null;
+      video.onloadeddata = null;
+      requestAnimationFrame(() => void grab());
     };
 
     video.oncanplay = onFrameReady;
     video.onloadeddata = () => {
-      // Wait briefly for canplay/paint, or capture if canplay doesn't fire quickly
       setTimeout(() => {
-        if (!settled && video.readyState >= 2) {
+        if (!settled && !startedGrab && video.readyState >= 2) {
           onFrameReady();
         }
       }, 120);
@@ -419,7 +477,7 @@ export async function captureAndCacheFirstFrameFromVideoUrl(
 ): Promise<boolean> {
   if (!jobId || !mediaUrl) return false;
   const existing = await getCachedJobThumbnailBlob(jobId);
-  if (existing) return true;
+  if (existing && !(await isImageBlobNearBlack(existing))) return true;
   const blob = await extractFirstFrameFromUrl(mediaUrl, isGif);
   if (blob) {
     await saveJobThumbnailBlob(jobId, blob);
