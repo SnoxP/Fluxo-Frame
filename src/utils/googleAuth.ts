@@ -15,6 +15,7 @@ import { OAUTH_SESSION_TTL_MS, isGoogleSessionActive } from './googleAuthHelpers
 export const COLAB_SCOPES = [
   'https://www.googleapis.com/auth/colaboratory',
   'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
 ];
 
 const AUTH_META_DB = 'fluxoframe_auth_meta';

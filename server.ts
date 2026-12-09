@@ -1187,6 +1187,7 @@ async function startServer() {
       sourceFileName?: string;
       sourceSizeBytes?: number;
       detectedTargetFps?: number;
+      multiplier?: number;
       codec?: OutputCodec;
       title?: string;
     };
@@ -1252,6 +1253,11 @@ async function startServer() {
     const nextCodec =
       body.codec && allowedCodecs.includes(body.codec) ? body.codec : job.codec;
 
+    const nextMultiplier: 2 | 4 | 8 =
+      typeof body.multiplier === 'number' && (body.multiplier === 2 || body.multiplier === 4 || body.multiplier === 8)
+        ? body.multiplier
+        : job.multiplier;
+
     const nextTargetFps =
       typeof body.detectedTargetFps === 'number' &&
       Number.isFinite(body.detectedTargetFps) &&
@@ -1273,6 +1279,7 @@ async function startServer() {
       fileName: nextFileName,
       fileSizeBytes: nextFileSizeBytes,
       codec: nextCodec,
+      multiplier: nextMultiplier,
       targetFps: nextTargetFps,
       totalTargetFrames: nextTotalTargetFrames,
       storageMode: 'google_drive',

@@ -46,6 +46,7 @@ export interface ExistingDriveVideoAssets {
   sourceMatch: DriveExistingFileMatch | null;
   interpolatedMatch: DriveInterpolatedFileMatch | null;
   alternateInterpolatedMatch: DriveInterpolatedFileMatch | null;
+  inferredMultiplier?: 2 | 4 | 8;
 }
 
 export function escapeDriveQueryString(value: string): string {
@@ -136,12 +137,24 @@ export function pickBestInterpolatedDriveMatch(params: {
   targetFps: number;
   codec: OutputCodec;
   multiplier: 2 | 4 | 8;
+  sourceFps?: number;
   sourceFpsKnown?: boolean;
+  allowInferBestMultiplier?: boolean;
 }): {
   bestMatch: DriveInterpolatedFileMatch | null;
   alternateMatch: DriveInterpolatedFileMatch | null;
+  inferredMultiplier?: 2 | 4 | 8;
 } {
-  const { files, sourceFileName, targetFps, codec, multiplier, sourceFpsKnown = true } = params;
+  const {
+    files,
+    sourceFileName,
+    targetFps,
+    codec,
+    multiplier,
+    sourceFps,
+    sourceFpsKnown = true,
+    allowInferBestMultiplier = false,
+  } = params;
   const cleanSourceName = sourceFileName.trim();
   const normalizedSourceName = cleanSourceName.normalize('NFC').toLowerCase();
   const sourceParsed = extractStemAndFpsFromFileName(cleanSourceName);
@@ -214,17 +227,39 @@ export function pickBestInterpolatedDriveMatch(params: {
         Math.abs(c.parsedFps - targetFps) <= fpsTolerance)
   );
   if (exactSpecMatch) {
-    return { bestMatch: exactSpecMatch, alternateMatch: null };
+    return { bestMatch: exactSpecMatch, alternateMatch: null, inferredMultiplier: multiplier };
+  }
+
+  if (allowInferBestMultiplier && sourceFpsKnown && sourceFps && sourceFps > 0) {
+    const validMults: Array<2 | 4 | 8> = [2, 4, 8];
+    for (const c of sorted) {
+      if (c.ext !== expectedExt) continue;
+      let bestMult: 2 | 4 | 8 | undefined;
+      let bestErr = Infinity;
+      for (const m of validMults) {
+        const expectedM = sourceFps * m;
+        const err = Math.abs(c.parsedFps - expectedM);
+        if (err <= Math.max(1.5, expectedM * 0.15) && err < bestErr) {
+          bestErr = err;
+          bestMult = m;
+        }
+      }
+      if (bestMult) {
+        return { bestMatch: c, alternateMatch: null, inferredMultiplier: bestMult };
+      }
+    }
   }
 
   if (!sourceFpsKnown) {
-    const inferredSourceMatch = sorted.find((c) => {
-      if (c.ext !== expectedExt) return false;
-      const impliedSourceFps = c.parsedFps / multiplier;
-      return impliedSourceFps >= 10 && impliedSourceFps <= 240;
-    });
-    if (inferredSourceMatch) {
-      return { bestMatch: inferredSourceMatch, alternateMatch: null };
+    const validMults: Array<2 | 4 | 8> = allowInferBestMultiplier ? [multiplier, 2, 4, 8] : [multiplier];
+    for (const c of sorted) {
+      if (c.ext !== expectedExt) continue;
+      for (const m of validMults) {
+        const impliedSourceFps = c.parsedFps / m;
+        if (impliedSourceFps >= 10 && impliedSourceFps <= 240) {
+          return { bestMatch: c, alternateMatch: null, inferredMultiplier: m };
+        }
+      }
     }
   }
 
@@ -253,8 +288,14 @@ function mapDriveError(status: number, fallback: string): GoogleDriveError {
   return new GoogleDriveError(fallback, status);
 }
 
-async function queryDriveFiles(accessToken: string, query: string, pageSize = 25): Promise<DriveRawFileEntry[]> {
-  const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=files(id,name,size,mimeType,parents)&pageSize=${pageSize}`;
+async function queryDriveFilesPage(
+  accessToken: string,
+  query: string,
+  pageSize = 50,
+  pageToken?: string
+): Promise<{ files: DriveRawFileEntry[]; nextPageToken?: string }> {
+  const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
+  const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=nextPageToken,files(id,name,size,mimeType,parents)&pageSize=${pageSize}${tokenParam}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
@@ -262,10 +303,62 @@ async function queryDriveFiles(accessToken: string, query: string, pageSize = 25
     if (res.status === 401) {
       throw mapDriveError(401, 'Sua sessão Google expirou.');
     }
-    return [];
+    return { files: [] };
   }
-  const json = (await res.json()) as { files?: DriveRawFileEntry[] };
-  return Array.isArray(json.files) ? json.files : [];
+  const json = (await res.json()) as { files?: DriveRawFileEntry[]; nextPageToken?: string };
+  return {
+    files: Array.isArray(json.files) ? json.files : [],
+    nextPageToken: typeof json.nextPageToken === 'string' && json.nextPageToken ? json.nextPageToken : undefined,
+  };
+}
+
+async function queryDriveFiles(accessToken: string, query: string, pageSize = 25): Promise<DriveRawFileEntry[]> {
+  const page = await queryDriveFilesPage(accessToken, query, pageSize);
+  return page.files;
+}
+
+export async function checkGoogleDriveReadScope(
+  accessToken: string
+): Promise<'full_read' | 'drive_file_only' | 'unknown'> {
+  if (!accessToken) return 'unknown';
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(accessToken)}`
+    );
+    if (!res.ok) return 'unknown';
+    const data = (await res.json()) as { scope?: string };
+    const scopes = (data.scope || '').split(/\s+/).filter(Boolean);
+    if (
+      scopes.includes('https://www.googleapis.com/auth/drive.readonly') ||
+      scopes.includes('https://www.googleapis.com/auth/drive')
+    ) {
+      return 'full_read';
+    }
+    if (scopes.includes('https://www.googleapis.com/auth/drive.file')) {
+      return 'drive_file_only';
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+export async function checkGoogleDriveFileExists(
+  fileId: string,
+  accessToken: string
+): Promise<DriveExistingFileMatch | null> {
+  if (!fileId || !accessToken) return null;
+  const res = await fetch(
+    `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,parents,trashed`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (res.status === 401) {
+    throw mapDriveError(401, 'Sua sessão Google expirou.');
+  }
+  if (!res.ok) return null;
+  const json = (await res.json()) as DriveRawFileEntry & { trashed?: boolean };
+  if (json.trashed || !json.id || !json.name) return null;
+  return toDriveMatch(json);
 }
 
 function mergeDriveEntries(existing: DriveRawFileEntry[], incoming: DriveRawFileEntry[]): DriveRawFileEntry[] {
@@ -284,7 +377,7 @@ export async function ensureFluxoFrameDriveFolder(accessToken: string): Promise<
   const q = encodeURIComponent(
     `name='${FLUXO_FRAME_FOLDER_NAME}' and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`
   );
-  const searchRes = await fetch(`${DRIVE_FILES_API}?q=${q}&fields=files(id,name)&pageSize=5`, {
+  const searchRes = await fetch(`${DRIVE_FILES_API}?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,name)&pageSize=5`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!searchRes.ok) {
@@ -334,7 +427,7 @@ export async function findExistingVideoInDrive(
     : [parsed.stem ? buildDriveStemLookupQuery(parsed.stem) : buildDriveDuplicateLookupQuery(cleanName)];
 
   for (const query of queries) {
-    const files = await queryDriveFiles(accessToken, query, 25);
+    const files = await queryDriveFiles(accessToken, query, 50);
     const match = pickBestDriveDuplicateMatch(files, cleanName);
     if (match) {
       return match;
@@ -350,7 +443,9 @@ export async function findExistingDriveAssetsForVideo(
     targetFps: number;
     codec: OutputCodec;
     multiplier: 2 | 4 | 8;
+    sourceFps?: number;
     sourceFpsKnown?: boolean;
+    allowInferBestMultiplier?: boolean;
     folderId?: string;
   }
 ): Promise<ExistingDriveVideoAssets> {
@@ -363,7 +458,7 @@ export async function findExistingDriveAssetsForVideo(
   const searchStem = parsedSource.stem || cleanName.replace(/\.[^.]+$/, '').trim();
   let collected: DriveRawFileEntry[] = [];
 
-  const evaluate = () => {
+  const evaluate = (): ExistingDriveVideoAssets => {
     const sourceMatch = pickBestDriveDuplicateMatch(collected, cleanName);
     const interp = pickBestInterpolatedDriveMatch({
       files: collected,
@@ -371,12 +466,15 @@ export async function findExistingDriveAssetsForVideo(
       targetFps: params.targetFps,
       codec: params.codec,
       multiplier: params.multiplier,
+      sourceFps: params.sourceFps,
       sourceFpsKnown: params.sourceFpsKnown,
+      allowInferBestMultiplier: params.allowInferBestMultiplier,
     });
     return {
       sourceMatch,
       interpolatedMatch: interp.bestMatch,
       alternateInterpolatedMatch: interp.alternateMatch,
+      inferredMultiplier: interp.inferredMultiplier,
     };
   };
 
@@ -384,7 +482,7 @@ export async function findExistingDriveAssetsForVideo(
     const inFolderStem = await queryDriveFiles(
       accessToken,
       buildDriveStemLookupQuery(searchStem, params.folderId),
-      50
+      100
     );
     collected = mergeDriveEntries(collected, inFolderStem);
     const current = evaluate();
@@ -394,7 +492,7 @@ export async function findExistingDriveAssetsForVideo(
   }
 
   if (searchStem) {
-    const driveWideStem = await queryDriveFiles(accessToken, buildDriveStemLookupQuery(searchStem), 50);
+    const driveWideStem = await queryDriveFiles(accessToken, buildDriveStemLookupQuery(searchStem), 100);
     collected = mergeDriveEntries(collected, driveWideStem);
     const current = evaluate();
     if (current.interpolatedMatch && current.sourceMatch) {
@@ -406,9 +504,27 @@ export async function findExistingDriveAssetsForVideo(
     const folderRecent = await queryDriveFiles(
       accessToken,
       `'${escapeDriveQueryString(params.folderId)}' in parents and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`,
-      50
+      200
     );
     collected = mergeDriveEntries(collected, folderRecent);
+    const current = evaluate();
+    if (current.interpolatedMatch && current.sourceMatch) {
+      return current;
+    }
+  }
+
+  // Fallback scan across Drive (immune to Drive underscore/prefix tokenization & multiple folders)
+  const driveAllQuery = `mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`;
+  let pageToken: string | undefined;
+  for (let pageIdx = 0; pageIdx < 2; pageIdx += 1) {
+    const page = await queryDriveFilesPage(accessToken, driveAllQuery, 250, pageToken);
+    collected = mergeDriveEntries(collected, page.files);
+    const current = evaluate();
+    if (current.interpolatedMatch && current.sourceMatch) {
+      return current;
+    }
+    if (!page.nextPageToken) break;
+    pageToken = page.nextPageToken;
   }
 
   return evaluate();

@@ -50,7 +50,9 @@ export interface UploadSourceOptions {
   targetFps?: number;
   codec?: OutputCodec;
   multiplier?: 2 | 4 | 8;
+  sourceFps?: number;
   sourceFpsKnown?: boolean;
+  allowInferBestMultiplier?: boolean;
   title?: string;
 }
 
@@ -156,6 +158,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const [uploadErr, setUploadErr] = useState<string | null>(null);
   const [driveReuseNotice, setDriveReuseNotice] = useState<string | null>(null);
   const [applyingAlternateDrive, setApplyingAlternateDrive] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [starting, setStarting] = useState(false);
   const [canceling, setCanceling] = useState(false);
@@ -198,6 +201,15 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const conversionInfo = describeFormatConversion(job.fileName, job.codec);
   const estimatedInputFrames = Math.max(1, Math.round(job.sourceFps * job.durationSec));
 
+  const runSaveConfig = async (patch: Partial<CreateJobPayload>) => {
+    setSavingConfig(true);
+    try {
+      await onSaveConfig(job.id, patch);
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
   const commitTitleChange = async () => {
     const trimmed = titleDraft.trim();
     if (!trimmed) {
@@ -205,7 +217,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       return;
     }
     if (trimmed !== job.title && job.status !== 'running') {
-      await onSaveConfig(job.id, { title: trimmed });
+      await runSaveConfig({ title: trimmed });
     }
   };
 
@@ -273,7 +285,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         targetFps: effectiveSpecs.targetFps,
         codec: matchedCodec,
         multiplier: job.multiplier,
+        sourceFps: effectiveSourceFps,
         sourceFpsKnown: info.sourceFps !== null,
+        allowInferBestMultiplier: isDraft,
         title: shouldUpdateTitle ? nextTitle : currentTitle,
       };
 
@@ -363,7 +377,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     if (nextTitle) {
       setTitleDraft(nextTitle);
     }
-    await onSaveConfig(job.id, {
+    await runSaveConfig({
       multiplier: mult,
       ...(nextTitle ? { title: nextTitle } : {}),
     });
@@ -687,7 +701,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                       className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-amber-300/45 bg-amber-400/15 px-3 py-1.5 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-400/25 hover:text-white disabled:opacity-50"
                     >
                       <Play className="h-3 w-3 text-amber-300" />
-                      {applyingAlternateDrive ? 'Carregando do Drive...' : externalDriveDuplicateActionLabel}
+                      {applyingAlternateDrive ? 'Processando...' : externalDriveDuplicateActionLabel}
                     </button>
                   )}
                 </div>
@@ -754,7 +768,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={!isLoggedIn || starting || (isColabActive && !job.hasUploadedSource)}
+                disabled={!isLoggedIn || starting || savingConfig || uploading || (isColabActive && !job.hasUploadedSource)}
                 title={
                   !isLoggedIn
                     ? 'Entre com sua conta Google antes de interpolar'
@@ -768,7 +782,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"
               >
                 <Play className="h-3.5 w-3.5" />
-                {starting ? 'Iniciando...' : 'Interpolar no Colab'}
+                {starting ? 'Iniciando...' : savingConfig ? 'Salvando...' : 'Interpolar no Colab'}
               </button>
             )}
           </div>
@@ -791,7 +805,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 id="adv-codec"
                 disabled={job.status === 'running'}
                 value={job.codec}
-                onChange={(e) => onSaveConfig(job.id, { codec: e.target.value as OutputCodec })}
+                onChange={(e) => void runSaveConfig({ codec: e.target.value as OutputCodec })}
                 className="w-full sm:w-64 rounded-xl border border-indigo-300/[0.16] bg-[#070B1A] px-3.5 py-2 text-xs font-medium text-white transition-colors focus:border-indigo-400/70 focus:outline-none disabled:opacity-60"
               >
                 <option value="h264">H.264 / MP4 (Universal)</option>
@@ -926,7 +940,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     id="adv-engine"
                     disabled={job.status === 'running'}
                     value={job.engine}
-                    onChange={(e) => onSaveConfig(job.id, { engine: e.target.value as InterpolationEngine })}
+                    onChange={(e) => void runSaveConfig({ engine: e.target.value as InterpolationEngine })}
                     className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
                   >
                     <option value="rife-v4.25">RIFE v4.25</option>
@@ -946,7 +960,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     id="adv-audio"
                     disabled={job.status === 'running'}
                     value={job.audioMode}
-                    onChange={(e) => onSaveConfig(job.id, { audioMode: e.target.value as AudioMode })}
+                    onChange={(e) => void runSaveConfig({ audioMode: e.target.value as AudioMode })}
                     className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
                   >
                     <option value="copy">Manter áudio original</option>
@@ -962,7 +976,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     id="adv-chunk"
                     disabled={job.status === 'running'}
                     value={job.chunkDurationSec}
-                    onChange={(e) => onSaveConfig(job.id, { chunkDurationSec: Number(e.target.value) })}
+                    onChange={(e) => void runSaveConfig({ chunkDurationSec: Number(e.target.value) })}
                     className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
                   >
                     <option value={0}>Nenhum (sem dividir)</option>

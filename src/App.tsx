@@ -23,10 +23,13 @@ import type {
 } from './types/interpolation';
 import {
   UPLOAD_CHUNK_BYTES,
+  buildVideoTitleWithFps,
   calculateTargetSpecs,
   getDefaultCodecForFileName,
+  getOutputExtensionForCodec,
   getStatusLabel,
   isAiStudioUrl,
+  isGenericOrAutoVideoTitle,
   normalizePickedVideoFileName,
   normalizeWorkerBaseUrls,
 } from './utils/interpolation';
@@ -40,10 +43,14 @@ import {
 } from './utils/googleAuth';
 import { getRemainingGoogleSessionMs } from './utils/googleAuthHelpers';
 import {
+  type DriveExistingFileMatch,
   type DriveInterpolatedFileMatch,
   GoogleDriveError,
+  checkGoogleDriveFileExists,
+  checkGoogleDriveReadScope,
   deleteDriveFile,
   ensureFluxoFrameDriveFolder,
+  extractStemAndFpsFromFileName,
   findExistingDriveAssetsForVideo,
   uploadVideoToDrive,
 } from './utils/googleDrive';
@@ -164,6 +171,7 @@ export default function App() {
     alternateDriveResult?: DriveInterpolatedFileMatch;
     alternateSourceDriveId?: string;
     alternateFolderId?: string;
+    needsDriveScopeRefresh?: boolean;
   } | null>(null);
   const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
   const [draftLogs, setDraftLogs] = useState<LogEntry[]>([]);
@@ -916,6 +924,7 @@ export default function App() {
       sourceFileName?: string;
       sourceSizeBytes?: number;
       driveFolderId?: string;
+      multiplier?: 2 | 4 | 8;
       title?: string;
       fallbackCodec: OutputCodec;
     }): Promise<VideoJob> => {
@@ -926,10 +935,25 @@ export default function App() {
         sourceFileName,
         sourceSizeBytes,
         driveFolderId,
+        multiplier,
         title,
         fallbackCodec,
       } = params;
       const resolvedCodec = resolveCodecForDriveMatch(interpolatedMatch, fallbackCodec);
+      const jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
+      const baseSourceName = sourceFileName || jobSnapshot?.fileName || interpolatedMatch.name;
+      const candidateTitle = title ?? jobSnapshot?.title ?? '';
+      const syncedTitle =
+        interpolatedMatch.parsedFps > 0 &&
+        (!candidateTitle ||
+          isGenericOrAutoVideoTitle(
+            candidateTitle,
+            baseSourceName,
+            jobSnapshot?.targetFps ?? interpolatedMatch.parsedFps
+          ))
+          ? buildVideoTitleWithFps(baseSourceName, interpolatedMatch.parsedFps)
+          : title;
+
       const regRes = await fetch(`/api/jobs/${jobId}/drive-reuse-result`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -942,8 +966,9 @@ export default function App() {
           ...(sourceFileName ? { sourceFileName } : {}),
           ...(typeof sourceSizeBytes === 'number' && sourceSizeBytes >= 0 ? { sourceSizeBytes } : {}),
           ...(interpolatedMatch.parsedFps > 0 ? { detectedTargetFps: interpolatedMatch.parsedFps } : {}),
+          ...(multiplier ? { multiplier } : {}),
           codec: resolvedCodec,
-          ...(title ? { title } : {}),
+          ...(syncedTitle ? { title: syncedTitle } : {}),
         }),
       });
       if (!regRes.ok) {
@@ -957,6 +982,124 @@ export default function App() {
       return updated;
     },
     [authHeaders, applyUpdatedJobState, resolveCodecForDriveMatch]
+  );
+
+  const findExistingInterpolatedJobInHistory = useCallback(
+    async (params: {
+      fileName: string;
+      targetFps: number;
+      codec: OutputCodec;
+      multiplier: 2 | 4 | 8;
+      sourceFps?: number;
+      sourceFpsKnown?: boolean;
+      allowInferBestMultiplier?: boolean;
+      excludeJobId?: string;
+      accessToken?: string | null;
+    }): Promise<{
+      interpolatedMatch: DriveInterpolatedFileMatch;
+      sourceDriveFileId?: string;
+      driveFolderId?: string;
+      inferredMultiplier?: 2 | 4 | 8;
+    } | null> => {
+      const cleanSource = params.fileName.trim();
+      const sourceParsed = extractStemAndFpsFromFileName(cleanSource);
+      const sourceStem = sourceParsed.stem.normalize('NFC').toLowerCase();
+      if (!sourceStem) return null;
+
+      const expectedExt = getOutputExtensionForCodec(params.codec);
+      const fpsTolerance = Math.max(1.5, params.targetFps * 0.04);
+
+      const candidates = jobsRef.current.filter((j) => {
+        if (params.excludeJobId && j.id === params.excludeJobId) return false;
+        if (!j.hasUploadedResult || !j.resultDriveFileId) return false;
+        const jobSourceParsed = extractStemAndFpsFromFileName(j.fileName);
+        const jobResultParsed = j.resultFileName
+          ? extractStemAndFpsFromFileName(j.resultFileName)
+          : null;
+        const candidateStem = (jobSourceParsed.stem || jobResultParsed?.stem || '')
+          .normalize('NFC')
+          .toLowerCase();
+        if (candidateStem !== sourceStem) return false;
+        const candidateExt = jobResultParsed?.ext || getOutputExtensionForCodec(j.codec);
+        return candidateExt === expectedExt;
+      });
+
+      if (candidates.length === 0) return null;
+
+      const token = params.accessToken ?? googleAccessToken;
+      const validMults: Array<2 | 4 | 8> = [2, 4, 8];
+
+      const scored = candidates
+        .map((c) => {
+          const resultParsed = c.resultFileName
+            ? extractStemAndFpsFromFileName(c.resultFileName)
+            : null;
+          const effectiveFps = resultParsed?.fps ?? c.targetFps;
+          const diff = Math.abs(effectiveFps - params.targetFps);
+          const exactHit = diff <= fpsTolerance;
+          let inferredMult: 2 | 4 | 8 | undefined = exactHit ? params.multiplier : undefined;
+
+          if (!exactHit && params.allowInferBestMultiplier) {
+            const refSourceFps = params.sourceFpsKnown && params.sourceFps ? params.sourceFps : c.sourceFps;
+            if (refSourceFps > 0) {
+              for (const m of validMults) {
+                const expectedM = refSourceFps * m;
+                if (Math.abs(effectiveFps - expectedM) <= Math.max(1.5, expectedM * 0.15)) {
+                  inferredMult = m;
+                  break;
+                }
+              }
+            }
+            if (!inferredMult && !params.sourceFpsKnown) {
+              for (const m of [params.multiplier, ...validMults]) {
+                const implied = effectiveFps / m;
+                if (implied >= 10 && implied <= 240) {
+                  inferredMult = m;
+                  break;
+                }
+              }
+            }
+          }
+
+          return { job: c, effectiveFps, exactHit, inferredMult, diff };
+        })
+        .filter((entry) => entry.exactHit || entry.inferredMult !== undefined)
+        .sort((a, b) => {
+          if (a.exactHit !== b.exactHit) return a.exactHit ? -1 : 1;
+          return a.diff - b.diff;
+        });
+
+      for (const entry of scored) {
+        const fid = entry.job.resultDriveFileId!;
+        let verifiedFile: DriveExistingFileMatch | null = null;
+        if (token) {
+          verifiedFile = await checkGoogleDriveFileExists(fid, token);
+          if (!verifiedFile) continue;
+        }
+        const fileName =
+          verifiedFile?.name ||
+          entry.job.resultFileName ||
+          `${sourceParsed.stem}_${entry.effectiveFps}fps.${expectedExt}`;
+        const parsedOut = extractStemAndFpsFromFileName(fileName);
+        return {
+          interpolatedMatch: {
+            id: fid,
+            name: fileName,
+            sizeBytes: verifiedFile?.sizeBytes ?? entry.job.resultSizeBytes ?? 0,
+            mimeType: verifiedFile?.mimeType ?? 'video/mp4',
+            folderId: verifiedFile?.folderId ?? entry.job.driveFolderId,
+            parsedFps: parsedOut.fps ?? entry.effectiveFps,
+            ext: parsedOut.ext || expectedExt,
+          },
+          sourceDriveFileId: entry.job.sourceDriveFileId,
+          driveFolderId: verifiedFile?.folderId ?? entry.job.driveFolderId,
+          inferredMultiplier: entry.inferredMult,
+        };
+      }
+
+      return null;
+    },
+    [googleAccessToken]
   );
 
   const handleUploadSource = async (
@@ -983,7 +1126,9 @@ export default function App() {
     const effectiveTargetFps = options?.targetFps ?? jobSnapshot?.targetFps ?? 60;
     const effectiveCodec = options?.codec ?? jobSnapshot?.codec ?? getDefaultCodecForFileName(uploadFileName);
     const effectiveMultiplier = options?.multiplier ?? jobSnapshot?.multiplier ?? 2;
+    const effectiveSourceFps = options?.sourceFps ?? jobSnapshot?.sourceFps;
     const sourceFpsKnown = options?.sourceFpsKnown ?? true;
+    const allowInferBestMultiplier = options?.allowInferBestMultiplier ?? false;
 
     setDriveDuplicateWarning((prev) => (prev?.jobId === jobId ? null : prev));
     await ensureJobHydratedOnServer(jobId);
@@ -996,35 +1141,65 @@ export default function App() {
           targetFps: effectiveTargetFps,
           codec: effectiveCodec,
           multiplier: effectiveMultiplier,
+          sourceFps: effectiveSourceFps,
           sourceFpsKnown,
+          allowInferBestMultiplier,
           folderId,
         });
 
-        if (assets.interpolatedMatch) {
+        let matchedInterpolated = assets.interpolatedMatch;
+        let matchedMultiplier = assets.inferredMultiplier ?? effectiveMultiplier;
+        let matchedSourceId = assets.sourceMatch?.id;
+        let matchedFolderId = assets.interpolatedMatch?.folderId ?? assets.sourceMatch?.folderId ?? folderId;
+
+        if (!matchedInterpolated) {
+          const historyHit = await findExistingInterpolatedJobInHistory({
+            fileName: uploadFileName,
+            targetFps: effectiveTargetFps,
+            codec: effectiveCodec,
+            multiplier: effectiveMultiplier,
+            sourceFps: effectiveSourceFps,
+            sourceFpsKnown,
+            allowInferBestMultiplier,
+            excludeJobId: jobId,
+            accessToken: googleAccessToken,
+          });
+          if (historyHit) {
+            matchedInterpolated = historyHit.interpolatedMatch;
+            matchedMultiplier = historyHit.inferredMultiplier ?? effectiveMultiplier;
+            matchedSourceId = matchedSourceId ?? historyHit.sourceDriveFileId;
+            matchedFolderId = historyHit.driveFolderId ?? matchedFolderId;
+          }
+        }
+
+        if (matchedInterpolated) {
           onProgress(100);
           const updated = await applyExistingInterpolatedDriveResult({
             jobId,
-            interpolatedMatch: assets.interpolatedMatch,
-            sourceDriveFileId: assets.sourceMatch?.id,
+            interpolatedMatch: matchedInterpolated,
+            sourceDriveFileId: matchedSourceId,
             sourceFileName: assets.sourceMatch?.name ?? uploadFileName,
             sourceSizeBytes:
               assets.sourceMatch && assets.sourceMatch.sizeBytes > 0 ? assets.sourceMatch.sizeBytes : file.size,
-            driveFolderId: assets.interpolatedMatch.folderId ?? assets.sourceMatch?.folderId ?? folderId,
+            driveFolderId: matchedFolderId,
+            multiplier: matchedMultiplier,
             title: options?.title,
             fallbackCodec: effectiveCodec,
           });
           void captureAndCacheFirstFrameFromFile(jobId, file);
           setDriveDuplicateWarning({
             jobId: updated.id,
-            message: `Aviso: o vídeo já interpolado "${assets.interpolatedMatch.name}" (${assets.interpolatedMatch.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto no site, sem precisar interpolar novamente.`,
+            message: `Aviso: o vídeo já interpolado "${matchedInterpolated.name}" (${matchedInterpolated.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto no site, sem precisar interpolar novamente.`,
           });
           return {
             job: updated,
             reusedFromDrive: true,
             reusedInterpolatedFromDrive: true,
-            existingDriveFileName: assets.interpolatedMatch.name,
+            existingDriveFileName: matchedInterpolated.name,
           };
         }
+
+        const driveScopeStatus = await checkGoogleDriveReadScope(googleAccessToken);
 
         if (assets.sourceMatch) {
           onProgress(100);
@@ -1054,14 +1229,18 @@ export default function App() {
             jobId: updated.id,
             message: alternate
               ? `Aviso: o vídeo "${assets.sourceMatch.name}" já existe no Drive e encontramos a versão interpolada "${alternate.name}" (${alternate.parsedFps} fps). Você pode carregá-la direto no site ou interpolar em ${effectiveTargetFps} fps.`
-              : `Aviso: já existe um vídeo com o nome "${assets.sourceMatch.name}" no seu Google Drive. O FluxoFrame pegou o vídeo do Drive e carregou na tarefa automaticamente.`,
+              : driveScopeStatus === 'drive_file_only'
+                ? `Aviso: o vídeo original "${assets.sourceMatch.name}" foi carregado do Drive, mas sua sessão Google atual só consegue listar arquivos enviados por este navegador. Se você já tem a versão interpolada no Drive, atualize a permissão abaixo.`
+                : `Aviso: já existe um vídeo com o nome "${assets.sourceMatch.name}" no seu Google Drive. O FluxoFrame pegou o vídeo do Drive e carregou na tarefa automaticamente.`,
             ...(alternate
               ? {
                   alternateDriveResult: alternate,
                   alternateSourceDriveId: assets.sourceMatch.id,
                   alternateFolderId: assets.sourceMatch.folderId ?? folderId,
                 }
-              : {}),
+              : driveScopeStatus === 'drive_file_only'
+                ? { needsDriveScopeRefresh: true }
+                : {}),
           });
           return {
             job: updated,
@@ -1102,6 +1281,13 @@ export default function App() {
             alternateDriveResult: assets.alternateInterpolatedMatch,
             alternateSourceDriveId: fileId,
             alternateFolderId: folderId,
+          });
+        } else if (driveScopeStatus === 'drive_file_only') {
+          setDriveDuplicateWarning({
+            jobId: updated.id,
+            message:
+              'Aviso: sua conexão Google atual permite listar apenas arquivos enviados por este navegador. Se já existe uma versão interpolada deste vídeo no seu Drive, clique abaixo para liberar a leitura completa e verificar agora.',
+            needsDriveScopeRefresh: true,
           });
         }
         return { job: updated, reusedFromDrive: false };
@@ -1198,7 +1384,15 @@ export default function App() {
 
     try {
       if (file) {
-        await handleUploadSource(created.id, file, () => {});
+        await handleUploadSource(created.id, file, () => {}, {
+          targetFps: created.targetFps,
+          codec: created.codec,
+          multiplier: created.multiplier,
+          sourceFps: created.sourceFps,
+          sourceFpsKnown: true,
+          title: created.title,
+          allowInferBestMultiplier: true,
+        });
         uploadingJobIdsRef.current.delete(created.id);
       }
     } catch (err) {
@@ -1449,7 +1643,7 @@ export default function App() {
     }
   }, [authHeaders, colabHeaders, googleAccessToken]);
 
-  const handleGoogleConnect = async (loginHintEmail?: string) => {
+  const handleGoogleConnect = async (loginHintEmail?: string): Promise<string | null> => {
     setColabAuthBusy(true);
     setColabAuthError(null);
     try {
@@ -1463,10 +1657,12 @@ export default function App() {
         email: gUser.email,
       });
       await handleInspectColab(accessToken);
+      return accessToken;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Falha ao conectar conta Google.';
       setColabAuthError(msg);
       appendErrorToLogs(activeJobIdRef.current, msg, { context: 'Login Google / Colab', syncCloud: false });
+      return null;
     } finally {
       setColabAuthBusy(false);
     }
@@ -1613,23 +1809,49 @@ export default function App() {
             targetFps: jobSnapshot.targetFps,
             codec: jobSnapshot.codec,
             multiplier: jobSnapshot.multiplier,
+            sourceFps: jobSnapshot.sourceFps,
             sourceFpsKnown: true,
+            allowInferBestMultiplier: false,
             folderId,
           });
-          if (assets.interpolatedMatch) {
+          let matchedInterpolated = assets.interpolatedMatch;
+          let matchedSourceId = jobSnapshot.sourceDriveFileId ?? assets.sourceMatch?.id;
+          let matchedFolderId =
+            assets.interpolatedMatch?.folderId ?? jobSnapshot.driveFolderId ?? folderId;
+
+          if (!matchedInterpolated) {
+            const historyHit = await findExistingInterpolatedJobInHistory({
+              fileName: jobSnapshot.fileName,
+              targetFps: jobSnapshot.targetFps,
+              codec: jobSnapshot.codec,
+              multiplier: jobSnapshot.multiplier,
+              sourceFps: jobSnapshot.sourceFps,
+              sourceFpsKnown: true,
+              allowInferBestMultiplier: false,
+              excludeJobId: jobId,
+              accessToken: googleAccessToken,
+            });
+            if (historyHit) {
+              matchedInterpolated = historyHit.interpolatedMatch;
+              matchedSourceId = matchedSourceId ?? historyHit.sourceDriveFileId;
+              matchedFolderId = historyHit.driveFolderId ?? matchedFolderId;
+            }
+          }
+
+          if (matchedInterpolated) {
             const updated = await applyExistingInterpolatedDriveResult({
               jobId,
-              interpolatedMatch: assets.interpolatedMatch,
-              sourceDriveFileId: jobSnapshot.sourceDriveFileId ?? assets.sourceMatch?.id,
+              interpolatedMatch: matchedInterpolated,
+              sourceDriveFileId: matchedSourceId,
               sourceFileName: jobSnapshot.fileName,
               sourceSizeBytes: jobSnapshot.fileSizeBytes,
-              driveFolderId:
-                assets.interpolatedMatch.folderId ?? jobSnapshot.driveFolderId ?? folderId,
+              driveFolderId: matchedFolderId,
+              multiplier: jobSnapshot.multiplier,
               fallbackCodec: jobSnapshot.codec,
             });
             setDriveDuplicateWarning({
               jobId: updated.id,
-              message: `Aviso: o vídeo já interpolado "${assets.interpolatedMatch.name}" (${assets.interpolatedMatch.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto no site, sem precisar interpolar novamente.`,
+              message: `Aviso: o vídeo já interpolado "${matchedInterpolated.name}" (${matchedInterpolated.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto no site, sem precisar interpolar novamente.`,
             });
             return;
           }
@@ -1711,8 +1933,78 @@ export default function App() {
     }
   };
 
+  const recheckDriveAssetsForJob = async (jobId: string, tokenOverride?: string | null) => {
+    const tokenToUse = tokenOverride ?? googleAccessToken;
+    const targetJob = jobsRef.current.find((j) => j.id === jobId);
+    if (!tokenToUse || !targetJob) return;
+
+    const folderId =
+      targetJob.driveFolderId || (await ensureFluxoFrameDriveFolder(tokenToUse));
+    const assets = await findExistingDriveAssetsForVideo(tokenToUse, {
+      fileName: targetJob.fileName,
+      targetFps: targetJob.targetFps,
+      codec: targetJob.codec,
+      multiplier: targetJob.multiplier,
+      sourceFps: targetJob.sourceFps,
+      sourceFpsKnown: true,
+      allowInferBestMultiplier: true,
+      folderId,
+    });
+
+    let matchedInterpolated = assets.interpolatedMatch ?? assets.alternateInterpolatedMatch;
+    let matchedMultiplier = assets.inferredMultiplier ?? targetJob.multiplier;
+    let matchedSourceId = targetJob.sourceDriveFileId ?? assets.sourceMatch?.id;
+    let matchedFolderId = matchedInterpolated?.folderId ?? targetJob.driveFolderId ?? folderId;
+
+    if (!matchedInterpolated) {
+      const historyHit = await findExistingInterpolatedJobInHistory({
+        fileName: targetJob.fileName,
+        targetFps: targetJob.targetFps,
+        codec: targetJob.codec,
+        multiplier: targetJob.multiplier,
+        sourceFps: targetJob.sourceFps,
+        sourceFpsKnown: true,
+        allowInferBestMultiplier: true,
+        excludeJobId: targetJob.id,
+        accessToken: tokenToUse,
+      });
+      if (historyHit) {
+        matchedInterpolated = historyHit.interpolatedMatch;
+        matchedMultiplier = historyHit.inferredMultiplier ?? matchedMultiplier;
+        matchedSourceId = matchedSourceId ?? historyHit.sourceDriveFileId;
+        matchedFolderId = historyHit.driveFolderId ?? matchedFolderId;
+      }
+    }
+
+    if (matchedInterpolated) {
+      await applyExistingInterpolatedDriveResult({
+        jobId: targetJob.id,
+        interpolatedMatch: matchedInterpolated,
+        sourceDriveFileId: matchedSourceId,
+        sourceFileName: targetJob.fileName,
+        sourceSizeBytes: targetJob.fileSizeBytes,
+        driveFolderId: matchedFolderId,
+        multiplier: matchedMultiplier,
+        fallbackCodec: targetJob.codec,
+      });
+      setDriveDuplicateWarning({
+        jobId: targetJob.id,
+        message: `Aviso: o vídeo já interpolado "${matchedInterpolated.name}" (${matchedInterpolated.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto na saída do site.`,
+      });
+      return;
+    }
+
+    setDriveDuplicateWarning({
+      jobId: targetJob.id,
+      message:
+        'Permissão do Google Drive atualizada, mas nenhuma versão já interpolada para este vídeo foi encontrada no seu Drive.',
+    });
+  };
+
   const handleGoogleConnectRef = useRef<(() => Promise<void>) | null>(null);
-  handleGoogleConnectRef.current = () => handleGoogleConnect();
+  handleGoogleConnectRef.current = async () => {
+    await handleGoogleConnect();
+  };
   const handleGoogleConnectStable = useCallback(
     () => (handleGoogleConnectRef.current ? handleGoogleConnectRef.current() : Promise.resolve()),
     []
@@ -1948,31 +2240,52 @@ export default function App() {
                       : null
                   }
                   externalDriveDuplicateActionLabel={
-                    driveDuplicateWarning?.jobId === displayedJob.id &&
-                    driveDuplicateWarning.alternateDriveResult
-                      ? `Carregar vídeo interpolado (${driveDuplicateWarning.alternateDriveResult.parsedFps} fps)`
+                    driveDuplicateWarning?.jobId === displayedJob.id
+                      ? driveDuplicateWarning.alternateDriveResult
+                        ? `Carregar vídeo interpolado (${driveDuplicateWarning.alternateDriveResult.parsedFps} fps)`
+                        : driveDuplicateWarning.needsDriveScopeRefresh
+                          ? 'Atualizar permissão do Drive e verificar'
+                          : null
                       : null
                   }
                   onExecuteExternalDriveDuplicateAction={
                     driveDuplicateWarning?.jobId === displayedJob.id &&
-                    driveDuplicateWarning.alternateDriveResult
+                    (driveDuplicateWarning.alternateDriveResult ||
+                      driveDuplicateWarning.needsDriveScopeRefresh)
                       ? async () => {
                           const warningSnapshot = driveDuplicateWarning;
-                          const alt = warningSnapshot?.alternateDriveResult;
-                          if (!warningSnapshot || !alt) return;
-                          await applyExistingInterpolatedDriveResult({
-                            jobId: displayedJob.id,
-                            interpolatedMatch: alt,
-                            sourceDriveFileId:
-                              displayedJob.sourceDriveFileId ?? warningSnapshot.alternateSourceDriveId,
-                            driveFolderId:
-                              alt.folderId ?? displayedJob.driveFolderId ?? warningSnapshot.alternateFolderId,
-                            fallbackCodec: displayedJob.codec,
-                          });
-                          setDriveDuplicateWarning({
-                            jobId: displayedJob.id,
-                            message: `Aviso: o vídeo já interpolado "${alt.name}" (${alt.parsedFps} fps) foi carregado direto do seu Google Drive para a saída do site.`,
-                          });
+                          if (!warningSnapshot) return;
+                          if (warningSnapshot.alternateDriveResult) {
+                            const alt = warningSnapshot.alternateDriveResult;
+                            const inferredAltMultiplier = ([2, 4, 8] as const).find((m) => {
+                              const expected = displayedJob.sourceFps * m;
+                              return (
+                                displayedJob.sourceFps > 0 &&
+                                Math.abs(alt.parsedFps - expected) <= Math.max(1.5, expected * 0.15)
+                              );
+                            });
+                            await applyExistingInterpolatedDriveResult({
+                              jobId: displayedJob.id,
+                              interpolatedMatch: alt,
+                              sourceDriveFileId:
+                                displayedJob.sourceDriveFileId ?? warningSnapshot.alternateSourceDriveId,
+                              driveFolderId:
+                                alt.folderId ?? displayedJob.driveFolderId ?? warningSnapshot.alternateFolderId,
+                              multiplier: inferredAltMultiplier,
+                              fallbackCodec: displayedJob.codec,
+                            });
+                            setDriveDuplicateWarning({
+                              jobId: displayedJob.id,
+                              message: `Aviso: o vídeo já interpolado "${alt.name}" (${alt.parsedFps} fps) foi carregado direto do seu Google Drive para a saída do site.`,
+                            });
+                            return;
+                          }
+                          if (warningSnapshot.needsDriveScopeRefresh) {
+                            const freshToken = await handleGoogleConnect();
+                            if (freshToken) {
+                              await recheckDriveAssetsForJob(displayedJob.id, freshToken);
+                            }
+                          }
                         }
                       : undefined
                   }
@@ -2046,7 +2359,7 @@ export default function App() {
         inspectGpuError={inspectGpuError}
         colabBusy={colabAuthBusy}
         colabError={colabAuthError}
-        onGoogleConnect={() => handleGoogleConnect()}
+        onGoogleConnect={handleGoogleConnectStable}
         onGoogleDisconnect={handleGoogleDisconnect}
         onInspectColab={() => handleInspectColab()}
         onInspectActiveGpu={handleInspectActiveGpu}

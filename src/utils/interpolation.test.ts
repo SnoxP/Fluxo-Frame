@@ -1069,4 +1069,40 @@ test('pickBestInterpolatedDriveMatch finds existing interpolated videos across e
   assert.equal(differentFps.bestMatch, null);
   assert.equal(differentFps.alternateMatch?.id, 'out_60_mp4');
   assert.equal(differentFps.alternateMatch?.parsedFps, 60);
+
+  // Initial draft upload defaults to 2x (59.94 fps) while Drive already has 4x (119.88 fps)
+  const inferred4x = pickBestInterpolatedDriveMatch({
+    files: [
+      { id: 'src_hash', name: '50ec98b1ecd4624d487cc0e263532bb6.mp4', size: '3000000' },
+      { id: 'out_hash_119', name: '50ec98b1ecd4624d487cc0e263532bb6_119.88fps.mp4', size: '6500000' },
+    ],
+    sourceFileName: '50ec98b1ecd4624d487cc0e263532bb6.mp4',
+    targetFps: 59.94,
+    codec: 'h264',
+    multiplier: 2,
+    sourceFps: 29.97,
+    sourceFpsKnown: true,
+    allowInferBestMultiplier: true,
+  });
+  assert.equal(inferred4x.bestMatch?.id, 'out_hash_119');
+  assert.equal(inferred4x.bestMatch?.parsedFps, 119.88);
+  assert.equal(inferred4x.inferredMultiplier, 4);
+  assert.equal(inferred4x.alternateMatch, null);
+
+  // Extension mismatch is never auto-inferred as exact match
+  const wrongExt = pickBestInterpolatedDriveMatch({
+    files: [
+      { id: 'out_gif', name: 'clip_120fps.gif', size: '900000' },
+    ],
+    sourceFileName: 'clip.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    sourceFps: 30,
+    sourceFpsKnown: true,
+    allowInferBestMultiplier: true,
+  });
+  assert.equal(wrongExt.bestMatch, null);
+  assert.equal(wrongExt.alternateMatch?.id, 'out_gif');
 });
+
