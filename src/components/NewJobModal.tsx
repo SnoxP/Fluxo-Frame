@@ -16,6 +16,7 @@ import {
   formatDuration,
   getDefaultCodecForFileName,
   inspectVideoFile,
+  normalizePickedVideoFileName,
 } from '../utils/interpolation';
 
 interface NewJobModalProps {
@@ -91,12 +92,17 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
 
   const handleFileChange = async (file: File | null) => {
     if (!file) return;
-    const nextCodec = getDefaultCodecForFileName(file.name);
+    if (file.size <= 0) {
+      setError('O vídeo selecionado veio vazio do aparelho. Tente selecionar novamente ou escolher em Arquivos.');
+      return;
+    }
+    const normalizedName = normalizePickedVideoFileName(file.name, file.type);
+    const nextCodec = getDefaultCodecForFileName(normalizedName);
     setSelectedFile(file);
-    setFileName(file.name);
+    setFileName(normalizedName);
     setFileSizeBytes(file.size);
     setCodec(nextCodec);
-    syncAutoTitleForSpecs(file.name, sourceFps, multiplier, durationSec, width, height, nextCodec);
+    syncAutoTitleForSpecs(normalizedName, sourceFps, multiplier, durationSec, width, height, nextCodec);
     setError(null);
 
     const info = await inspectVideoFile(file, { width, height, durationSec });
@@ -112,7 +118,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
     }
     setDetectedFrames(info.totalFrames);
     syncAutoTitleForSpecs(
-      file.name,
+      normalizedName,
       resolvedSourceFps,
       multiplier,
       info.durationSec,
@@ -193,17 +199,22 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
             <input
               ref={fileInputRef}
               type="file"
-              accept=".mov,.mp4,.m4v,.webm,.mkv,.gif,video/quicktime,video/mp4,video/webm,video/x-matroska,image/gif"
+              accept="video/*,image/gif"
               className="hidden"
               onChange={(e) => {
-                const picked = e.target.files?.[0] ?? null;
-                e.target.value = '';
-                void handleFileChange(picked);
+                const input = e.currentTarget;
+                const picked = input.files?.[0] ?? null;
+                void handleFileChange(picked).finally(() => {
+                  input.value = '';
+                });
               }}
             />
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (fileInputRef.current) fileInputRef.current.value = '';
+                fileInputRef.current?.click();
+              }}
               className="flex w-full items-center justify-between rounded-xl border border-dashed border-white/[0.14] bg-[#080B11] px-4 py-3.5 text-left transition-colors hover:border-sky-400/60 focus-visible:outline-2 focus-visible:outline-sky-500"
             >
               <div className="flex items-center gap-3 min-w-0">

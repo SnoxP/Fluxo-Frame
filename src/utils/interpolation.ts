@@ -129,6 +129,13 @@ export function getStatusLabel(status: JobStatus): string {
   return labels[status];
 }
 
+export function isInterpolationInProgress(
+  status: JobStatus,
+  queuedForWorker?: boolean
+): boolean {
+  return status === 'running' || Boolean(queuedForWorker);
+}
+
 function clampPercent(val: number): number {
   if (!Number.isFinite(val)) return 0;
   return Math.max(0, Math.min(100, Math.round(val)));
@@ -840,6 +847,46 @@ export interface VideoInspectionResult {
   totalFrames: number | null;
 }
 
+export function inferVideoMimeType(fileName: string, rawType?: string): string {
+  const cleanRaw = (rawType || '').trim().toLowerCase();
+  if (cleanRaw && cleanRaw !== 'application/octet-stream') {
+    return cleanRaw;
+  }
+  const ext = getFileExtension(fileName);
+  switch (ext) {
+    case 'mov':
+      return 'video/quicktime';
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4';
+    case 'webm':
+      return 'video/webm';
+    case 'mkv':
+      return 'video/x-matroska';
+    case 'gif':
+      return 'image/gif';
+    default:
+      return 'video/mp4';
+  }
+}
+
+export function normalizePickedVideoFileName(fileName: string, rawType?: string): string {
+  const trimmed = (fileName || '').trim();
+  const ext = getFileExtension(trimmed);
+  if (trimmed && ext) return trimmed;
+  const cleanRaw = (rawType || '').trim().toLowerCase();
+  const inferredExt =
+    cleanRaw === 'video/quicktime'
+      ? 'mov'
+      : cleanRaw === 'video/webm'
+        ? 'webm'
+        : cleanRaw === 'image/gif'
+          ? 'gif'
+          : 'mp4';
+  const base = trimmed || 'video_entrada';
+  return `${base.replace(/\.+$/, '')}.${inferredExt}`;
+}
+
 export async function inspectVideoFile(
   file: File,
   fallback: { width: number; height: number; durationSec: number }
@@ -867,6 +914,28 @@ export async function inspectVideoFile(
       const url = URL.createObjectURL(file);
       const v = document.createElement('video');
       v.preload = 'metadata';
+      v.muted = true;
+      v.playsInline = true;
+
+      let settled = false;
+      const finish = (meta: { width: number; height: number; durationSec: number }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        v.onloadedmetadata = null;
+        v.onerror = null;
+        v.removeAttribute('src');
+        try {
+          v.load();
+        } catch {
+          // Ignore cleanup errors
+        }
+        URL.revokeObjectURL(url);
+        resolve(meta);
+      };
+
+      const timer = setTimeout(() => finish(fallback), 3500);
+
       v.onloadedmetadata = () => {
         const width = v.videoWidth > 0 ? v.videoWidth : fallback.width;
         const height = v.videoHeight > 0 ? v.videoHeight : fallback.height;
@@ -874,18 +943,14 @@ export async function inspectVideoFile(
           Number.isFinite(v.duration) && v.duration > 0
             ? Math.round(v.duration)
             : fallback.durationSec;
-        URL.revokeObjectURL(url);
-        resolve({ width, height, durationSec });
+        finish({ width, height, durationSec });
       };
-      v.onerror = () => {
-        URL.revokeObjectURL(url);
-        resolve(fallback);
-      };
+      v.onerror = () => finish(fallback);
       v.src = url;
     }
   );
 
-  const fpsPromise = (async () => {
+  const fpsReadPromise = (async () => {
     try {
       const headSlice = await file.slice(0, Math.min(file.size, 1024 * 1024)).arrayBuffer();
       const headRes = detectMp4FpsFromBuffer(headSlice);
@@ -902,7 +967,14 @@ export async function inspectVideoFile(
     return { fps: null, totalFrames: null };
   })();
 
-  const [meta, mp4Info] = await Promise.all([videoMetaPromise, fpsPromise]);
+  const fpsTimeoutPromise = new Promise<{ fps: number | null; totalFrames: number | null }>((resolve) => {
+    setTimeout(() => resolve({ fps: null, totalFrames: null }), 3500);
+  });
+
+  const [meta, mp4Info] = await Promise.all([
+    videoMetaPromise,
+    Promise.race([fpsReadPromise, fpsTimeoutPromise]),
+  ]);
   return {
     width: meta.width,
     height: meta.height,

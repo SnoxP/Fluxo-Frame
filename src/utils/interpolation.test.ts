@@ -26,12 +26,20 @@ import {
   getOutputExtensionForCodec,
   getQualityAssuranceRecommendation,
   getStageLabel,
+  inferVideoMimeType,
   inspectGifFromBuffer,
   isAutoVideoTitleForFile,
   isGenericOrAutoVideoTitle,
   isGifFileName,
+  isInterpolationInProgress,
+  normalizePickedVideoFileName,
   normalizeWorkerBaseUrls,
 } from './interpolation';
+import {
+  buildDriveDuplicateLookupQuery,
+  escapeDriveQueryString,
+  pickBestDriveDuplicateMatch,
+} from './googleDrive';
 import type { VideoJob } from '../types/interpolation';
 
 const sampleJob: VideoJob = {
@@ -915,4 +923,53 @@ test('Colab snippets patch Practical-RIFE frame-skip/FP16 bugs, sanitize zips, e
   assert.equal(res.status, 0, res.stderr || res.stdout || 'python3 patch verification failed');
 });
 
+test('inferVideoMimeType and normalizePickedVideoFileName handle iPhone .mov variations', () => {
+  assert.equal(inferVideoMimeType('IMG_1234.MOV', ''), 'video/quicktime');
+  assert.equal(
+    inferVideoMimeType('IMG_1234.mov', 'application/octet-stream'),
+    'video/quicktime'
+  );
+  assert.equal(inferVideoMimeType('clip.mp4', 'video/mp4'), 'video/mp4');
+  assert.equal(normalizePickedVideoFileName('IMG_9999', 'video/quicktime'), 'IMG_9999.mov');
+  assert.equal(normalizePickedVideoFileName('IMG_9999.MOV', 'video/quicktime'), 'IMG_9999.MOV');
+  assert.equal(normalizePickedVideoFileName('', 'video/mp4'), 'video_entrada.mp4');
+});
 
+test('isInterpolationInProgress locks output monitor to source video while running or queued', () => {
+  assert.equal(isInterpolationInProgress('running', false), true);
+  assert.equal(isInterpolationInProgress('waiting_colab', true), true);
+  assert.equal(isInterpolationInProgress('waiting_colab', false), false);
+  assert.equal(isInterpolationInProgress('completed', false), false);
+  assert.equal(isInterpolationInProgress('error', false), false);
+});
+
+test('Drive duplicate lookup query escaping and candidate selection work reliably', () => {
+  assert.equal(escapeDriveQueryString("cena's\\clip.mov"), "cena\\'s\\\\clip.mov");
+  const q = buildDriveDuplicateLookupQuery("IMG_123's.MOV", 'folder_abc');
+  assert.match(q, /name='IMG_123\\'s\.MOV'/);
+  assert.match(q, /'folder_abc' in parents/);
+  assert.match(q, /trashed=false/);
+
+  const match = pickBestDriveDuplicateMatch(
+    [
+      { id: 'empty_id', name: 'IMG_1001.MOV', size: '0', mimeType: 'video/quicktime' },
+      { id: 'other_id', name: 'IMG_1001 (60 fps).mp4', size: '50000', mimeType: 'video/mp4' },
+      {
+        id: 'real_id',
+        name: 'IMG_1001.MOV',
+        size: '1234567',
+        mimeType: 'video/quicktime',
+        parents: ['folder_abc'],
+      },
+    ],
+    'IMG_1001.MOV'
+  );
+  assert.deepEqual(match, {
+    id: 'real_id',
+    name: 'IMG_1001.MOV',
+    sizeBytes: 1234567,
+    mimeType: 'video/quicktime',
+    folderId: 'folder_abc',
+  });
+  assert.equal(pickBestDriveDuplicateMatch([{ id: 'x', name: 'other.mov', size: '100' }], 'IMG_1001.MOV'), null);
+});

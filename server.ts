@@ -1013,6 +1013,7 @@ async function startServer() {
       driveFolderId?: string;
       fileName?: string;
       fileSizeBytes?: number;
+      reusedExistingDrive?: boolean;
     };
 
     if (!isValidDriveId(body.driveFileId)) {
@@ -1045,6 +1046,7 @@ async function startServer() {
       typeof body.fileSizeBytes === 'number' && Number.isFinite(body.fileSizeBytes) && body.fileSizeBytes >= 0
         ? Math.round(body.fileSizeBytes)
         : job.fileSizeBytes;
+    const reusedExistingDrive = Boolean(body.reusedExistingDrive);
 
     stopSimulation(job.id);
     canceledJobIds.delete(job.id);
@@ -1078,8 +1080,10 @@ async function startServer() {
       logs: [
         ...job.logs.slice(-299),
         createLog(
-          'info',
-          `[${job.title} · ${nextFileName}] Vídeo enviado direto para o seu Google Drive (0 MB usados no servidor). Pronto para o Colab.`,
+          reusedExistingDrive ? 'warn' : 'info',
+          reusedExistingDrive
+            ? `[${job.title} · ${nextFileName}] Arquivo com o mesmo nome encontrado no Google Drive e vinculado diretamente (sem reenviar). Pronto para o Colab.`
+            : `[${job.title} · ${nextFileName}] Vídeo enviado direto para o seu Google Drive (0 MB usados no servidor). Pronto para o Colab.`,
           now
         ),
       ],

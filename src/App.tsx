@@ -25,6 +25,7 @@ import {
   calculateTargetSpecs,
   getStatusLabel,
   isAiStudioUrl,
+  normalizePickedVideoFileName,
   normalizeWorkerBaseUrls,
 } from './utils/interpolation';
 import {
@@ -40,6 +41,7 @@ import {
   GoogleDriveError,
   deleteDriveFile,
   ensureFluxoFrameDriveFolder,
+  findExistingVideoInDrive,
   uploadVideoToDrive,
 } from './utils/googleDrive';
 import {
@@ -153,6 +155,10 @@ export default function App() {
   const [pendingDeleteDriveJob, setPendingDeleteDriveJob] = useState<VideoJob | null>(null);
   const [deletingDriveJob, setDeletingDriveJob] = useState(false);
   const [deleteDriveError, setDeleteDriveError] = useState<string | null>(null);
+  const [driveDuplicateWarning, setDriveDuplicateWarning] = useState<{
+    jobId: string;
+    message: string;
+  } | null>(null);
   const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
   const [draftLogs, setDraftLogs] = useState<LogEntry[]>([]);
 
@@ -890,19 +896,70 @@ export default function App() {
     jobId: string,
     file: File,
     onProgress: (pct: number) => void
-  ): Promise<VideoJob | null> => {
+  ): Promise<{
+    job: VideoJob | null;
+    reusedFromDrive: boolean;
+    existingDriveFileName?: string;
+  }> => {
     if (!googleUserRef.current) {
       throw new Error('Entre com sua conta Google antes de enviar um vídeo.');
     }
-    void captureAndCacheFirstFrameFromFile(jobId, file);
+    if (file.size <= 0) {
+      throw new Error(
+        'Não foi possível ler o vídeo selecionado do aparelho (arquivo vazio). Tente novamente ou escolha em Arquivos.'
+      );
+    }
+    const uploadFileName = normalizePickedVideoFileName(file.name, file.type);
+    setDriveDuplicateWarning((prev) => (prev?.jobId === jobId ? null : prev));
     await ensureJobHydratedOnServer(jobId);
+
     if (googleAccessToken) {
       try {
         const folderId = await ensureFluxoFrameDriveFolder(googleAccessToken);
+        const existingMatch = await findExistingVideoInDrive(
+          googleAccessToken,
+          uploadFileName,
+          folderId
+        );
+
+        if (existingMatch) {
+          onProgress(100);
+          const regRes = await fetch(`/api/jobs/${jobId}/drive-source`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({
+              driveFileId: existingMatch.id,
+              driveFolderId: existingMatch.folderId ?? folderId,
+              fileName: existingMatch.name,
+              fileSizeBytes: existingMatch.sizeBytes > 0 ? existingMatch.sizeBytes : file.size,
+              reusedExistingDrive: true,
+            }),
+          });
+          if (!regRes.ok) {
+            const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errBody.error || 'Não foi possível vincular o vídeo existente do Google Drive à tarefa.'
+            );
+          }
+          const updated = (await regRes.json()) as VideoJob;
+          applyUpdatedJobState(updated);
+          void captureAndCacheFirstFrameFromFile(jobId, file);
+          setDriveDuplicateWarning({
+            jobId: updated.id,
+            message: `Aviso: já existe um vídeo com o nome "${existingMatch.name}" no seu Google Drive. O FluxoFrame pegou o vídeo do Drive e carregou na tarefa automaticamente.`,
+          });
+          return {
+            job: updated,
+            reusedFromDrive: true,
+            existingDriveFileName: existingMatch.name,
+          };
+        }
+
         const { fileId } = await uploadVideoToDrive({
           accessToken: googleAccessToken,
           file,
           folderId,
+          fileName: uploadFileName,
           onProgress,
         });
 
@@ -912,7 +969,7 @@ export default function App() {
           body: JSON.stringify({
             driveFileId: fileId,
             driveFolderId: folderId,
-            fileName: file.name,
+            fileName: uploadFileName,
             fileSizeBytes: file.size,
           }),
         });
@@ -922,7 +979,8 @@ export default function App() {
         }
         const updated = (await regRes.json()) as VideoJob;
         applyUpdatedJobState(updated);
-        return updated;
+        void captureAndCacheFirstFrameFromFile(jobId, file);
+        return { job: updated, reusedFromDrive: false };
       } catch (err) {
         if (err instanceof GoogleDriveError && err.status === 401) {
           void handleGoogleDisconnectRef.current?.();
@@ -944,7 +1002,7 @@ export default function App() {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', `/api/jobs/${jobId}/source/chunk?index=${idx}&total=${totalChunks}`);
         xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-        xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+        xhr.setRequestHeader('X-Filename', encodeURIComponent(uploadFileName));
         if (activeBearerToken) {
           xhr.setRequestHeader('Authorization', `Bearer ${activeBearerToken}`);
         }
@@ -978,13 +1036,19 @@ export default function App() {
         xhr.send(blob);
       });
     }
-    return finalJob;
+    void captureAndCacheFirstFrameFromFile(jobId, file);
+    return { job: finalJob, reusedFromDrive: false };
   };
 
   const handleCreateJob = async (payload: CreateJobPayload, file: File | null) => {
     const uid = googleUserRef.current?.uid;
     if (!uid) {
       throw new Error('Entre com sua conta Google antes de criar um vídeo.');
+    }
+    if (file && file.size <= 0) {
+      throw new Error(
+        'Não foi possível ler o vídeo selecionado do aparelho (arquivo vazio). Tente novamente ou escolha em Arquivos.'
+      );
     }
     const res = await fetch('/api/jobs', {
       method: 'POST',
@@ -1038,6 +1102,11 @@ export default function App() {
     if (!uid) {
       throw new Error('Entre com sua conta Google antes de enviar e interpolar vídeos.');
     }
+    if (file.size <= 0) {
+      throw new Error(
+        'Não foi possível ler o vídeo selecionado do aparelho (arquivo vazio). Tente novamente ou escolha em Arquivos.'
+      );
+    }
     const res = await fetch('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -1061,8 +1130,9 @@ export default function App() {
     setDraftLogs([]);
 
     try {
-      await handleUploadSource(created.id, file, onProgress);
+      const outcome = await handleUploadSource(created.id, file, onProgress);
       uploadingJobIdsRef.current.delete(created.id);
+      return outcome;
     } catch (err) {
       uploadingJobIdsRef.current.delete(created.id);
       recentlyCreatedIdsRef.current.delete(created.id);
@@ -1706,6 +1776,12 @@ export default function App() {
                   googleLoginExpiresAt={googleLoginExpiresAt}
                   restoringGoogleOAuth={restoringGoogleOAuth}
                   colabBusy={colabAuthBusy}
+                  externalDriveDuplicateNotice={
+                    driveDuplicateWarning?.jobId === displayedJob.id
+                      ? driveDuplicateWarning.message
+                      : null
+                  }
+                  onDismissExternalDriveDuplicateNotice={() => setDriveDuplicateWarning(null)}
                   onGoogleConnect={handleGoogleConnectStable}
                   onUploadSource={handleUploadSource}
                   onCreateAndUpload={handleCreateAndUpload}

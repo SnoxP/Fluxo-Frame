@@ -43,7 +43,13 @@ import {
   isAutoVideoTitleForFile,
   isGenericOrAutoVideoTitle,
   isGifFileName,
+  normalizePickedVideoFileName,
 } from '../utils/interpolation';
+
+export interface UploadSourceResultInfo {
+  reusedFromDrive?: boolean;
+  existingDriveFileName?: string;
+}
 
 interface SimplePipelineViewProps {
   job: VideoJob;
@@ -55,14 +61,20 @@ interface SimplePipelineViewProps {
   googleLoginExpiresAt?: number | null;
   restoringGoogleOAuth?: boolean;
   colabBusy?: boolean;
+  externalDriveDuplicateNotice?: string | null;
+  onDismissExternalDriveDuplicateNotice?: () => void;
   onGoogleConnect?: () => Promise<void>;
   onGoogleDisconnect?: () => Promise<void>;
-  onUploadSource: (jobId: string, file: File, onProgress: (pct: number) => void) => Promise<unknown>;
+  onUploadSource: (
+    jobId: string,
+    file: File,
+    onProgress: (pct: number) => void
+  ) => Promise<UploadSourceResultInfo | unknown>;
   onCreateAndUpload?: (
     payload: CreateJobPayload,
     file: File,
     onProgress: (pct: number) => void
-  ) => Promise<void>;
+  ) => Promise<UploadSourceResultInfo | unknown>;
   onSaveConfig: (jobId: string, patch: Partial<CreateJobPayload>) => Promise<void>;
   onQueueForWorker: (jobId: string) => Promise<void>;
   onCancel: (jobId: string) => Promise<void>;
@@ -103,6 +115,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   googleLoginExpiresAt = null,
   restoringGoogleOAuth = false,
   colabBusy = false,
+  externalDriveDuplicateNotice = null,
+  onDismissExternalDriveDuplicateNotice,
   onGoogleConnect,
   onUploadSource,
   onCreateAndUpload,
@@ -120,13 +134,12 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const logsRef = useRef<HTMLDivElement>(null);
   const uploadingRef = useRef(false);
   const prevJobIdRef = useRef(job.id);
-  const prevStatusRef = useRef(job.status);
-  const prevQueuedRef = useRef(Boolean(job.queuedForWorker));
   const prevErrorLogCountRef = useRef(0);
 
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadErr, setUploadErr] = useState<string | null>(null);
+  const [driveReuseNotice, setDriveReuseNotice] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [starting, setStarting] = useState(false);
   const [canceling, setCanceling] = useState(false);
@@ -141,13 +154,12 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     setTitleDraft(job.title);
     if (!uploadingRef.current) {
       setFpsInspectNote(null);
+      setDriveReuseNotice(null);
     }
   }, [job.id, job.title]);
 
   useEffect(() => {
     const isSameJob = prevJobIdRef.current === job.id;
-    const statusStarted = prevStatusRef.current !== 'running' && job.status === 'running';
-    const queuedStarted = !prevQueuedRef.current && Boolean(job.queuedForWorker);
     const errorLogCount = job.logs.filter((l) => l.level === 'error').length;
     const hasNewErrorLog = isSameJob ? errorLogCount > prevErrorLogCountRef.current : errorLogCount > 0;
 
@@ -155,13 +167,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       setShowLogs(true);
     }
 
-    if ((isSameJob && (statusStarted || queuedStarted)) || (job.status === 'running' && statusStarted)) {
-      progressSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-
     prevJobIdRef.current = job.id;
-    prevStatusRef.current = job.status;
-    prevQueuedRef.current = Boolean(job.queuedForWorker);
     prevErrorLogCountRef.current = errorLogCount;
   }, [job.id, job.status, job.queuedForWorker, job.logs]);
 
@@ -193,10 +199,17 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       setUploadErr('Entre com sua conta Google antes de enviar um vídeo.');
       return;
     }
+    if (file.size <= 0) {
+      setUploadErr('Não foi possível ler o vídeo selecionado do aparelho (arquivo vazio). Tente novamente ou escolha em Arquivos.');
+      return;
+    }
+
+    const safeFileName = normalizePickedVideoFileName(file.name, file.type);
     uploadingRef.current = true;
     setUploading(true);
     setUploadPct(0);
     setUploadErr(null);
+    setDriveReuseNotice(null);
     setStartErr(null);
     setFpsInspectNote(null);
 
@@ -207,7 +220,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         durationSec: job.durationSec,
       });
 
-      const matchedCodec = getDefaultCodecForFileName(file.name);
+      const matchedCodec = getDefaultCodecForFileName(safeFileName);
       const effectiveSourceFps = info.sourceFps ?? job.sourceFps;
       const effectiveSpecs = calculateTargetSpecs({
         sourceFps: effectiveSourceFps,
@@ -223,7 +236,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       const currentTitle = titleDraft.trim() || job.title;
       const shouldUpdateTitle = isGenericOrAutoVideoTitle(currentTitle, job.fileName, job.targetFps);
       const nextTitle = shouldUpdateTitle
-        ? buildVideoTitleWithFps(file.name, effectiveSpecs.targetFps)
+        ? buildVideoTitleWithFps(safeFileName, effectiveSpecs.targetFps)
         : currentTitle;
 
       if (shouldUpdateTitle) {
@@ -240,11 +253,12 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         setFpsInspectNote('FPS e quadros exatos serão conferidos automaticamente via ffprobe no Colab.');
       }
 
+      let outcome: UploadSourceResultInfo | undefined;
       if (isDraft && onCreateAndUpload) {
-        await onCreateAndUpload(
+        const res = await onCreateAndUpload(
           {
             title: nextTitle,
-            fileName: file.name,
+            fileName: safeFileName,
             fileSizeBytes: file.size,
             width: info.width,
             height: info.height,
@@ -263,10 +277,11 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           file,
           setUploadPct
         );
+        outcome = (res as UploadSourceResultInfo | undefined) ?? undefined;
       } else {
         await onSaveConfig(job.id, {
           ...(shouldUpdateTitle ? { title: nextTitle } : {}),
-          fileName: file.name,
+          fileName: safeFileName,
           fileSizeBytes: file.size,
           width: info.width,
           height: info.height,
@@ -276,7 +291,15 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           ...(info.sourceFps !== null ? { sourceFps: info.sourceFps } : {}),
         });
 
-        await onUploadSource(job.id, file, setUploadPct);
+        const res = await onUploadSource(job.id, file, setUploadPct);
+        outcome = (res as UploadSourceResultInfo | undefined) ?? undefined;
+      }
+
+      if (outcome?.reusedFromDrive) {
+        const matchedName = outcome.existingDriveFileName || safeFileName;
+        setDriveReuseNotice(
+          `Aviso: já existe um vídeo com o nome "${matchedName}" no seu Google Drive. O FluxoFrame pegou esse vídeo do Drive e carregou na tarefa automaticamente.`
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Falha ao enviar vídeo.';
@@ -332,7 +355,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     }
     setStarting(true);
     setShowLogs(true);
-    progressSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     try {
       await onQueueForWorker(job.id);
     } catch (err) {
@@ -399,12 +421,14 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".mov,.mp4,.m4v,.webm,.mkv,.gif,video/quicktime,video/mp4,video/webm,video/x-matroska,image/gif"
+              accept="video/*,image/gif"
               className="hidden"
               onChange={(e) => {
-                const picked = e.target.files?.[0] ?? null;
-                e.target.value = '';
-                void handleFilePicked(picked);
+                const input = e.currentTarget;
+                const picked = input.files?.[0] ?? null;
+                void handleFilePicked(picked).finally(() => {
+                  input.value = '';
+                });
               }}
             />
 
@@ -412,7 +436,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               type="button"
               disabled={!isLoggedIn || uploading || job.status === 'running'}
               title={!isLoggedIn ? 'Entre com sua conta Google para enviar um vídeo' : undefined}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (fileInputRef.current) fileInputRef.current.value = '';
+                fileInputRef.current?.click();
+              }}
               className="inline-flex items-center gap-2 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-4 py-2 text-xs font-semibold text-white transition-all hover:border-sky-400/75 hover:bg-indigo-500/25 hover:shadow-[0_0_20px_-6px_rgba(56,189,248,0.6)] disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             >
               {!isLoggedIn ? (
@@ -520,6 +547,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   void onGoogleConnect?.();
                   return;
                 }
+                if (fileInputRef.current) fileInputRef.current.value = '';
                 fileInputRef.current?.click();
               }}
               className="flex w-full flex-col items-center justify-center text-center disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-sky-500 rounded-lg"
@@ -604,6 +632,36 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               </div>
             )}
           </div>
+
+          {(externalDriveDuplicateNotice || driveReuseNotice) && (
+            <div
+              role="status"
+              data-testid="drive-duplicate-warning"
+              className="mt-3 flex items-start justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+                <p className="leading-relaxed">{externalDriveDuplicateNotice || driveReuseNotice}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDriveReuseNotice(null);
+                  onDismissExternalDriveDuplicateNotice?.();
+                }}
+                aria-label="Fechar aviso"
+                className="rounded-md p-0.5 text-amber-300/80 transition-colors hover:bg-amber-400/10 hover:text-amber-100 shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {uploadErr && (
+            <p role="alert" className="mt-3 text-xs font-medium text-rose-400">
+              {uploadErr}
+            </p>
+          )}
 
           {/* Multiplier + Primary Action Row */}
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
@@ -748,7 +806,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             </div>
           </div>
 
-          {uploadErr && <p className="mt-3 text-xs font-medium text-rose-400">{uploadErr}</p>}
           {startErr && <p className="mt-3 text-xs font-medium text-rose-400">{startErr}</p>}
 
           {!workerStatus.connected && job.hasUploadedSource && job.status === 'waiting_colab' && (
@@ -1177,6 +1234,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         crf={job.crf}
         chunkDurationSec={job.chunkDurationSec}
         status={job.status}
+        queuedForWorker={Boolean(job.queuedForWorker)}
         hasUploadedSource={job.hasUploadedSource}
         hasUploadedResult={job.hasUploadedResult}
         sourceUrl={job.sourceUrl}

@@ -1,3 +1,5 @@
+import { inferVideoMimeType } from './interpolation';
+
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
 const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
@@ -11,6 +13,58 @@ export class GoogleDriveError extends Error {
     this.name = 'GoogleDriveError';
     this.status = status;
   }
+}
+
+export interface DriveExistingFileMatch {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  mimeType: string;
+  folderId?: string;
+}
+
+export function escapeDriveQueryString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+export function buildDriveDuplicateLookupQuery(fileName: string, folderId?: string): string {
+  const escapedName = escapeDriveQueryString(fileName.trim());
+  const folderClause =
+    folderId && folderId.trim() ? ` and '${escapeDriveQueryString(folderId.trim())}' in parents` : '';
+  return `name='${escapedName}'${folderClause} and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`;
+}
+
+export function pickBestDriveDuplicateMatch(
+  files: Array<{
+    id?: string;
+    name?: string;
+    size?: string | number;
+    mimeType?: string;
+    parents?: string[];
+  }>,
+  targetFileName: string
+): DriveExistingFileMatch | null {
+  const cleanTarget = targetFileName.trim();
+  if (!cleanTarget || !Array.isArray(files) || files.length === 0) {
+    return null;
+  }
+  const exactCandidates = files.filter(
+    (f) => typeof f.id === 'string' && f.id.trim().length > 0 && f.name === cleanTarget
+  );
+  if (exactCandidates.length === 0) return null;
+
+  const parsed = exactCandidates.map((f) => {
+    const rawSize = typeof f.size === 'number' ? f.size : Number(f.size || 0);
+    return {
+      id: f.id!.trim(),
+      name: f.name!,
+      sizeBytes: Number.isFinite(rawSize) && rawSize > 0 ? Math.round(rawSize) : 0,
+      mimeType: typeof f.mimeType === 'string' && f.mimeType ? f.mimeType : inferVideoMimeType(f.name!),
+      folderId: Array.isArray(f.parents) && f.parents[0] ? f.parents[0] : undefined,
+    };
+  });
+
+  return parsed.find((item) => item.sizeBytes > 0) ?? parsed[0];
 }
 
 function mapDriveError(status: number, fallback: string): GoogleDriveError {
@@ -69,14 +123,59 @@ export async function ensureFluxoFrameDriveFolder(accessToken: string): Promise<
   return created.id;
 }
 
+export async function findExistingVideoInDrive(
+  accessToken: string,
+  fileName: string,
+  folderId?: string
+): Promise<DriveExistingFileMatch | null> {
+  const cleanName = fileName.trim();
+  if (!accessToken || !cleanName) return null;
+
+  const queries = folderId
+    ? [
+        buildDriveDuplicateLookupQuery(cleanName, folderId),
+        buildDriveDuplicateLookupQuery(cleanName),
+      ]
+    : [buildDriveDuplicateLookupQuery(cleanName)];
+
+  for (const query of queries) {
+    const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=files(id,name,size,mimeType,parents)&pageSize=10`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        throw mapDriveError(401, 'Sua sessão Google expirou.');
+      }
+      continue;
+    }
+    const json = (await res.json()) as {
+      files?: Array<{
+        id?: string;
+        name?: string;
+        size?: string;
+        mimeType?: string;
+        parents?: string[];
+      }>;
+    };
+    const match = pickBestDriveDuplicateMatch(json.files || [], cleanName);
+    if (match) {
+      return match;
+    }
+  }
+  return null;
+}
+
 export async function uploadVideoToDrive(opts: {
   accessToken: string;
   file: File;
   folderId?: string;
+  fileName?: string;
   onProgress: (pct: number) => void;
 }): Promise<{ fileId: string; folderId?: string }> {
   const { accessToken, file, folderId, onProgress } = opts;
-  const contentType = file.type || 'video/mp4';
+  const targetName = (opts.fileName || file.name || 'video_entrada.mp4').trim();
+  const contentType = inferVideoMimeType(targetName, file.type);
 
   const initRes = await fetch(`${DRIVE_UPLOAD_API}?uploadType=resumable&fields=id,name,size`, {
     method: 'POST',
@@ -87,7 +186,7 @@ export async function uploadVideoToDrive(opts: {
       'X-Upload-Content-Length': String(file.size),
     },
     body: JSON.stringify({
-      name: file.name,
+      name: targetName,
       ...(folderId ? { parents: [folderId] } : {}),
     }),
   });

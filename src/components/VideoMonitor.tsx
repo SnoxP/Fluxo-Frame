@@ -36,6 +36,7 @@ import {
   evaluateComparePlaybackSync,
   getQualityAssuranceRecommendation,
   isGifFileName,
+  isInterpolationInProgress,
 } from '../utils/interpolation';
 
 export interface VideoMonitorProps {
@@ -55,6 +56,7 @@ export interface VideoMonitorProps {
   crf: number;
   chunkDurationSec: number;
   status: JobStatus;
+  queuedForWorker?: boolean;
   hasUploadedSource: boolean;
   hasUploadedResult: boolean;
   sourceUrl?: string;
@@ -68,6 +70,8 @@ export interface VideoMonitorProps {
   onGoogleConnect?: () => Promise<void>;
   onReportError?: (message: string, jobId?: string) => void;
 }
+
+export { isInterpolationInProgress };
 
 function formatVideoClock(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00.0';
@@ -854,6 +858,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   crf,
   chunkDurationSec,
   status,
+  queuedForWorker = false,
   hasUploadedSource,
   hasUploadedResult,
   sourceUrl,
@@ -867,6 +872,10 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   onGoogleConnect,
   onReportError,
 }) => {
+  const isInterpolating = isInterpolationInProgress(status, queuedForWorker);
+  const effectiveHasUploadedResult = isInterpolating ? false : hasUploadedResult;
+  const effectiveResultDriveFileId = isInterpolating ? undefined : resultDriveFileId;
+
   const [compareMode, setCompareMode] = useState(false);
   const [driveSourceBlobUrl, setDriveSourceBlobUrl] = useState<string | null>(null);
   const [driveResultBlobUrl, setDriveResultBlobUrl] = useState<string | null>(null);
@@ -882,18 +891,18 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   }, [jobId]);
 
   useEffect(() => {
-    if (!hasUploadedResult) {
+    if (!effectiveHasUploadedResult) {
       setCompareMode(false);
     }
-  }, [hasUploadedResult]);
+  }, [effectiveHasUploadedResult]);
 
   // Stable media URLs: never tie cache-buster `v=` to unrelated job.updatedAt ticks!
   const authQuery = useMemo(() => `token=${encodeURIComponent(token)}`, [token]);
   const securedResultUrl = useMemo(() => {
-    if (!resultUrl) return undefined;
-    const resVer = encodeURIComponent(completedAt || (hasUploadedResult ? 'ready' : 'pending'));
+    if (!resultUrl || isInterpolating) return undefined;
+    const resVer = encodeURIComponent(completedAt || (effectiveHasUploadedResult ? 'ready' : 'pending'));
     return `${resultUrl}?${authQuery}&v=${resVer}`;
-  }, [resultUrl, authQuery, completedAt, hasUploadedResult]);
+  }, [resultUrl, isInterpolating, authQuery, completedAt, effectiveHasUploadedResult]);
 
   const securedSourceUrl = useMemo(() => {
     if (!sourceUrl) return undefined;
@@ -905,9 +914,14 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   useEffect(() => {
     let active = true;
     let createdResultUrl: string | null = null;
-    const needsResultDrive = Boolean(hasUploadedResult && resultDriveFileId && !securedResultUrl);
+    const needsResultDrive = Boolean(
+      !isInterpolating &&
+        effectiveHasUploadedResult &&
+        effectiveResultDriveFileId &&
+        !securedResultUrl
+    );
 
-    if (!googleAccessToken || !needsResultDrive || !resultDriveFileId) {
+    if (!googleAccessToken || !needsResultDrive || !effectiveResultDriveFileId) {
       setDriveResultBlobUrl(null);
       setDriveResultLoading(false);
       return () => {};
@@ -918,7 +932,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
     (async () => {
       try {
-        const resUrl = await fetchDriveFileBlobUrl(resultDriveFileId, googleAccessToken);
+        const resUrl = await fetchDriveFileBlobUrl(effectiveResultDriveFileId, googleAccessToken);
         if (!active) {
           URL.revokeObjectURL(resUrl);
           return;
@@ -945,21 +959,22 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
       if (createdResultUrl) URL.revokeObjectURL(createdResultUrl);
     };
   }, [
+    isInterpolating,
     googleAccessToken,
-    resultDriveFileId,
-    hasUploadedResult,
+    effectiveResultDriveFileId,
+    effectiveHasUploadedResult,
     securedResultUrl,
     driveReloadTick,
     jobId,
     onReportError,
   ]);
 
-  // Lazy-load original Drive video ONLY when there is no output yet OR user opens Compare Mode
+  // Lazy-load original Drive video ONLY when there is no output yet (or interpolating) OR user opens Compare Mode
   const shouldFetchDriveSource = Boolean(
     googleAccessToken &&
       sourceDriveFileId &&
       !securedSourceUrl &&
-      (compareMode || !hasUploadedResult)
+      (compareMode || !effectiveHasUploadedResult)
   );
 
   useEffect(() => {
@@ -1012,15 +1027,17 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     onReportError,
   ]);
 
-  const effectiveResultUrl = securedResultUrl ?? driveResultBlobUrl ?? undefined;
+  const effectiveResultUrl = isInterpolating ? undefined : (securedResultUrl ?? driveResultBlobUrl ?? undefined);
   const effectiveSourceUrl = securedSourceUrl ?? driveSourceBlobUrl ?? undefined;
-  const driveMediaLoading = driveResultLoading || (driveSourceLoading && (compareMode || !hasUploadedResult));
+  const driveMediaLoading =
+    (!isInterpolating && driveResultLoading) ||
+    (driveSourceLoading && (compareMode || !effectiveHasUploadedResult));
 
-  const hasRealResult = Boolean(hasUploadedResult && effectiveResultUrl);
+  const hasRealResult = Boolean(!isInterpolating && effectiveHasUploadedResult && effectiveResultUrl);
   const hasPendingDriveAuth = Boolean(
     !googleAccessToken &&
-      ((hasUploadedResult && resultDriveFileId && !effectiveResultUrl) ||
-        (hasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !hasUploadedResult))
+      ((effectiveHasUploadedResult && effectiveResultDriveFileId && !effectiveResultUrl) ||
+        (hasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !effectiveHasUploadedResult))
   );
   const driveDownloadName =
     resultFileName || buildOutputFileNameWithFps(fileName, targetFps, codec);
@@ -1038,9 +1055,9 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
         targetFps,
         codec,
         crf,
-        hasUploadedResult: Boolean(hasUploadedResult && (effectiveResultUrl || resultDriveFileId)),
+        hasUploadedResult: Boolean(effectiveHasUploadedResult && (effectiveResultUrl || effectiveResultDriveFileId)),
       }),
-    [width, height, targetFps, codec, crf, hasUploadedResult, effectiveResultUrl, resultDriveFileId]
+    [width, height, targetFps, codec, crf, effectiveHasUploadedResult, effectiveResultUrl, effectiveResultDriveFileId]
   );
 
   return (
@@ -1060,14 +1077,16 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             <p className="mt-0.5 text-xs text-slate-400 leading-relaxed">
               {hasRealResult
                 ? `Vídeo pronto em ${targetFps} fps (${multiplier}x). Compare sincronizado ou baixe abaixo.`
-                : status === 'completed'
-                  ? 'Simulação concluída. Processe um vídeo real pelo Colab para liberar o download do MP4.'
-                  : 'Assim que o Colab finalizar a interpolação, o vídeo aparecerá aqui para download.'}
+                : isInterpolating
+                  ? 'Interpolação em andamento no Colab. Exibindo apenas o vídeo original até a conclusão.'
+                  : status === 'completed'
+                    ? 'Simulação concluída. Processe um vídeo real pelo Colab para liberar o download do MP4.'
+                    : 'Assim que o Colab finalizar a interpolação, o vídeo aparecerá aqui para download.'}
             </p>
           </div>
         </div>
 
-        {(hasRealResult || (hasUploadedSource && effectiveSourceUrl) || resultDriveFileId) && (
+        {(hasRealResult || (hasUploadedSource && effectiveSourceUrl) || effectiveResultDriveFileId) && (
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {canCompareVideos && (
               <button
@@ -1081,8 +1100,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
             {hasRealResult && effectiveResultUrl && (
               <a
-                href={resultDriveFileId ? effectiveResultUrl : `${resultUrl}?download=1&${authQuery}`}
-                download={resultDriveFileId ? driveDownloadName : undefined}
+                href={effectiveResultDriveFileId ? effectiveResultUrl : `${resultUrl}?download=1&${authQuery}`}
+                download={effectiveResultDriveFileId ? driveDownloadName : undefined}
                 className="btn-emerald-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0"
               >
                 <Download className="h-3.5 w-3.5" />
@@ -1092,9 +1111,9 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               </a>
             )}
 
-            {resultDriveFileId && (
+            {effectiveResultDriveFileId && (
               <a
-                href={`https://drive.google.com/file/d/${encodeURIComponent(resultDriveFileId)}/view`}
+                href={`https://drive.google.com/file/d/${encodeURIComponent(effectiveResultDriveFileId)}/view`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-emerald-400/60 hover:text-white whitespace-nowrap"
