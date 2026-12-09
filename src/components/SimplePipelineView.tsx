@@ -46,8 +46,17 @@ import {
   normalizePickedVideoFileName,
 } from '../utils/interpolation';
 
+export interface UploadSourceOptions {
+  targetFps?: number;
+  codec?: OutputCodec;
+  multiplier?: 2 | 4 | 8;
+  sourceFpsKnown?: boolean;
+  title?: string;
+}
+
 export interface UploadSourceResultInfo {
   reusedFromDrive?: boolean;
+  reusedInterpolatedFromDrive?: boolean;
   existingDriveFileName?: string;
 }
 
@@ -62,18 +71,22 @@ interface SimplePipelineViewProps {
   restoringGoogleOAuth?: boolean;
   colabBusy?: boolean;
   externalDriveDuplicateNotice?: string | null;
+  externalDriveDuplicateActionLabel?: string | null;
+  onExecuteExternalDriveDuplicateAction?: () => Promise<void> | void;
   onDismissExternalDriveDuplicateNotice?: () => void;
   onGoogleConnect?: () => Promise<void>;
   onGoogleDisconnect?: () => Promise<void>;
   onUploadSource: (
     jobId: string,
     file: File,
-    onProgress: (pct: number) => void
+    onProgress: (pct: number) => void,
+    options?: UploadSourceOptions
   ) => Promise<UploadSourceResultInfo | unknown>;
   onCreateAndUpload?: (
     payload: CreateJobPayload,
     file: File,
-    onProgress: (pct: number) => void
+    onProgress: (pct: number) => void,
+    options?: UploadSourceOptions
   ) => Promise<UploadSourceResultInfo | unknown>;
   onSaveConfig: (jobId: string, patch: Partial<CreateJobPayload>) => Promise<void>;
   onQueueForWorker: (jobId: string) => Promise<void>;
@@ -116,6 +129,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   restoringGoogleOAuth = false,
   colabBusy = false,
   externalDriveDuplicateNotice = null,
+  externalDriveDuplicateActionLabel = null,
+  onExecuteExternalDriveDuplicateAction,
   onDismissExternalDriveDuplicateNotice,
   onGoogleConnect,
   onUploadSource,
@@ -140,6 +155,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const [uploadPct, setUploadPct] = useState(0);
   const [uploadErr, setUploadErr] = useState<string | null>(null);
   const [driveReuseNotice, setDriveReuseNotice] = useState<string | null>(null);
+  const [applyingAlternateDrive, setApplyingAlternateDrive] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [starting, setStarting] = useState(false);
   const [canceling, setCanceling] = useState(false);
@@ -253,6 +269,14 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         setFpsInspectNote('FPS e quadros exatos serão conferidos automaticamente via ffprobe no Colab.');
       }
 
+      const uploadHints: UploadSourceOptions = {
+        targetFps: effectiveSpecs.targetFps,
+        codec: matchedCodec,
+        multiplier: job.multiplier,
+        sourceFpsKnown: info.sourceFps !== null,
+        title: shouldUpdateTitle ? nextTitle : currentTitle,
+      };
+
       let outcome: UploadSourceResultInfo | undefined;
       if (isDraft && onCreateAndUpload) {
         const res = await onCreateAndUpload(
@@ -275,7 +299,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             chunkDurationSec: job.chunkDurationSec,
           },
           file,
-          setUploadPct
+          setUploadPct,
+          uploadHints
         );
         outcome = (res as UploadSourceResultInfo | undefined) ?? undefined;
       } else {
@@ -291,11 +316,16 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           ...(info.sourceFps !== null ? { sourceFps: info.sourceFps } : {}),
         });
 
-        const res = await onUploadSource(job.id, file, setUploadPct);
+        const res = await onUploadSource(job.id, file, setUploadPct, uploadHints);
         outcome = (res as UploadSourceResultInfo | undefined) ?? undefined;
       }
 
-      if (outcome?.reusedFromDrive) {
+      if (outcome?.reusedInterpolatedFromDrive) {
+        const matchedName = outcome.existingDriveFileName || safeFileName;
+        setDriveReuseNotice(
+          `Aviso: o vídeo já interpolado "${matchedName}" foi encontrado no seu Google Drive e carregado direto na saída do site, sem precisar interpolar novamente.`
+        );
+      } else if (outcome?.reusedFromDrive) {
         const matchedName = outcome.existingDriveFileName || safeFileName;
         setDriveReuseNotice(
           `Aviso: já existe um vídeo com o nome "${matchedName}" no seu Google Drive. O FluxoFrame pegou esse vídeo do Drive e carregou na tarefa automaticamente.`
@@ -641,7 +671,26 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             >
               <div className="flex items-start gap-2 min-w-0">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
-                <p className="leading-relaxed">{externalDriveDuplicateNotice || driveReuseNotice}</p>
+                <div className="min-w-0">
+                  <p className="leading-relaxed">{externalDriveDuplicateNotice || driveReuseNotice}</p>
+                  {externalDriveDuplicateActionLabel && onExecuteExternalDriveDuplicateAction && (
+                    <button
+                      type="button"
+                      data-testid="drive-use-alternate-interpolated-btn"
+                      disabled={applyingAlternateDrive}
+                      onClick={() => {
+                        setApplyingAlternateDrive(true);
+                        void Promise.resolve(onExecuteExternalDriveDuplicateAction()).finally(() => {
+                          setApplyingAlternateDrive(false);
+                        });
+                      }}
+                      className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-amber-300/45 bg-amber-400/15 px-3 py-1.5 text-[11px] font-semibold text-amber-100 transition-colors hover:bg-amber-400/25 hover:text-white disabled:opacity-50"
+                    >
+                      <Play className="h-3 w-3 text-amber-300" />
+                      {applyingAlternateDrive ? 'Carregando do Drive...' : externalDriveDuplicateActionLabel}
+                    </button>
+                  )}
+                </div>
               </div>
               <button
                 type="button"

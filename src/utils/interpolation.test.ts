@@ -37,8 +37,11 @@ import {
 } from './interpolation';
 import {
   buildDriveDuplicateLookupQuery,
+  buildDriveStemLookupQuery,
   escapeDriveQueryString,
+  extractStemAndFpsFromFileName,
   pickBestDriveDuplicateMatch,
+  pickBestInterpolatedDriveMatch,
 } from './googleDrive';
 import type { VideoJob } from '../types/interpolation';
 
@@ -972,4 +975,98 @@ test('Drive duplicate lookup query escaping and candidate selection work reliabl
     folderId: 'folder_abc',
   });
   assert.equal(pickBestDriveDuplicateMatch([{ id: 'x', name: 'other.mov', size: '100' }], 'IMG_1001.MOV'), null);
+
+  // Case-insensitive source duplicate detection (iPhone IMG_1001.mov vs IMG_1001.MOV)
+  const caseVariant = pickBestDriveDuplicateMatch(
+    [{ id: 'ci_1', name: 'img_1001.mov', size: '9876', mimeType: 'video/quicktime' }],
+    'IMG_1001.MOV'
+  );
+  assert.equal(caseVariant?.id, 'ci_1');
+});
+
+test('extractStemAndFpsFromFileName and buildDriveStemLookupQuery parse interpolated output names', () => {
+  assert.deepEqual(extractStemAndFpsFromFileName('IMG_1234.MOV'), {
+    stem: 'IMG_1234',
+    fps: null,
+    ext: 'mov',
+  });
+  assert.deepEqual(extractStemAndFpsFromFileName('IMG_1234_60fps.mov'), {
+    stem: 'IMG_1234',
+    fps: 60,
+    ext: 'mov',
+  });
+  assert.deepEqual(extractStemAndFpsFromFileName('cena_anime_59.94fps.mp4'), {
+    stem: 'cena_anime',
+    fps: 59.94,
+    ext: 'mp4',
+  });
+  assert.deepEqual(extractStemAndFpsFromFileName('gameplay_30fps_120fps.mp4'), {
+    stem: 'gameplay_30fps',
+    fps: 120,
+    ext: 'mp4',
+  });
+  assert.match(
+    buildDriveStemLookupQuery("IMG_123's", 'folder_1'),
+    /name contains 'IMG_123\\'s' and 'folder_1' in parents/
+  );
+});
+
+test('pickBestInterpolatedDriveMatch finds existing interpolated videos across exact, NTSC, fallback, and alternate cases', () => {
+  const exact = pickBestInterpolatedDriveMatch({
+    files: [
+      { id: 'src_1', name: 'IMG_1234.MOV', size: '1000000', parents: ['fld'] },
+      { id: 'out_60', name: 'IMG_1234_60fps.mov', size: '2400000', parents: ['fld'] },
+    ],
+    sourceFileName: 'IMG_1234.MOV',
+    targetFps: 60,
+    codec: 'mov',
+    multiplier: 2,
+    sourceFpsKnown: true,
+  });
+  assert.equal(exact.bestMatch?.id, 'out_60');
+  assert.equal(exact.bestMatch?.parsedFps, 60);
+  assert.equal(exact.alternateMatch, null);
+
+  // NTSC 59.94fps output matches requested 60fps target within tolerance
+  const ntsc = pickBestInterpolatedDriveMatch({
+    files: [
+      { id: 'out_ntsc', name: 'gameplay_59.94fps.mp4', size: '5000000' },
+    ],
+    sourceFileName: 'gameplay_30fps.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    sourceFpsKnown: true,
+  });
+  assert.equal(ntsc.bestMatch?.id, 'out_ntsc');
+
+  // Unknown source FPS fallback (.mov where browser guessed 30->60fps but Colab saved 120fps)
+  const fallbackMov = pickBestInterpolatedDriveMatch({
+    files: [
+      { id: 'src_mov', name: 'IMG_5555.MOV', size: '2000000' },
+      { id: 'out_120', name: 'IMG_5555_120fps.mov', size: '4500000' },
+    ],
+    sourceFileName: 'IMG_5555.MOV',
+    targetFps: 60,
+    codec: 'mov',
+    multiplier: 2,
+    sourceFpsKnown: false,
+  });
+  assert.equal(fallbackMov.bestMatch?.id, 'out_120');
+
+  // Known source FPS with different target returns alternateMatch so user gets 1-click choice
+  const differentFps = pickBestInterpolatedDriveMatch({
+    files: [
+      { id: 'src_mp4', name: 'clip.mp4', size: '1000000' },
+      { id: 'out_60_mp4', name: 'clip_60fps.mp4', size: '1800000' },
+    ],
+    sourceFileName: 'clip.mp4',
+    targetFps: 120,
+    codec: 'h264',
+    multiplier: 4,
+    sourceFpsKnown: true,
+  });
+  assert.equal(differentFps.bestMatch, null);
+  assert.equal(differentFps.alternateMatch?.id, 'out_60_mp4');
+  assert.equal(differentFps.alternateMatch?.parsedFps, 60);
 });

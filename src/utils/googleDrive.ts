@@ -1,4 +1,10 @@
-import { inferVideoMimeType } from './interpolation';
+import type { OutputCodec } from '../types/interpolation';
+import {
+  buildOutputFileNameWithFps,
+  getFileExtension,
+  getOutputExtensionForCodec,
+  inferVideoMimeType,
+} from './interpolation';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -23,6 +29,25 @@ export interface DriveExistingFileMatch {
   folderId?: string;
 }
 
+export interface DriveInterpolatedFileMatch extends DriveExistingFileMatch {
+  parsedFps: number;
+  ext: string;
+}
+
+export interface DriveRawFileEntry {
+  id?: string;
+  name?: string;
+  size?: string | number;
+  mimeType?: string;
+  parents?: string[];
+}
+
+export interface ExistingDriveVideoAssets {
+  sourceMatch: DriveExistingFileMatch | null;
+  interpolatedMatch: DriveInterpolatedFileMatch | null;
+  alternateInterpolatedMatch: DriveInterpolatedFileMatch | null;
+}
+
 export function escapeDriveQueryString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
@@ -34,37 +59,179 @@ export function buildDriveDuplicateLookupQuery(fileName: string, folderId?: stri
   return `name='${escapedName}'${folderClause} and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`;
 }
 
+export function buildDriveStemLookupQuery(stem: string, folderId?: string): string {
+  const escapedStem = escapeDriveQueryString(stem.trim());
+  const folderClause =
+    folderId && folderId.trim() ? ` and '${escapeDriveQueryString(folderId.trim())}' in parents` : '';
+  return `name contains '${escapedStem}'${folderClause} and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`;
+}
+
+export function extractStemAndFpsFromFileName(fileName: string): {
+  stem: string;
+  fps: number | null;
+  ext: string;
+} {
+  const trimmed = fileName.trim();
+  const dotIdx = trimmed.lastIndexOf('.');
+  const ext = dotIdx > 0 && dotIdx < trimmed.length - 1 ? getFileExtension(trimmed) : '';
+  const rawNoExt = (dotIdx > 0 ? trimmed.slice(0, dotIdx) : trimmed).trim();
+  if (!rawNoExt) {
+    return { stem: '', fps: null, ext };
+  }
+
+  const fpsMatch = rawNoExt.match(/^(.*?)(?:[_\-\s]+|\s*\(\s*)(\d+(?:[.,]\d+)?)\s*fps\s*\)?$/i);
+  if (fpsMatch && fpsMatch[1].trim()) {
+    const parsedFps = Number(fpsMatch[2].replace(',', '.'));
+    if (Number.isFinite(parsedFps) && parsedFps > 0 && parsedFps <= 2000) {
+      return {
+        stem: fpsMatch[1].trim(),
+        fps: Math.round(parsedFps * 100) / 100,
+        ext,
+      };
+    }
+  }
+
+  return { stem: rawNoExt, fps: null, ext };
+}
+
+function toDriveMatch(f: DriveRawFileEntry): DriveExistingFileMatch {
+  const rawSize = typeof f.size === 'number' ? f.size : Number(f.size || 0);
+  const name = (f.name || '').trim();
+  return {
+    id: (f.id || '').trim(),
+    name,
+    sizeBytes: Number.isFinite(rawSize) && rawSize > 0 ? Math.round(rawSize) : 0,
+    mimeType: typeof f.mimeType === 'string' && f.mimeType ? f.mimeType : inferVideoMimeType(name),
+    folderId: Array.isArray(f.parents) && f.parents[0] ? f.parents[0] : undefined,
+  };
+}
+
 export function pickBestDriveDuplicateMatch(
-  files: Array<{
-    id?: string;
-    name?: string;
-    size?: string | number;
-    mimeType?: string;
-    parents?: string[];
-  }>,
+  files: DriveRawFileEntry[],
   targetFileName: string
 ): DriveExistingFileMatch | null {
   const cleanTarget = targetFileName.trim();
-  if (!cleanTarget || !Array.isArray(files) || files.length === 0) {
+  const normalizedTarget = cleanTarget.normalize('NFC').toLowerCase();
+  if (!normalizedTarget || !Array.isArray(files) || files.length === 0) {
     return null;
   }
   const exactCandidates = files.filter(
-    (f) => typeof f.id === 'string' && f.id.trim().length > 0 && f.name === cleanTarget
+    (f) =>
+      typeof f.id === 'string' &&
+      f.id.trim().length > 0 &&
+      typeof f.name === 'string' &&
+      f.name.trim().normalize('NFC').toLowerCase() === normalizedTarget
   );
   if (exactCandidates.length === 0) return null;
 
-  const parsed = exactCandidates.map((f) => {
-    const rawSize = typeof f.size === 'number' ? f.size : Number(f.size || 0);
-    return {
-      id: f.id!.trim(),
-      name: f.name!,
-      sizeBytes: Number.isFinite(rawSize) && rawSize > 0 ? Math.round(rawSize) : 0,
-      mimeType: typeof f.mimeType === 'string' && f.mimeType ? f.mimeType : inferVideoMimeType(f.name!),
-      folderId: Array.isArray(f.parents) && f.parents[0] ? f.parents[0] : undefined,
-    };
-  });
+  const parsed = exactCandidates.map(toDriveMatch);
+  const nonEmpty = parsed.filter((item) => item.sizeBytes > 0);
+  const pool = nonEmpty.length > 0 ? nonEmpty : parsed;
+  return pool.find((item) => item.name === cleanTarget) ?? pool[0];
+}
 
-  return parsed.find((item) => item.sizeBytes > 0) ?? parsed[0];
+export function pickBestInterpolatedDriveMatch(params: {
+  files: DriveRawFileEntry[];
+  sourceFileName: string;
+  targetFps: number;
+  codec: OutputCodec;
+  multiplier: 2 | 4 | 8;
+  sourceFpsKnown?: boolean;
+}): {
+  bestMatch: DriveInterpolatedFileMatch | null;
+  alternateMatch: DriveInterpolatedFileMatch | null;
+} {
+  const { files, sourceFileName, targetFps, codec, multiplier, sourceFpsKnown = true } = params;
+  const cleanSourceName = sourceFileName.trim();
+  const normalizedSourceName = cleanSourceName.normalize('NFC').toLowerCase();
+  const sourceParsed = extractStemAndFpsFromFileName(cleanSourceName);
+  const normalizedSourceStem = sourceParsed.stem.normalize('NFC').toLowerCase();
+
+  if (!normalizedSourceStem || !Array.isArray(files) || files.length === 0) {
+    return { bestMatch: null, alternateMatch: null };
+  }
+
+  const expectedExt = getOutputExtensionForCodec(codec);
+  const expectedFileNameLower = buildOutputFileNameWithFps(cleanSourceName, targetFps, codec)
+    .normalize('NFC')
+    .toLowerCase();
+  const fpsTolerance = Math.max(1.5, targetFps * 0.04);
+
+  const candidates: DriveInterpolatedFileMatch[] = [];
+  for (const raw of files) {
+    if (typeof raw.id !== 'string' || !raw.id.trim() || typeof raw.name !== 'string' || !raw.name.trim()) {
+      continue;
+    }
+    const base = toDriveMatch(raw);
+    const normalizedName = base.name.normalize('NFC').toLowerCase();
+    if (normalizedName === normalizedSourceName) {
+      continue;
+    }
+    const parsed = extractStemAndFpsFromFileName(base.name);
+    if (parsed.fps === null || parsed.fps <= 0) {
+      continue;
+    }
+    if (parsed.stem.normalize('NFC').toLowerCase() !== normalizedSourceStem) {
+      continue;
+    }
+    candidates.push({
+      ...base,
+      parsedFps: parsed.fps,
+      ext: parsed.ext,
+    });
+  }
+
+  if (candidates.length === 0) {
+    return { bestMatch: null, alternateMatch: null };
+  }
+
+  const scoredSort = (a: DriveInterpolatedFileMatch, b: DriveInterpolatedFileMatch) => {
+    const aHasSize = a.sizeBytes > 0 ? 1 : 0;
+    const bHasSize = b.sizeBytes > 0 ? 1 : 0;
+    if (aHasSize !== bHasSize) return bHasSize - aHasSize;
+
+    const aExactName = a.name.normalize('NFC').toLowerCase() === expectedFileNameLower ? 1 : 0;
+    const bExactName = b.name.normalize('NFC').toLowerCase() === expectedFileNameLower ? 1 : 0;
+    if (aExactName !== bExactName) return bExactName - aExactName;
+
+    const aSameExt = a.ext === expectedExt ? 1 : 0;
+    const bSameExt = b.ext === expectedExt ? 1 : 0;
+    if (aSameExt !== bSameExt) return bSameExt - aSameExt;
+
+    const aDiff = Math.abs(a.parsedFps - targetFps);
+    const bDiff = Math.abs(b.parsedFps - targetFps);
+    if (Math.abs(aDiff - bDiff) > 0.01) return aDiff - bDiff;
+
+    return 0;
+  };
+
+  const sorted = [...candidates].sort(scoredSort);
+
+  const exactSpecMatch = sorted.find(
+    (c) =>
+      c.ext === expectedExt &&
+      (c.name.normalize('NFC').toLowerCase() === expectedFileNameLower ||
+        Math.abs(c.parsedFps - targetFps) <= fpsTolerance)
+  );
+  if (exactSpecMatch) {
+    return { bestMatch: exactSpecMatch, alternateMatch: null };
+  }
+
+  if (!sourceFpsKnown) {
+    const inferredSourceMatch = sorted.find((c) => {
+      if (c.ext !== expectedExt) return false;
+      const impliedSourceFps = c.parsedFps / multiplier;
+      return impliedSourceFps >= 10 && impliedSourceFps <= 240;
+    });
+    if (inferredSourceMatch) {
+      return { bestMatch: inferredSourceMatch, alternateMatch: null };
+    }
+  }
+
+  return {
+    bestMatch: null,
+    alternateMatch: sorted[0] ?? null,
+  };
 }
 
 function mapDriveError(status: number, fallback: string): GoogleDriveError {
@@ -84,6 +251,33 @@ function mapDriveError(status: number, fallback: string): GoogleDriveError {
     return new GoogleDriveError('Arquivo não encontrado no seu Google Drive.', 404);
   }
   return new GoogleDriveError(fallback, status);
+}
+
+async function queryDriveFiles(accessToken: string, query: string, pageSize = 25): Promise<DriveRawFileEntry[]> {
+  const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=files(id,name,size,mimeType,parents)&pageSize=${pageSize}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw mapDriveError(401, 'Sua sessão Google expirou.');
+    }
+    return [];
+  }
+  const json = (await res.json()) as { files?: DriveRawFileEntry[] };
+  return Array.isArray(json.files) ? json.files : [];
+}
+
+function mergeDriveEntries(existing: DriveRawFileEntry[], incoming: DriveRawFileEntry[]): DriveRawFileEntry[] {
+  if (incoming.length === 0) return existing;
+  const seen = new Set(existing.map((f) => f.id).filter(Boolean));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (item.id && seen.has(item.id)) continue;
+    if (item.id) seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
 }
 
 export async function ensureFluxoFrameDriveFolder(accessToken: string): Promise<string> {
@@ -131,39 +325,93 @@ export async function findExistingVideoInDrive(
   const cleanName = fileName.trim();
   if (!accessToken || !cleanName) return null;
 
+  const parsed = extractStemAndFpsFromFileName(cleanName);
   const queries = folderId
     ? [
-        buildDriveDuplicateLookupQuery(cleanName, folderId),
-        buildDriveDuplicateLookupQuery(cleanName),
+        parsed.stem ? buildDriveStemLookupQuery(parsed.stem, folderId) : buildDriveDuplicateLookupQuery(cleanName, folderId),
+        parsed.stem ? buildDriveStemLookupQuery(parsed.stem) : buildDriveDuplicateLookupQuery(cleanName),
       ]
-    : [buildDriveDuplicateLookupQuery(cleanName)];
+    : [parsed.stem ? buildDriveStemLookupQuery(parsed.stem) : buildDriveDuplicateLookupQuery(cleanName)];
 
   for (const query of queries) {
-    const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=files(id,name,size,mimeType,parents)&pageSize=10`;
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!res.ok) {
-      if (res.status === 401) {
-        throw mapDriveError(401, 'Sua sessão Google expirou.');
-      }
-      continue;
-    }
-    const json = (await res.json()) as {
-      files?: Array<{
-        id?: string;
-        name?: string;
-        size?: string;
-        mimeType?: string;
-        parents?: string[];
-      }>;
-    };
-    const match = pickBestDriveDuplicateMatch(json.files || [], cleanName);
+    const files = await queryDriveFiles(accessToken, query, 25);
+    const match = pickBestDriveDuplicateMatch(files, cleanName);
     if (match) {
       return match;
     }
   }
   return null;
+}
+
+export async function findExistingDriveAssetsForVideo(
+  accessToken: string,
+  params: {
+    fileName: string;
+    targetFps: number;
+    codec: OutputCodec;
+    multiplier: 2 | 4 | 8;
+    sourceFpsKnown?: boolean;
+    folderId?: string;
+  }
+): Promise<ExistingDriveVideoAssets> {
+  const cleanName = params.fileName.trim();
+  if (!accessToken || !cleanName) {
+    return { sourceMatch: null, interpolatedMatch: null, alternateInterpolatedMatch: null };
+  }
+
+  const parsedSource = extractStemAndFpsFromFileName(cleanName);
+  const searchStem = parsedSource.stem || cleanName.replace(/\.[^.]+$/, '').trim();
+  let collected: DriveRawFileEntry[] = [];
+
+  const evaluate = () => {
+    const sourceMatch = pickBestDriveDuplicateMatch(collected, cleanName);
+    const interp = pickBestInterpolatedDriveMatch({
+      files: collected,
+      sourceFileName: cleanName,
+      targetFps: params.targetFps,
+      codec: params.codec,
+      multiplier: params.multiplier,
+      sourceFpsKnown: params.sourceFpsKnown,
+    });
+    return {
+      sourceMatch,
+      interpolatedMatch: interp.bestMatch,
+      alternateInterpolatedMatch: interp.alternateMatch,
+    };
+  };
+
+  if (params.folderId && searchStem) {
+    const inFolderStem = await queryDriveFiles(
+      accessToken,
+      buildDriveStemLookupQuery(searchStem, params.folderId),
+      50
+    );
+    collected = mergeDriveEntries(collected, inFolderStem);
+    const current = evaluate();
+    if (current.interpolatedMatch && current.sourceMatch) {
+      return current;
+    }
+  }
+
+  if (searchStem) {
+    const driveWideStem = await queryDriveFiles(accessToken, buildDriveStemLookupQuery(searchStem), 50);
+    collected = mergeDriveEntries(collected, driveWideStem);
+    const current = evaluate();
+    if (current.interpolatedMatch && current.sourceMatch) {
+      return current;
+    }
+  }
+
+  if (params.folderId) {
+    const folderRecent = await queryDriveFiles(
+      accessToken,
+      `'${escapeDriveQueryString(params.folderId)}' in parents and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`,
+      50
+    );
+    collected = mergeDriveEntries(collected, folderRecent);
+  }
+
+  return evaluate();
 }
 
 export async function uploadVideoToDrive(opts: {
@@ -238,15 +486,24 @@ export async function uploadVideoToDrive(opts: {
   return { fileId: uploaded.id, folderId };
 }
 
-export async function fetchDriveFileBlobUrl(fileId: string, accessToken: string): Promise<string> {
+export async function fetchDriveFileBlobUrl(
+  fileId: string,
+  accessToken: string,
+  fallbackMimeType?: string
+): Promise<string> {
   const res = await fetch(`${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) {
     throw mapDriveError(res.status, 'Não foi possível carregar o vídeo do seu Google Drive.');
   }
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
+  const rawBlob = await res.blob();
+  const rawType = (rawBlob.type || '').trim().toLowerCase();
+  const effectiveBlob =
+    fallbackMimeType && (!rawType || rawType === 'application/octet-stream')
+      ? new Blob([rawBlob], { type: fallbackMimeType })
+      : rawBlob;
+  return URL.createObjectURL(effectiveBlob);
 }
 
 export async function deleteDriveFile(fileId: string, accessToken: string): Promise<void> {

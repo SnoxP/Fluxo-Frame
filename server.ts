@@ -8,6 +8,7 @@ import type {
   ColabRuntimeInfo,
   CreateJobPayload,
   LogEntry,
+  OutputCodec,
   PipelineStage,
   ProgressWebhookPayload,
   UserAccount,
@@ -1159,6 +1160,147 @@ async function startServer() {
         createLog(
           'success',
           `[${job.title} · ${job.fileName}] Salvo diretamente no seu Google Drive${sizeLabel} (0 MB usados no servidor).`,
+          now
+        ),
+      ],
+    };
+
+    jobs[idx] = updated;
+    saveJobs(jobs);
+    broadcastSse(updated.ownerId || 'guest', 'job_updated', updated);
+    return res.json(updated);
+  });
+
+  app.post('/api/jobs/:id/drive-reuse-result', (req: Request, res: Response) => {
+    if (!isValidJobId(req.params.id)) return res.status(400).json({ error: 'ID inválido.' });
+    const idx = jobs.findIndex((j) => j.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Tarefa não encontrada.' });
+    const job = jobs[idx];
+    if (!canAccessJob(req, job)) return res.status(403).json({ error: 'Acesso negado.' });
+
+    const body = (req.body || {}) as {
+      driveFileId?: string;
+      driveFolderId?: string;
+      fileName?: string;
+      fileSizeBytes?: number;
+      sourceDriveFileId?: string;
+      sourceFileName?: string;
+      sourceSizeBytes?: number;
+      detectedTargetFps?: number;
+      codec?: OutputCodec;
+      title?: string;
+    };
+
+    if (!isValidDriveId(body.driveFileId)) {
+      return res.status(400).json({ error: 'ID do vídeo interpolado no Google Drive inválido.' });
+    }
+
+    const driveFolderId =
+      typeof body.driveFolderId === 'string' && body.driveFolderId.trim()
+        ? isValidDriveId(body.driveFolderId)
+          ? body.driveFolderId.trim()
+          : null
+        : job.driveFolderId;
+    if (driveFolderId === null) {
+      return res.status(400).json({ error: 'ID da pasta no Google Drive inválido.' });
+    }
+
+    const sourceDriveFileId =
+      typeof body.sourceDriveFileId === 'string' && body.sourceDriveFileId.trim()
+        ? isValidDriveId(body.sourceDriveFileId)
+          ? body.sourceDriveFileId.trim()
+          : null
+        : job.sourceDriveFileId;
+    if (sourceDriveFileId === null) {
+      return res.status(400).json({ error: 'ID do vídeo original no Google Drive inválido.' });
+    }
+
+    for (const suffix of ['source.mp4', 'result.mp4']) {
+      try {
+        const oldPath = resolveUploadPath(`${job.id}_${suffix}`);
+        if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+
+    stopSimulation(job.id);
+    canceledJobIds.delete(job.id);
+
+    const now = new Date().toISOString();
+    const resultDriveFileId = body.driveFileId.trim();
+    const resultFileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim()
+        : job.resultFileName;
+    const resultSizeBytes =
+      typeof body.fileSizeBytes === 'number' && Number.isFinite(body.fileSizeBytes) && body.fileSizeBytes >= 0
+        ? Math.round(body.fileSizeBytes)
+        : job.resultSizeBytes;
+    const nextFileName =
+      typeof body.sourceFileName === 'string' && body.sourceFileName.trim()
+        ? body.sourceFileName.trim()
+        : job.fileName;
+    const nextFileSizeBytes =
+      typeof body.sourceSizeBytes === 'number' && Number.isFinite(body.sourceSizeBytes) && body.sourceSizeBytes >= 0
+        ? Math.round(body.sourceSizeBytes)
+        : job.fileSizeBytes;
+    const nextTitle =
+      typeof body.title === 'string' && body.title.trim() ? body.title.trim() : job.title;
+
+    const allowedCodecs: OutputCodec[] = ['h264', 'hevc', 'mov', 'prores', 'gif'];
+    const nextCodec =
+      body.codec && allowedCodecs.includes(body.codec) ? body.codec : job.codec;
+
+    const nextTargetFps =
+      typeof body.detectedTargetFps === 'number' &&
+      Number.isFinite(body.detectedTargetFps) &&
+      body.detectedTargetFps >= 1 &&
+      body.detectedTargetFps <= 2000
+        ? Math.round(body.detectedTargetFps * 100) / 100
+        : job.targetFps;
+
+    const nextTotalTargetFrames =
+      nextTargetFps !== job.targetFps
+        ? Math.max(1, Math.round(nextTargetFps * Math.max(0.5, job.durationSec)))
+        : job.totalTargetFrames;
+
+    const displayOutputName = resultFileName || nextFileName;
+
+    const updated: VideoJob = {
+      ...job,
+      title: nextTitle,
+      fileName: nextFileName,
+      fileSizeBytes: nextFileSizeBytes,
+      codec: nextCodec,
+      targetFps: nextTargetFps,
+      totalTargetFrames: nextTotalTargetFrames,
+      storageMode: 'google_drive',
+      driveFolderId,
+      sourceDriveFileId,
+      resultDriveFileId,
+      resultFileName,
+      resultSizeBytes,
+      hasUploadedSource: true,
+      hasUploadedResult: true,
+      sourceUrl: sourceDriveFileId ? undefined : job.sourceUrl,
+      resultUrl: undefined,
+      isDemo: false,
+      queuedForWorker: false,
+      status: 'completed',
+      stage: 'completed',
+      progressPercent: 100,
+      currentFrame: nextTotalTargetFrames,
+      processingFps: 0,
+      etaSeconds: 0,
+      errorMessage: undefined,
+      completedAt: now,
+      updatedAt: now,
+      logs: [
+        ...job.logs.slice(-299),
+        createLog(
+          'warn',
+          `[${nextTitle} · ${displayOutputName}] Vídeo já interpolado encontrado no Google Drive (${nextTargetFps} fps) e carregado diretamente no site sem reprocessar no Colab.`,
           now
         ),
       ],

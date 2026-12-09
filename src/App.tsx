@@ -17,12 +17,14 @@ import type {
   CreateJobPayload,
   GoogleUserInfo,
   LogEntry,
+  OutputCodec,
   VideoJob,
   WorkerStatus,
 } from './types/interpolation';
 import {
   UPLOAD_CHUNK_BYTES,
   calculateTargetSpecs,
+  getDefaultCodecForFileName,
   getStatusLabel,
   isAiStudioUrl,
   normalizePickedVideoFileName,
@@ -38,10 +40,11 @@ import {
 } from './utils/googleAuth';
 import { getRemainingGoogleSessionMs } from './utils/googleAuthHelpers';
 import {
+  type DriveInterpolatedFileMatch,
   GoogleDriveError,
   deleteDriveFile,
   ensureFluxoFrameDriveFolder,
-  findExistingVideoInDrive,
+  findExistingDriveAssetsForVideo,
   uploadVideoToDrive,
 } from './utils/googleDrive';
 import {
@@ -59,7 +62,7 @@ import {
   updateJobInFirestore,
 } from './utils/firestoreHistory';
 import { JobSidebar } from './components/JobSidebar';
-import { SimplePipelineView } from './components/SimplePipelineView';
+import { SimplePipelineView, type UploadSourceOptions } from './components/SimplePipelineView';
 import { ColabConnectModal } from './components/ColabConnectModal';
 import { NewJobModal } from './components/NewJobModal';
 import { LegalPage } from './components/LegalPage';
@@ -158,6 +161,9 @@ export default function App() {
   const [driveDuplicateWarning, setDriveDuplicateWarning] = useState<{
     jobId: string;
     message: string;
+    alternateDriveResult?: DriveInterpolatedFileMatch;
+    alternateSourceDriveId?: string;
+    alternateFolderId?: string;
   } | null>(null);
   const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
   const [draftLogs, setDraftLogs] = useState<LogEntry[]>([]);
@@ -892,13 +898,76 @@ export default function App() {
     [scheduleFirestoreSync]
   );
 
+  const resolveCodecForDriveMatch = useCallback(
+    (match: DriveInterpolatedFileMatch, fallbackCodec: OutputCodec): OutputCodec => {
+      if (match.ext === 'gif') return 'gif';
+      if (match.ext === 'mov') return fallbackCodec === 'prores' ? 'prores' : 'mov';
+      if (match.ext === 'mp4') return fallbackCodec === 'hevc' ? 'hevc' : 'h264';
+      return fallbackCodec;
+    },
+    []
+  );
+
+  const applyExistingInterpolatedDriveResult = useCallback(
+    async (params: {
+      jobId: string;
+      interpolatedMatch: DriveInterpolatedFileMatch;
+      sourceDriveFileId?: string;
+      sourceFileName?: string;
+      sourceSizeBytes?: number;
+      driveFolderId?: string;
+      title?: string;
+      fallbackCodec: OutputCodec;
+    }): Promise<VideoJob> => {
+      const {
+        jobId,
+        interpolatedMatch,
+        sourceDriveFileId,
+        sourceFileName,
+        sourceSizeBytes,
+        driveFolderId,
+        title,
+        fallbackCodec,
+      } = params;
+      const resolvedCodec = resolveCodecForDriveMatch(interpolatedMatch, fallbackCodec);
+      const regRes = await fetch(`/api/jobs/${jobId}/drive-reuse-result`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({
+          driveFileId: interpolatedMatch.id,
+          driveFolderId: interpolatedMatch.folderId ?? driveFolderId,
+          fileName: interpolatedMatch.name,
+          fileSizeBytes: interpolatedMatch.sizeBytes > 0 ? interpolatedMatch.sizeBytes : undefined,
+          ...(sourceDriveFileId ? { sourceDriveFileId } : {}),
+          ...(sourceFileName ? { sourceFileName } : {}),
+          ...(typeof sourceSizeBytes === 'number' && sourceSizeBytes >= 0 ? { sourceSizeBytes } : {}),
+          ...(interpolatedMatch.parsedFps > 0 ? { detectedTargetFps: interpolatedMatch.parsedFps } : {}),
+          codec: resolvedCodec,
+          ...(title ? { title } : {}),
+        }),
+      });
+      if (!regRes.ok) {
+        const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(
+          errBody.error || 'Não foi possível carregar o vídeo interpolado do Google Drive para o site.'
+        );
+      }
+      const updated = (await regRes.json()) as VideoJob;
+      applyUpdatedJobState(updated);
+      return updated;
+    },
+    [authHeaders, applyUpdatedJobState, resolveCodecForDriveMatch]
+  );
+
   const handleUploadSource = async (
     jobId: string,
     file: File,
-    onProgress: (pct: number) => void
+    onProgress: (pct: number) => void,
+    options?: UploadSourceOptions
   ): Promise<{
     job: VideoJob | null;
     reusedFromDrive: boolean;
+    reusedInterpolatedFromDrive?: boolean;
     existingDriveFileName?: string;
   }> => {
     if (!googleUserRef.current) {
@@ -910,28 +979,64 @@ export default function App() {
       );
     }
     const uploadFileName = normalizePickedVideoFileName(file.name, file.type);
+    const jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
+    const effectiveTargetFps = options?.targetFps ?? jobSnapshot?.targetFps ?? 60;
+    const effectiveCodec = options?.codec ?? jobSnapshot?.codec ?? getDefaultCodecForFileName(uploadFileName);
+    const effectiveMultiplier = options?.multiplier ?? jobSnapshot?.multiplier ?? 2;
+    const sourceFpsKnown = options?.sourceFpsKnown ?? true;
+
     setDriveDuplicateWarning((prev) => (prev?.jobId === jobId ? null : prev));
     await ensureJobHydratedOnServer(jobId);
 
     if (googleAccessToken) {
       try {
         const folderId = await ensureFluxoFrameDriveFolder(googleAccessToken);
-        const existingMatch = await findExistingVideoInDrive(
-          googleAccessToken,
-          uploadFileName,
-          folderId
-        );
+        const assets = await findExistingDriveAssetsForVideo(googleAccessToken, {
+          fileName: uploadFileName,
+          targetFps: effectiveTargetFps,
+          codec: effectiveCodec,
+          multiplier: effectiveMultiplier,
+          sourceFpsKnown,
+          folderId,
+        });
 
-        if (existingMatch) {
+        if (assets.interpolatedMatch) {
+          onProgress(100);
+          const updated = await applyExistingInterpolatedDriveResult({
+            jobId,
+            interpolatedMatch: assets.interpolatedMatch,
+            sourceDriveFileId: assets.sourceMatch?.id,
+            sourceFileName: assets.sourceMatch?.name ?? uploadFileName,
+            sourceSizeBytes:
+              assets.sourceMatch && assets.sourceMatch.sizeBytes > 0 ? assets.sourceMatch.sizeBytes : file.size,
+            driveFolderId: assets.interpolatedMatch.folderId ?? assets.sourceMatch?.folderId ?? folderId,
+            title: options?.title,
+            fallbackCodec: effectiveCodec,
+          });
+          void captureAndCacheFirstFrameFromFile(jobId, file);
+          setDriveDuplicateWarning({
+            jobId: updated.id,
+            message: `Aviso: o vídeo já interpolado "${assets.interpolatedMatch.name}" (${assets.interpolatedMatch.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto no site, sem precisar interpolar novamente.`,
+          });
+          return {
+            job: updated,
+            reusedFromDrive: true,
+            reusedInterpolatedFromDrive: true,
+            existingDriveFileName: assets.interpolatedMatch.name,
+          };
+        }
+
+        if (assets.sourceMatch) {
           onProgress(100);
           const regRes = await fetch(`/api/jobs/${jobId}/drive-source`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...authHeaders() },
             body: JSON.stringify({
-              driveFileId: existingMatch.id,
-              driveFolderId: existingMatch.folderId ?? folderId,
-              fileName: existingMatch.name,
-              fileSizeBytes: existingMatch.sizeBytes > 0 ? existingMatch.sizeBytes : file.size,
+              driveFileId: assets.sourceMatch.id,
+              driveFolderId: assets.sourceMatch.folderId ?? folderId,
+              fileName: assets.sourceMatch.name,
+              fileSizeBytes:
+                assets.sourceMatch.sizeBytes > 0 ? assets.sourceMatch.sizeBytes : file.size,
               reusedExistingDrive: true,
             }),
           });
@@ -944,14 +1049,24 @@ export default function App() {
           const updated = (await regRes.json()) as VideoJob;
           applyUpdatedJobState(updated);
           void captureAndCacheFirstFrameFromFile(jobId, file);
+          const alternate = assets.alternateInterpolatedMatch ?? undefined;
           setDriveDuplicateWarning({
             jobId: updated.id,
-            message: `Aviso: já existe um vídeo com o nome "${existingMatch.name}" no seu Google Drive. O FluxoFrame pegou o vídeo do Drive e carregou na tarefa automaticamente.`,
+            message: alternate
+              ? `Aviso: o vídeo "${assets.sourceMatch.name}" já existe no Drive e encontramos a versão interpolada "${alternate.name}" (${alternate.parsedFps} fps). Você pode carregá-la direto no site ou interpolar em ${effectiveTargetFps} fps.`
+              : `Aviso: já existe um vídeo com o nome "${assets.sourceMatch.name}" no seu Google Drive. O FluxoFrame pegou o vídeo do Drive e carregou na tarefa automaticamente.`,
+            ...(alternate
+              ? {
+                  alternateDriveResult: alternate,
+                  alternateSourceDriveId: assets.sourceMatch.id,
+                  alternateFolderId: assets.sourceMatch.folderId ?? folderId,
+                }
+              : {}),
           });
           return {
             job: updated,
             reusedFromDrive: true,
-            existingDriveFileName: existingMatch.name,
+            existingDriveFileName: assets.sourceMatch.name,
           };
         }
 
@@ -980,6 +1095,15 @@ export default function App() {
         const updated = (await regRes.json()) as VideoJob;
         applyUpdatedJobState(updated);
         void captureAndCacheFirstFrameFromFile(jobId, file);
+        if (assets.alternateInterpolatedMatch) {
+          setDriveDuplicateWarning({
+            jobId: updated.id,
+            message: `Aviso: encontramos uma versão já interpolada "${assets.alternateInterpolatedMatch.name}" (${assets.alternateInterpolatedMatch.parsedFps} fps) no seu Google Drive. Você pode carregá-la direto no site ou interpolar este arquivo em ${effectiveTargetFps} fps.`,
+            alternateDriveResult: assets.alternateInterpolatedMatch,
+            alternateSourceDriveId: fileId,
+            alternateFolderId: folderId,
+          });
+        }
         return { job: updated, reusedFromDrive: false };
       } catch (err) {
         if (err instanceof GoogleDriveError && err.status === 401) {
@@ -1096,7 +1220,8 @@ export default function App() {
   const handleCreateAndUpload = async (
     payload: CreateJobPayload,
     file: File,
-    onProgress: (pct: number) => void
+    onProgress: (pct: number) => void,
+    options?: UploadSourceOptions
   ) => {
     const uid = googleUserRef.current?.uid;
     if (!uid) {
@@ -1130,7 +1255,7 @@ export default function App() {
     setDraftLogs([]);
 
     try {
-      const outcome = await handleUploadSource(created.id, file, onProgress);
+      const outcome = await handleUploadSource(created.id, file, onProgress, options);
       uploadingJobIdsRef.current.delete(created.id);
       return outcome;
     } catch (err) {
@@ -1477,6 +1602,46 @@ export default function App() {
         throw new Error('Entre com sua conta Google antes de iniciar a interpolação.');
       }
       await ensureJobHydratedOnServer(jobId);
+
+      const jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
+      if (googleAccessToken && jobSnapshot && !jobSnapshot.hasUploadedResult) {
+        try {
+          const folderId =
+            jobSnapshot.driveFolderId || (await ensureFluxoFrameDriveFolder(googleAccessToken));
+          const assets = await findExistingDriveAssetsForVideo(googleAccessToken, {
+            fileName: jobSnapshot.fileName,
+            targetFps: jobSnapshot.targetFps,
+            codec: jobSnapshot.codec,
+            multiplier: jobSnapshot.multiplier,
+            sourceFpsKnown: true,
+            folderId,
+          });
+          if (assets.interpolatedMatch) {
+            const updated = await applyExistingInterpolatedDriveResult({
+              jobId,
+              interpolatedMatch: assets.interpolatedMatch,
+              sourceDriveFileId: jobSnapshot.sourceDriveFileId ?? assets.sourceMatch?.id,
+              sourceFileName: jobSnapshot.fileName,
+              sourceSizeBytes: jobSnapshot.fileSizeBytes,
+              driveFolderId:
+                assets.interpolatedMatch.folderId ?? jobSnapshot.driveFolderId ?? folderId,
+              fallbackCodec: jobSnapshot.codec,
+            });
+            setDriveDuplicateWarning({
+              jobId: updated.id,
+              message: `Aviso: o vídeo já interpolado "${assets.interpolatedMatch.name}" (${assets.interpolatedMatch.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto no site, sem precisar interpolar novamente.`,
+            });
+            return;
+          }
+        } catch (driveCheckErr) {
+          if (driveCheckErr instanceof GoogleDriveError && driveCheckErr.status === 401) {
+            void handleGoogleDisconnectRef.current?.();
+            throw driveCheckErr;
+          }
+          // Non-fatal pre-check error; fall through to Colab run
+        }
+      }
+
       if (googleAccessToken && !workerStatus.connected) {
         const customPublicUrl = extraColabUrls.find((u) => !isAiStudioUrl(u));
         const res = await fetch('/api/colab/run', {
@@ -1534,6 +1699,7 @@ export default function App() {
   };
 
   const handleReset = async (jobId: string) => {
+    setDriveDuplicateWarning((prev) => (prev?.jobId === jobId ? null : prev));
     await ensureJobHydratedOnServer(jobId);
     const res = await fetch(`/api/jobs/${jobId}/reset`, {
       method: 'POST',
@@ -1780,6 +1946,35 @@ export default function App() {
                     driveDuplicateWarning?.jobId === displayedJob.id
                       ? driveDuplicateWarning.message
                       : null
+                  }
+                  externalDriveDuplicateActionLabel={
+                    driveDuplicateWarning?.jobId === displayedJob.id &&
+                    driveDuplicateWarning.alternateDriveResult
+                      ? `Carregar vídeo interpolado (${driveDuplicateWarning.alternateDriveResult.parsedFps} fps)`
+                      : null
+                  }
+                  onExecuteExternalDriveDuplicateAction={
+                    driveDuplicateWarning?.jobId === displayedJob.id &&
+                    driveDuplicateWarning.alternateDriveResult
+                      ? async () => {
+                          const warningSnapshot = driveDuplicateWarning;
+                          const alt = warningSnapshot?.alternateDriveResult;
+                          if (!warningSnapshot || !alt) return;
+                          await applyExistingInterpolatedDriveResult({
+                            jobId: displayedJob.id,
+                            interpolatedMatch: alt,
+                            sourceDriveFileId:
+                              displayedJob.sourceDriveFileId ?? warningSnapshot.alternateSourceDriveId,
+                            driveFolderId:
+                              alt.folderId ?? displayedJob.driveFolderId ?? warningSnapshot.alternateFolderId,
+                            fallbackCodec: displayedJob.codec,
+                          });
+                          setDriveDuplicateWarning({
+                            jobId: displayedJob.id,
+                            message: `Aviso: o vídeo já interpolado "${alt.name}" (${alt.parsedFps} fps) foi carregado direto do seu Google Drive para a saída do site.`,
+                          });
+                        }
+                      : undefined
                   }
                   onDismissExternalDriveDuplicateNotice={() => setDriveDuplicateWarning(null)}
                   onGoogleConnect={handleGoogleConnectStable}

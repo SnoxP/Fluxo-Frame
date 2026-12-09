@@ -35,6 +35,7 @@ import {
   buildOutputFileNameWithFps,
   evaluateComparePlaybackSync,
   getQualityAssuranceRecommendation,
+  inferVideoMimeType,
   isGifFileName,
   isInterpolationInProgress,
 } from '../utils/interpolation';
@@ -910,6 +911,12 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     return `${sourceUrl}?${authQuery}&v=${srcVer}`;
   }, [sourceUrl, authQuery, fileName, fileSizeBytes]);
 
+  const resultMimeFallback = useMemo(
+    () => inferVideoMimeType(resultFileName || buildOutputFileNameWithFps(fileName, 60, codec)),
+    [resultFileName, fileName, codec]
+  );
+  const sourceMimeFallback = useMemo(() => inferVideoMimeType(fileName), [fileName]);
+
   // Fetch output video from Google Drive independently so opening a completed video never blocks on or doubles with source video
   useEffect(() => {
     let active = true;
@@ -932,7 +939,11 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
     (async () => {
       try {
-        const resUrl = await fetchDriveFileBlobUrl(effectiveResultDriveFileId, googleAccessToken);
+        const resUrl = await fetchDriveFileBlobUrl(
+          effectiveResultDriveFileId,
+          googleAccessToken,
+          resultMimeFallback
+        );
         if (!active) {
           URL.revokeObjectURL(resUrl);
           return;
@@ -964,6 +975,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     effectiveResultDriveFileId,
     effectiveHasUploadedResult,
     securedResultUrl,
+    resultMimeFallback,
     driveReloadTick,
     jobId,
     onReportError,
@@ -992,7 +1004,11 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
     (async () => {
       try {
-        const srcUrl = await fetchDriveFileBlobUrl(sourceDriveFileId, googleAccessToken);
+        const srcUrl = await fetchDriveFileBlobUrl(
+          sourceDriveFileId,
+          googleAccessToken,
+          sourceMimeFallback
+        );
         if (!active) {
           URL.revokeObjectURL(srcUrl);
           return;
@@ -1022,6 +1038,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     shouldFetchDriveSource,
     googleAccessToken,
     sourceDriveFileId,
+    sourceMimeFallback,
     driveReloadTick,
     jobId,
     onReportError,
