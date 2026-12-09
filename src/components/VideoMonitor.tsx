@@ -25,10 +25,11 @@ import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
   captureAndCacheFirstFrameFromVideoUrl,
   captureFirstFrameFromVideoElement,
-  extractFirstFrameFromUrl,
   getCachedJobThumbnailBlob,
+  getSettledThumbnailStatus,
   isImageBlobNearBlack,
   saveJobThumbnailBlob,
+  shouldAttemptPlayerThumbCapture,
 } from '../utils/videoThumbnails';
 import {
   buildOutputFileNameWithFps,
@@ -98,18 +99,13 @@ interface SingleMediaPlayerProps {
   fpsTone?: 'source' | 'result';
 }
 
-type VideoWithFrameCallback = HTMLVideoElement & {
-  requestVideoFrameCallback?: (callback: () => void) => number;
-  cancelVideoFrameCallback?: (handle: number) => void;
-};
-
 async function captureAndCacheNonBlackVideoFrame(
   jobId: string,
   video: HTMLVideoElement,
-  mediaUrl: string,
-  allowOffscreenFallback: boolean
+  allowNearBlackFallback: boolean
 ): Promise<'cached' | 'captured' | 'pending'> {
   if (!jobId || jobId === '__draft__') return 'cached';
+  if (getSettledThumbnailStatus(jobId) === 'non_black') return 'cached';
 
   const existing = await getCachedJobThumbnailBlob(jobId);
   if (existing) {
@@ -117,19 +113,24 @@ async function captureAndCacheNonBlackVideoFrame(
     if (!black) return 'cached';
   }
 
-  if (video.readyState >= 1 && video.videoWidth > 0 && video.videoHeight > 0) {
-    const blob = await captureFirstFrameFromVideoElement(video);
-    if (blob) {
-      await saveJobThumbnailBlob(jobId, blob);
-      return 'captured';
-    }
+  if (!video.paused && !video.ended) {
+    return 'pending';
   }
 
-  if (allowOffscreenFallback && mediaUrl) {
-    const extracted = await extractFirstFrameFromUrl(mediaUrl, false);
-    if (extracted) {
-      await saveJobThumbnailBlob(jobId, extracted);
+  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+    const nonBlackBlob = await captureFirstFrameFromVideoElement(video);
+    if (nonBlackBlob) {
+      await saveJobThumbnailBlob(jobId, nonBlackBlob, true);
       return 'captured';
+    }
+    if (!existing && allowNearBlackFallback) {
+      const fallbackBlob = await captureFirstFrameFromVideoElement(video, {
+        allowNearBlack: true,
+      });
+      if (fallbackBlob) {
+        await saveJobThumbnailBlob(jobId, fallbackBlob, false);
+        return 'pending';
+      }
     }
   }
 
@@ -147,14 +148,18 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const videoRef = useRef<HTMLVideoElement>(null);
   const capturedKeyRef = useRef<string | null>(null);
   const capturingRef = useRef(false);
-  const offscreenTriedKeyRef = useRef<string | null>(null);
-  const lastTimeCheckMsRef = useRef(0);
+  const rafTimerRef = useRef<number | null>(null);
 
   const captureKey = `${jobId}:${mediaUrl}`;
 
   useEffect(() => {
     capturingRef.current = false;
-    lastTimeCheckMsRef.current = 0;
+    return () => {
+      if (rafTimerRef.current !== null) {
+        cancelAnimationFrame(rafTimerRef.current);
+        rafTimerRef.current = null;
+      }
+    };
   }, [captureKey]);
 
   useEffect(() => {
@@ -173,79 +178,63 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
     };
   }, [isGif, mediaUrl]);
 
-  const attemptCaptureFromVideo = useCallback(
-    (allowOffscreen: boolean) => {
+  const attemptPausedFrameCapture = useCallback(
+    (allowNearBlackFallback: boolean) => {
+      const video = videoRef.current;
       if (
-        !jobId ||
-        jobId === '__draft__' ||
-        capturedKeyRef.current === captureKey ||
-        capturingRef.current
+        !video ||
+        !shouldAttemptPlayerThumbCapture({
+          jobId,
+          captureKey,
+          capturedKey: capturedKeyRef.current,
+          capturing: capturingRef.current,
+          readyState: video.readyState,
+          videoWidth: video.videoWidth,
+          videoHeight: video.videoHeight,
+          isPlaying: !video.paused && !video.ended,
+          settledStatus: getSettledThumbnailStatus(jobId),
+        })
       ) {
         return;
       }
-      const video = videoRef.current;
-      if (!video || video.readyState < 1 || video.videoWidth <= 0 || video.videoHeight <= 0) {
-        return;
+
+      if (rafTimerRef.current !== null) {
+        cancelAnimationFrame(rafTimerRef.current);
       }
 
-      const canOffscreen =
-        allowOffscreen && offscreenTriedKeyRef.current !== captureKey;
-      if (canOffscreen) {
-        offscreenTriedKeyRef.current = captureKey;
-      }
-
-      capturingRef.current = true;
-      void (async () => {
-        try {
-          if (!video.isConnected || videoRef.current !== video) return;
-          const status = await captureAndCacheNonBlackVideoFrame(
-            jobId,
-            video,
-            mediaUrl,
-            canOffscreen
-          );
-          if (status === 'cached' || status === 'captured') {
-            capturedKeyRef.current = captureKey;
+      // Wait two composited animation frames while paused so frame 0 texture is painted once
+      rafTimerRef.current = requestAnimationFrame(() => {
+        rafTimerRef.current = requestAnimationFrame(() => {
+          rafTimerRef.current = null;
+          const curVideo = videoRef.current;
+          if (
+            !curVideo ||
+            !curVideo.isConnected ||
+            capturingRef.current ||
+            (!curVideo.paused && !curVideo.ended)
+          ) {
+            return;
           }
-        } finally {
-          capturingRef.current = false;
-        }
-      })();
-    },
-    [jobId, mediaUrl, captureKey]
-  );
-
-  useEffect(() => {
-    if (isGif || !jobId || jobId === '__draft__') return;
-    const video = videoRef.current as VideoWithFrameCallback | null;
-    if (!video || typeof video.requestVideoFrameCallback !== 'function') return;
-
-    let cancelled = false;
-    let handle = 0;
-
-    const armFrameCallback = () => {
-      if (cancelled || capturedKeyRef.current === captureKey) return;
-      handle = video.requestVideoFrameCallback(() => {
-        if (cancelled) return;
-        attemptCaptureFromVideo(false);
-        if (capturedKeyRef.current !== captureKey) {
-          armFrameCallback();
-        }
+          capturingRef.current = true;
+          void (async () => {
+            try {
+              const status = await captureAndCacheNonBlackVideoFrame(
+                jobId,
+                curVideo,
+                allowNearBlackFallback
+              );
+              if (status === 'cached' || status === 'captured') {
+                capturedKeyRef.current = captureKey;
+              }
+            } finally {
+              capturingRef.current = false;
+            }
+          })();
+        });
       });
-    };
-
-    armFrameCallback();
-    return () => {
-      cancelled = true;
-      if (handle && typeof video.cancelVideoFrameCallback === 'function') {
-        try {
-          video.cancelVideoFrameCallback(handle);
-        } catch {
-          // Ignore cancel errors if element unmounted
-        }
-      }
-    };
-  }, [isGif, jobId, mediaUrl, captureKey, attemptCaptureFromVideo]);
+    },
+    [jobId, captureKey]
+  );
 
   const handleCaptureGifFirstFrame = useCallback(() => {
     if (!jobId || jobId === '__draft__' || capturedKeyRef.current === captureKey) return;
@@ -278,23 +267,16 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   return (
     <div className="relative bg-black">
       <video
+        key={captureKey}
         ref={videoRef}
         src={mediaUrl}
         controls
         playsInline
         preload="auto"
         disablePictureInPicture
-        onLoadedData={() => attemptCaptureFromVideo(false)}
-        onCanPlay={() => attemptCaptureFromVideo(true)}
-        onPlaying={() => attemptCaptureFromVideo(false)}
-        onSeeked={() => attemptCaptureFromVideo(false)}
-        onTimeUpdate={() => {
-          if (capturedKeyRef.current === captureKey) return;
-          const now = performance.now();
-          if (now - lastTimeCheckMsRef.current < 600) return;
-          lastTimeCheckMsRef.current = now;
-          attemptCaptureFromVideo(false);
-        }}
+        onLoadedData={() => attemptPausedFrameCapture(true)}
+        onSeeked={() => attemptPausedFrameCapture(false)}
+        onPause={() => attemptPausedFrameCapture(false)}
         className="aspect-video w-full bg-black object-contain"
       />
       {fpsLabel && (
@@ -608,31 +590,35 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     const captureKey = `${jobId}:${effectiveResultUrl}`;
     if (
       !v2 ||
-      !jobId ||
-      jobId === '__draft__' ||
-      compareThumbCapturedKeyRef.current === captureKey ||
-      compareThumbCapturingRef.current
+      !shouldAttemptPlayerThumbCapture({
+        jobId,
+        captureKey,
+        capturedKey: compareThumbCapturedKeyRef.current,
+        capturing: compareThumbCapturingRef.current,
+        readyState: v2.readyState,
+        videoWidth: v2.videoWidth,
+        videoHeight: v2.videoHeight,
+        isPlaying: playingRef.current || (!v2.paused && !v2.ended),
+        settledStatus: getSettledThumbnailStatus(jobId),
+      })
     ) {
       return;
     }
-    if (v2.readyState < 2 || v2.videoWidth <= 0) return;
     compareThumbCapturingRef.current = true;
     requestAnimationFrame(() => {
-      void (async () => {
-        try {
-          const status = await captureAndCacheNonBlackVideoFrame(
-            jobId,
-            v2,
-            effectiveResultUrl,
-            false
-          );
-          if (status === 'cached' || status === 'captured') {
-            compareThumbCapturedKeyRef.current = captureKey;
+      requestAnimationFrame(() => {
+        void (async () => {
+          try {
+            if (!v2.isConnected || !v2.paused) return;
+            const status = await captureAndCacheNonBlackVideoFrame(jobId, v2, false);
+            if (status === 'cached' || status === 'captured') {
+              compareThumbCapturedKeyRef.current = captureKey;
+            }
+          } finally {
+            compareThumbCapturingRef.current = false;
           }
-        } finally {
-          compareThumbCapturingRef.current = false;
-        }
-      })();
+        })();
+      });
     });
   }, [jobId, effectiveResultUrl]);
 
@@ -643,7 +629,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     if (Number.isFinite(v2.duration) && v2.duration > 0) {
       setCompareDuration(v2.duration);
     }
-    if (v2.readyState >= 2) {
+    if (v2.readyState >= 2 && v2.paused && !playingRef.current) {
       tryCaptureCompareThumb();
     }
     if (v1.readyState >= 2 && v2.readyState >= 2) {
@@ -669,13 +655,12 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
 
   const handleVideoPlaying = useCallback(() => {
     clearWaitingTimer();
-    tryCaptureCompareThumb();
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (v1 && v2 && v1.readyState >= 2 && v2.readyState >= 2) {
       setIsBuffering(false);
     }
-  }, [clearWaitingTimer, tryCaptureCompareThumb]);
+  }, [clearWaitingTimer]);
 
   const handleMasterEnded = useCallback(() => {
     const v1 = origVideoRef.current;

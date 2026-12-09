@@ -850,4 +850,69 @@ test('Colab snippets cleanly separate Step 2/3/4 progress, enable Direct Stream 
   }
 });
 
+test('Colab snippets patch Practical-RIFE frame-skip/FP16 bugs, sanitize zips, enforce target FPS, and verify output FPS', () => {
+  const singlePy = buildColabSnippet(sampleJob, 'https://fluxo-frame.onrender.com');
+  const workerPy = buildColabWorkerSnippet('https://fluxo-frame.onrender.com', 'w_tok_rife');
+
+  for (const py of [singlePy, workerPy]) {
+    assert.match(py, /FLUXO_TARGET_FPS/);
+    assert.match(py, /FLUXO_SCENE_CUT_SSIM/);
+    assert.match(py, /f"--fps=\{max\(1, int\(round\(target_fps_calc\)\)\)\}"/);
+    assert.match(py, /"__MACOSX\/"/);
+    assert.match(py, /fname\.startswith\("\._"\)/);
+    assert.match(py, /"-avoid_negative_ts", "make_zero"/);
+    assert.match(py, /count_video_frames\(parts\[0\]\) < 4/);
+    assert.match(py, /"-vf", f"fps=\{target_fps_str\}"/);
+    assert.doesNotMatch(py, /shutil\.copy\(part_path, part_out\)/);
+    assert.match(py, /\(m\["avg_fps"\] or 0\.0\) >= target_fps_calc \* 0\.90/);
+    assert.match(py, /min_expected_fps = max\(1\.0, target_fps_calc \* 0\.85\)/);
+    assert.match(py, /"-vsync", "cfr", "-r", fps_arg/);
+  }
+
+  const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+  if (pyCheck.status !== 0) return;
+
+  const sampleRifeSrc = [
+    'if ssim > 0.996:',
+    '    break',
+    'ssim = ssim_matlab(I0_small[:, :3], I1_small[:, :3])',
+    'if ssim < 0.2:',
+    '    pass',
+    'if args.png == False and fpsNotAssigned == True and not args.video is None:',
+    '    transferAudio()',
+  ].join('\n');
+
+  const pyVerifyScript = [
+    'import ast, json, os, re, sys',
+    'data = json.load(sys.stdin)',
+    'for key in ("single", "worker"):',
+    '    src = data[key]',
+    '    tree = ast.parse(src)',
+    '    pr_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_rate")',
+    '    pr_ns = {}',
+    '    exec(compile(ast.Module(body=[pr_fn], type_ignores=[]), "<pr>", "exec"), pr_ns)',
+    '    assert pr_ns["parse_rate"]("480/1") == 480.0',
+    '    assert pr_ns["parse_rate"]("960") == 960.0',
+    '    m = re.search(r\'runner_code = """(.*?)"""\', src, re.S)',
+    '    assert m, f"runner_code missing in {key}"',
+    '    rtree = ast.parse(m.group(1))',
+    '    patch_fn = next(n for n in rtree.body if isinstance(n, ast.FunctionDef) and n.name == "_patch_rife_source")',
+    '    p_ns = {"re": re, "os": os}',
+    '    exec(compile(ast.Module(body=[patch_fn], type_ignores=[]), "<patch>", "exec"), p_ns)',
+    '    patched = p_ns["_patch_rife_source"](data["sample"])',
+    '    ast.parse(patched)',
+    '    assert "if ssim > 0.996:" not in patched',
+    '    assert "if False:" in patched',
+    '    assert "float(ssim_matlab((I0_small[:, :3]).float(), (I1_small[:, :3]).float()))" in patched',
+    '    assert "FLUXO_SCENE_CUT_SSIM" in patched',
+    '    assert "if False and args.png == False" in patched',
+  ].join('\n');
+
+  const res = spawnSync('python3', ['-c', pyVerifyScript], {
+    input: JSON.stringify({ single: singlePy, worker: workerPy, sample: sampleRifeSrc }),
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout || 'python3 patch verification failed');
+});
+
 

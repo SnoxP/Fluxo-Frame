@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   analyzeFrameRgba,
+  clearSettledThumbnailStatus,
   computeThumbnailDimensions,
   getHistoryGridConfig,
+  getSettledThumbnailStatus,
   normalizeHistoryGridMode,
   pickDriveThumbnailCandidates,
+  shouldAttemptPlayerThumbCapture,
 } from './videoThumbnails';
 
 test('computeThumbnailDimensions preserves aspect ratio with even pixel dimensions', () => {
@@ -71,3 +74,30 @@ test('pickDriveThumbnailCandidates orders result first and deduplicates identica
   assert.deepEqual(pickDriveThumbnailCandidates(undefined, 'src1'), ['src1']);
   assert.deepEqual(pickDriveThumbnailCandidates('', undefined), []);
 });
+
+test('shouldAttemptPlayerThumbCapture skips capture during active playback or settled thumbnails', () => {
+  const base = {
+    jobId: 'job_123',
+    captureKey: 'job_123:interpolated:/api/jobs/job_123/result',
+    capturedKey: null,
+    capturing: false,
+    readyState: 2,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    isPlaying: false,
+  };
+
+  assert.equal(shouldAttemptPlayerThumbCapture(base), true);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, settledStatus: 'near_black' }), true);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, isPlaying: true }), false);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, capturing: true }), false);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, capturedKey: base.captureKey }), false);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, settledStatus: 'non_black' }), false);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, readyState: 1 }), false);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, videoWidth: 0 }), false);
+  assert.equal(shouldAttemptPlayerThumbCapture({ ...base, jobId: '__draft__' }), false);
+
+  clearSettledThumbnailStatus('job_123');
+  assert.equal(getSettledThumbnailStatus('job_123'), undefined);
+});
+

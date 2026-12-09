@@ -908,7 +908,7 @@ async function startServer() {
         currentFrame: job.totalTargetFrames,
         processingFps: 0,
         etaSeconds: 0,
-        completedAt: job.completedAt || now,
+        completedAt: now,
         updatedAt: now,
         logs: [
           ...job.logs.slice(-299),
@@ -972,7 +972,7 @@ async function startServer() {
         currentFrame: job.totalTargetFrames,
         processingFps: 0,
         etaSeconds: 0,
-        completedAt: job.completedAt || now,
+        completedAt: now,
         updatedAt: now,
         logs: [
           ...job.logs.slice(-299),
@@ -1148,7 +1148,7 @@ async function startServer() {
       currentFrame: job.totalTargetFrames,
       processingFps: 0,
       etaSeconds: 0,
-      completedAt: job.completedAt || now,
+      completedAt: now,
       updatedAt: now,
       logs: [
         ...job.logs.slice(-299),
@@ -2239,9 +2239,20 @@ async function startServer() {
 
     stopSimulation(job.id);
     canceledJobIds.delete(job.id);
+    try {
+      const oldResultPath = resolveUploadPath(`${job.id}_result.mp4`);
+      if (fs.existsSync(oldResultPath)) fs.unlinkSync(oldResultPath);
+    } catch {
+      // Ignore stale result cleanup errors
+    }
     const now = new Date().toISOString();
     const updated: VideoJob = {
       ...job,
+      hasUploadedResult: false,
+      resultUrl: undefined,
+      resultDriveFileId: undefined,
+      resultFileName: undefined,
+      resultSizeBytes: undefined,
       queuedForWorker: false,
       status: 'running',
       stage: 'connecting_gpu',
@@ -2250,6 +2261,7 @@ async function startServer() {
       processingFps: 0,
       etaSeconds: null,
       errorMessage: undefined,
+      completedAt: undefined,
       updatedAt: now,
       logs: [
         ...job.logs.slice(-299),
@@ -2753,9 +2765,20 @@ async function startServer() {
     }
     stopSimulation(job.id);
     canceledJobIds.delete(job.id);
+    try {
+      const oldResultPath = resolveUploadPath(`${job.id}_result.mp4`);
+      if (fs.existsSync(oldResultPath)) fs.unlinkSync(oldResultPath);
+    } catch {
+      // Ignore stale result cleanup errors
+    }
     const now = new Date().toISOString();
     const updated: VideoJob = {
       ...job,
+      hasUploadedResult: false,
+      resultUrl: undefined,
+      resultDriveFileId: undefined,
+      resultFileName: undefined,
+      resultSizeBytes: undefined,
       queuedForWorker: true,
       status: 'waiting_colab',
       stage: 'idle',
@@ -2764,6 +2787,7 @@ async function startServer() {
       processingFps: 0,
       etaSeconds: null,
       errorMessage: undefined,
+      completedAt: undefined,
       updatedAt: now,
       logs: [
         ...job.logs.slice(-299),

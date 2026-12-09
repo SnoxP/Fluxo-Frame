@@ -137,6 +137,40 @@ const THUMB_DB_VERSION = 2;
 const THUMB_STORE_NAME = 'thumbnails';
 const THUMB_UPDATED_EVENT = 'fluxoframe:thumbnail-updated';
 
+type SettledThumbStatus = 'non_black' | 'near_black';
+const settledThumbStatusCache = new Map<string, SettledThumbStatus>();
+
+export function getSettledThumbnailStatus(jobId: string): SettledThumbStatus | undefined {
+  return settledThumbStatusCache.get(jobId);
+}
+
+export function clearSettledThumbnailStatus(jobId?: string): void {
+  if (jobId) {
+    settledThumbStatusCache.delete(jobId);
+  } else {
+    settledThumbStatusCache.clear();
+  }
+}
+
+export function shouldAttemptPlayerThumbCapture(params: {
+  jobId: string;
+  captureKey: string;
+  capturedKey: string | null;
+  capturing: boolean;
+  readyState: number;
+  videoWidth: number;
+  videoHeight: number;
+  isPlaying: boolean;
+  settledStatus?: SettledThumbStatus;
+}): boolean {
+  if (!params.jobId || params.jobId === '__draft__') return false;
+  if (params.capturedKey === params.captureKey) return false;
+  if (params.capturing || params.isPlaying) return false;
+  if (params.settledStatus === 'non_black') return false;
+  if (params.readyState < 2 || params.videoWidth <= 0 || params.videoHeight <= 0) return false;
+  return true;
+}
+
 let thumbDbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openThumbDb(): Promise<IDBDatabase | null> {
@@ -181,8 +215,9 @@ export async function getCachedJobThumbnailBlob(jobId: string): Promise<Blob | n
   });
 }
 
-export async function saveJobThumbnailBlob(jobId: string, blob: Blob): Promise<void> {
+export async function saveJobThumbnailBlob(jobId: string, blob: Blob, knownNonBlack = true): Promise<void> {
   if (!jobId || !(blob instanceof Blob) || blob.size <= 0) return;
+  settledThumbStatusCache.set(jobId, knownNonBlack ? 'non_black' : 'near_black');
   const db = await openThumbDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
@@ -202,6 +237,7 @@ export async function saveJobThumbnailBlob(jobId: string, blob: Blob): Promise<v
 
 export async function deleteCachedJobThumbnail(jobId: string): Promise<void> {
   if (!jobId) return;
+  settledThumbStatusCache.delete(jobId);
   const db = await openThumbDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
@@ -369,7 +405,7 @@ export async function extractFirstFrameFromUrl(
 
   return new Promise((resolve) => {
     const video = document.createElement('video');
-    video.preload = 'auto';
+    video.preload = 'metadata';
     video.muted = true;
     video.playsInline = true;
     if (!url.startsWith('blob:') && !url.startsWith('data:')) {
@@ -383,6 +419,7 @@ export async function extractFirstFrameFromUrl(
       clearTimeout(timer);
       video.oncanplay = null;
       video.onloadeddata = null;
+      video.onloadedmetadata = null;
       video.onseeked = null;
       video.onerror = null;
       video.removeAttribute('src');
@@ -418,6 +455,7 @@ export async function extractFirstFrameFromUrl(
         seekAttempt++;
         const targetSec = Math.min(video.duration * 0.7, Math.max(0.05, candidateSec));
         if (Math.abs(targetSec - video.currentTime) > 0.02) {
+          video.preload = 'auto';
           video.onseeked = () => {
             requestAnimationFrame(() => void grab());
           };
@@ -441,6 +479,11 @@ export async function extractFirstFrameFromUrl(
       requestAnimationFrame(() => void grab());
     };
 
+    video.onloadedmetadata = () => {
+      if (!settled && video.readyState < 2) {
+        video.preload = 'auto';
+      }
+    };
     video.oncanplay = onFrameReady;
     video.onloadeddata = () => {
       setTimeout(() => {
@@ -463,7 +506,7 @@ export async function captureAndCacheFirstFrameFromFile(
   try {
     const blob = await extractFirstFrameFromUrl(objUrl, isGifFileName(file.name));
     if (blob) {
-      await saveJobThumbnailBlob(jobId, blob);
+      await saveJobThumbnailBlob(jobId, blob, true);
     }
   } finally {
     URL.revokeObjectURL(objUrl);
@@ -476,11 +519,15 @@ export async function captureAndCacheFirstFrameFromVideoUrl(
   isGif = false
 ): Promise<boolean> {
   if (!jobId || !mediaUrl) return false;
+  if (settledThumbStatusCache.get(jobId) === 'non_black') return true;
   const existing = await getCachedJobThumbnailBlob(jobId);
-  if (existing && !(await isImageBlobNearBlack(existing))) return true;
+  if (existing && !(await isImageBlobNearBlack(existing))) {
+    settledThumbStatusCache.set(jobId, 'non_black');
+    return true;
+  }
   const blob = await extractFirstFrameFromUrl(mediaUrl, isGif);
   if (blob) {
-    await saveJobThumbnailBlob(jobId, blob);
+    await saveJobThumbnailBlob(jobId, blob, true);
     return true;
   }
   return false;

@@ -991,6 +991,8 @@ CHUNK_SECONDS = ${chunkSec}  # 0 = vídeo inteiro; >0 = divide em partes de N se
 UPLOAD_CHUNK_BYTES = ${UPLOAD_CHUNK_BYTES}  # 15 MB por envio para respeitar limite de RAM/proxy
 UHD_ENABLED = ${job.uhdMode ? 'True' : 'False'}
 UHD_FLAG = ""
+SCENE_DETECTION = ${job.sceneDetection ? 'True' : 'False'}
+SCENE_THRESHOLD = ${Number.isFinite(job.sceneThreshold) ? job.sceneThreshold : 0.3}
 AUDIO_COPY = ${job.audioMode === 'copy' ? 'True' : 'False'}
 ORIG_EXT = os.path.splitext(ORIG_FILENAME)[1].lower()
 if not ORIG_EXT.startswith(".") or len(ORIG_EXT) > 8:
@@ -1104,11 +1106,13 @@ def ensure_rife_repo_and_weights():
         os.makedirs(train_log_dir, exist_ok=True)
         with zipfile.ZipFile("rife_weights.zip", "r") as zf:
             for member in zf.infolist():
-                if not member.is_dir():
-                    fname = os.path.basename(member.filename)
-                    if fname:
-                        with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
-                            dst.write(src.read())
+                norm_name = member.filename.replace("\\\\", "/")
+                if member.is_dir() or norm_name.startswith("__MACOSX/") or "/__MACOSX/" in norm_name:
+                    continue
+                fname = os.path.basename(norm_name)
+                if fname and not fname.startswith("._") and fname != ".DS_Store":
+                    with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
+                        dst.write(src.read())
         try:
             os.remove("rife_weights.zip")
         except Exception:
@@ -1267,7 +1271,7 @@ def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts, cpu_
 
 def ensure_rife_turbo_runner():
     runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
-    runner_code = """import gc, os, queue, runpy, subprocess, sys, tempfile
+    runner_code = """import gc, os, queue, re, subprocess, sys, tempfile
 import numpy as np
 import torch
 
@@ -1292,13 +1296,73 @@ class _BoundedMemoryQueue(_ORIG_QUEUE):
         super().__init__(maxsize=maxsize)
 queue.Queue = _BoundedMemoryQueue
 
+def _patch_rife_source(src):
+    out = []
+    idx = 0
+    marker = "ssim_matlab("
+    while True:
+        pos = src.find(marker, idx)
+        if pos == -1:
+            out.append(src[idx:])
+            break
+        out.append(src[idx:pos])
+        arg_start = pos + len(marker)
+        depth_p = 1
+        depth_b = 0
+        comma_pos = -1
+        cur = arg_start
+        while cur < len(src) and depth_p > 0:
+            ch = src[cur]
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")":
+                depth_p -= 1
+                if depth_p == 0:
+                    break
+            elif ch == "[":
+                depth_b += 1
+            elif ch == "]":
+                depth_b = max(0, depth_b - 1)
+            elif ch == "," and depth_p == 1 and depth_b == 0 and comma_pos == -1:
+                comma_pos = cur
+            cur += 1
+        if depth_p == 0 and comma_pos != -1:
+            a1 = src[arg_start:comma_pos].strip()
+            a2 = src[comma_pos + 1:cur].strip()
+            out.append(f"float(ssim_matlab(({a1}).float(), ({a2}).float()))")
+            idx = cur + 1
+        else:
+            out.append(marker)
+            idx = arg_start
+    patched = "".join(out)
+    patched = patched.replace(
+        "if ssim > 0.996:",
+        "if False:",
+    )
+    patched = patched.replace(
+        "if ssim < 0.2:",
+        "if float(os.environ.get('FLUXO_SCENE_CUT_SSIM', '0')) > 0.0 and ssim < float(os.environ.get('FLUXO_SCENE_CUT_SSIM', '0')):",
+    )
+    patched = patched.replace(
+        "if args.png == False and fpsNotAssigned == True and not args.video is None:",
+        "if False and args.png == False and fpsNotAssigned == True and not args.video is None:",
+    )
+    return patched
+
 if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
     import cv2
     _ORIG_WRITER = cv2.VideoWriter
     class _FastPipeVideoWriter:
         def __init__(self, filename, fourcc, fps, frame_size, *args, **kwargs):
             self.filename = filename
-            self.fps = float(fps) if fps and float(fps) > 0 else 60.0
+            env_fps_raw = os.environ.get("FLUXO_TARGET_FPS", "").strip()
+            env_fps = 0.0
+            if env_fps_raw:
+                try:
+                    env_fps = float(env_fps_raw)
+                except Exception:
+                    env_fps = 0.0
+            self.fps = env_fps if env_fps >= 1.0 else (float(fps) if fps and float(fps) > 0 else 60.0)
             self.w = int(frame_size[0])
             self.h = int(frame_size[1])
             self._fallback = None
@@ -1307,7 +1371,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             self._error = None
             self._closed = False
             if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
-                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
@@ -1351,7 +1415,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                         except Exception:
                             pass
             if self._proc is None:
-                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
 
         def _read_stderr_tail(self):
             if self._stderr_file is None:
@@ -1432,7 +1496,10 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
 
 sys.argv = ["inference_video.py"] + sys.argv[1:]
 try:
-    runpy.run_path("inference_video.py", run_name="__main__")
+    with open("inference_video.py", "r", encoding="utf-8", errors="ignore") as _inf_fh:
+        _inf_src = _patch_rife_source(_inf_fh.read())
+    _inf_ns = {"__name__": "__main__", "__file__": os.path.abspath("inference_video.py")}
+    exec(compile(_inf_src, "inference_video.py", "exec"), _inf_ns)
 finally:
     gc.collect()
     if torch.cuda.is_available():
@@ -1486,7 +1553,7 @@ def parse_rate(rate_str):
     if "/" not in txt:
         try:
             v = float(txt)
-            return v if 1.0 <= v <= 240.0 else None
+            return v if 1.0 <= v <= 3840.0 else None
         except Exception:
             return None
     num, den = txt.split("/", 1)
@@ -1495,7 +1562,7 @@ def parse_rate(rate_str):
         if d <= 0:
             return None
         v = float(num) / d
-        return v if 1.0 <= v <= 240.0 else None
+        return v if 1.0 <= v <= 3840.0 else None
     except Exception:
         return None
 
@@ -1633,18 +1700,20 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     if codec == "gif":
         fps_prefix = "fps=50," if float(target_fps) > 50 else ""
         return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
+    fps_val = float(target_fps) if target_fps else 60.0
+    fps_arg = f"{fps_val:.6f}".rstrip("0").rstrip(".")
     if codec == "prores":
-        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
-    gop_str = str(max(24, min(120, int(round(float(target_fps) if target_fps else 60.0)))))
+        return [("CPU ProRes", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
+    gop_str = str(max(24, min(120, int(round(fps_val)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+        candidates.append(("NVENC H.264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+    candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
 def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
@@ -1838,6 +1907,9 @@ try:
     base_fps = meta["avg_fps"] or r_fps_safe or float(FALLBACK_FPS)
     detected_fps = round(base_fps, 2)
     fps_str = f"{base_fps:.3f}".rstrip("0").rstrip(".")
+    target_fps_calc = base_fps * (2 ** EXP_FACTOR)
+    target_fps_str = f"{target_fps_calc:.6f}".rstrip("0").rstrip(".")
+    scene_cut_ssim = round(max(0.05, min(0.18, 0.24 - float(SCENE_THRESHOLD) * 0.35)), 3) if SCENE_DETECTION else 0.0
     is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
     norm_dur = meta["duration"] if meta["duration"] > 0 else float(${job.durationSec})
     est_norm_frames = max(1, int(round(norm_dur * base_fps)))
@@ -1878,14 +1950,14 @@ try:
         if effective_chunk_sec > 0:
             run_ffmpeg([
                 "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0",
-                "-c:v", "copy", "-an", "-f", "segment",
+                "-c:v", "copy", "-an", "-avoid_negative_ts", "make_zero", "-f", "segment",
                 "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1",
                 "parts_in/part_%04d.mp4"
             ], "segmentar MP4")
         else:
             run_ffmpeg([
                 "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0",
-                "-c:v", "copy", "-an", "parts_in/part_0000.mp4"
+                "-c:v", "copy", "-an", "-avoid_negative_ts", "make_zero", "parts_in/part_0000.mp4"
             ], "preparar MP4")
     else:
         report("extracting_frames", 22, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando {ORIG_EXT.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
@@ -1947,6 +2019,17 @@ try:
             parts.append(p)
     if os.path.exists("merge_pair.txt"):
         os.remove("merge_pair.txt")
+    if len(parts) >= 2 and count_video_frames(parts[0]) < 4:
+        merged_head = parts[1] + ".head_merged.mp4"
+        with open("merge_pair.txt", "w") as mf:
+            mf.write(f"file '{os.path.abspath(parts[0])}'\\n")
+            mf.write(f"file '{os.path.abspath(parts[1])}'\\n")
+        run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_pair.txt", "-c", "copy", merged_head], "unir trecho inicial curto")
+        os.replace(merged_head, parts[1])
+        os.remove(parts[0])
+        parts.pop(0)
+        if os.path.exists("merge_pair.txt"):
+            os.remove("merge_pair.txt")
     if not parts:
         raise RuntimeError("Nenhum quadro de vídeo válido encontrado no arquivo enviado.")
 
@@ -1969,7 +2052,7 @@ try:
     ]
     report(
         "interpolating", 28, 0, total_out_frames,
-        log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Modo Turbo ativado: {' · '.join(turbo_tags)} ({total_parts} parte(s)).",
+        log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Modo Turbo ativado: {' · '.join(turbo_tags)} ({total_parts} parte(s) → {target_fps_calc:.2f} fps).",
         cur_part=1, tot_parts=total_parts, force_ui=True
     )
 
@@ -1978,7 +2061,12 @@ try:
         part_in_frames = part_frame_counts[idx - 1]
 
         if part_in_frames < 2:
-            shutil.copy(part_path, part_out)
+            run_ffmpeg([
+                "ffmpeg", "-y", "-i", part_path, "-an",
+                "-vf", f"fps={target_fps_str}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(TARGET_CRF),
+                "-pix_fmt", "yuv420p", "-bf", "0", part_out
+            ], f"ajustar trecho curto {idx}")
             with part_progress_lock:
                 part_done_in[idx - 1] = part_in_frames
             return
@@ -1993,6 +2081,7 @@ try:
             cmd = [
                 sys.executable, "_fluxo_rife_runner.py",
                 f"--exp={EXP_FACTOR}",
+                f"--fps={max(1, int(round(target_fps_calc)))}",
                 f"--model={abs_model_dir}",
                 f"--video={abs_part_in}",
                 f"--output={abs_part_out}",
@@ -2006,6 +2095,8 @@ try:
             sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
             sub_env["FLUXO_TARGET_CODEC"] = OUTPUT_CODEC
             sub_env["FLUXO_TARGET_CRF"] = str(TARGET_CRF)
+            sub_env["FLUXO_TARGET_FPS"] = f"{target_fps_calc:.6f}"
+            sub_env["FLUXO_SCENE_CUT_SSIM"] = str(scene_cut_ssim)
             if disable_pipe:
                 sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
 
@@ -2140,12 +2231,13 @@ try:
                     and m["pix_fmt"] == "yuv420p"
                     and m["width"] == first_m["width"]
                     and m["height"] == first_m["height"]
+                    and (m["avg_fps"] or 0.0) >= target_fps_calc * 0.90
                     for m in ip_metas
                 )
             )
         except Exception:
             can_stream_copy = False
-    enc_candidates = build_final_video_candidates(OUTPUT_CODEC, TARGET_CRF, TARGET_FPS)
+    enc_candidates = build_final_video_candidates(OUTPUT_CODEC, TARGET_CRF, target_fps_calc)
     if can_stream_copy:
         enc_candidates = [("Direct Stream Copy", ["-c:v", "copy"])] + enc_candidates
 
@@ -2164,6 +2256,16 @@ try:
             ff_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt"] + cur_audio + c_args + faststart_args + [OUTPUT_VIDEO]
             try:
                 run_ffmpeg_with_progress(ff_cmd, f"codificar vídeo final ({enc_name})", norm_dur, _on_enc_progress)
+                if OUTPUT_CODEC != "gif" and os.path.exists(OUTPUT_VIDEO):
+                    out_meta = probe_media(OUTPUT_VIDEO)
+                    out_fps = out_meta.get("avg_fps") or out_meta.get("r_fps") or 0.0
+                    out_frames = count_video_frames(OUTPUT_VIDEO)
+                    min_expected_fps = max(1.0, target_fps_calc * 0.85)
+                    min_expected_frames = max(1, int(total_out_frames * 0.85)) if total_out_frames >= 4 else 1
+                    if out_fps < min_expected_fps or out_frames < min_expected_frames:
+                        raise RuntimeError(
+                            f"saída ficou com {out_fps:.2f} fps ({out_frames} quadros), abaixo do esperado ({target_fps_calc:.2f} fps / {total_out_frames} quadros)"
+                        )
                 enc_done = True
                 break
             except Exception as enc_err:
@@ -2485,7 +2587,7 @@ def compute_gpu_workers(cuda_ok, vram_total_mb, width, height, total_parts, cpu_
 
 def ensure_rife_turbo_runner():
     runner_path = os.path.join("Practical-RIFE", "_fluxo_rife_runner.py")
-    runner_code = """import gc, os, queue, runpy, subprocess, sys, tempfile
+    runner_code = """import gc, os, queue, re, subprocess, sys, tempfile
 import numpy as np
 import torch
 
@@ -2510,13 +2612,73 @@ class _BoundedMemoryQueue(_ORIG_QUEUE):
         super().__init__(maxsize=maxsize)
 queue.Queue = _BoundedMemoryQueue
 
+def _patch_rife_source(src):
+    out = []
+    idx = 0
+    marker = "ssim_matlab("
+    while True:
+        pos = src.find(marker, idx)
+        if pos == -1:
+            out.append(src[idx:])
+            break
+        out.append(src[idx:pos])
+        arg_start = pos + len(marker)
+        depth_p = 1
+        depth_b = 0
+        comma_pos = -1
+        cur = arg_start
+        while cur < len(src) and depth_p > 0:
+            ch = src[cur]
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")":
+                depth_p -= 1
+                if depth_p == 0:
+                    break
+            elif ch == "[":
+                depth_b += 1
+            elif ch == "]":
+                depth_b = max(0, depth_b - 1)
+            elif ch == "," and depth_p == 1 and depth_b == 0 and comma_pos == -1:
+                comma_pos = cur
+            cur += 1
+        if depth_p == 0 and comma_pos != -1:
+            a1 = src[arg_start:comma_pos].strip()
+            a2 = src[comma_pos + 1:cur].strip()
+            out.append(f"float(ssim_matlab(({a1}).float(), ({a2}).float()))")
+            idx = cur + 1
+        else:
+            out.append(marker)
+            idx = arg_start
+    patched = "".join(out)
+    patched = patched.replace(
+        "if ssim > 0.996:",
+        "if False:",
+    )
+    patched = patched.replace(
+        "if ssim < 0.2:",
+        "if float(os.environ.get('FLUXO_SCENE_CUT_SSIM', '0')) > 0.0 and ssim < float(os.environ.get('FLUXO_SCENE_CUT_SSIM', '0')):",
+    )
+    patched = patched.replace(
+        "if args.png == False and fpsNotAssigned == True and not args.video is None:",
+        "if False and args.png == False and fpsNotAssigned == True and not args.video is None:",
+    )
+    return patched
+
 if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
     import cv2
     _ORIG_WRITER = cv2.VideoWriter
     class _FastPipeVideoWriter:
         def __init__(self, filename, fourcc, fps, frame_size, *args, **kwargs):
             self.filename = filename
-            self.fps = float(fps) if fps and float(fps) > 0 else 60.0
+            env_fps_raw = os.environ.get("FLUXO_TARGET_FPS", "").strip()
+            env_fps = 0.0
+            if env_fps_raw:
+                try:
+                    env_fps = float(env_fps_raw)
+                except Exception:
+                    env_fps = 0.0
+            self.fps = env_fps if env_fps >= 1.0 else (float(fps) if fps and float(fps) > 0 else 60.0)
             self.w = int(frame_size[0])
             self.h = int(frame_size[1])
             self._fallback = None
@@ -2525,7 +2687,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             self._error = None
             self._closed = False
             if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
-                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
@@ -2569,7 +2731,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                         except Exception:
                             pass
             if self._proc is None:
-                self._fallback = _ORIG_WRITER(filename, fourcc, fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
 
         def _read_stderr_tail(self):
             if self._stderr_file is None:
@@ -2650,7 +2812,10 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
 
 sys.argv = ["inference_video.py"] + sys.argv[1:]
 try:
-    runpy.run_path("inference_video.py", run_name="__main__")
+    with open("inference_video.py", "r", encoding="utf-8", errors="ignore") as _inf_fh:
+        _inf_src = _patch_rife_source(_inf_fh.read())
+    _inf_ns = {"__name__": "__main__", "__file__": os.path.abspath("inference_video.py")}
+    exec(compile(_inf_src, "inference_video.py", "exec"), _inf_ns)
 finally:
     gc.collect()
     if torch.cuda.is_available():
@@ -2704,7 +2869,7 @@ def parse_rate(rate_str):
     if "/" not in txt:
         try:
             v = float(txt)
-            return v if 1.0 <= v <= 240.0 else None
+            return v if 1.0 <= v <= 3840.0 else None
         except Exception:
             return None
     num, den = txt.split("/", 1)
@@ -2713,7 +2878,7 @@ def parse_rate(rate_str):
         if d <= 0:
             return None
         v = float(num) / d
-        return v if 1.0 <= v <= 240.0 else None
+        return v if 1.0 <= v <= 3840.0 else None
     except Exception:
         return None
 
@@ -2851,18 +3016,20 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     if codec == "gif":
         fps_prefix = "fps=50," if float(target_fps) > 50 else ""
         return [("GIF PaletteGen", ["-vf", f"{fps_prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3", "-loop", "0"])]
+    fps_val = float(target_fps) if target_fps else 60.0
+    fps_arg = f"{fps_val:.6f}".rstrip("0").rstrip(".")
     if codec == "prores":
-        return [("CPU ProRes", ["-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
-    gop_str = str(max(24, min(120, int(round(float(target_fps) if target_fps else 60.0)))))
+        return [("CPU ProRes", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
+    gop_str = str(max(24, min(120, int(round(fps_val)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
-        candidates.append(("NVENC H.264", ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
-    candidates.append(("CPU x264", ["-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+        candidates.append(("NVENC H.264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+    candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
 def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
@@ -2973,11 +3140,13 @@ if not weights_ok_w:
     os.makedirs(train_log_dir, exist_ok=True)
     with zipfile.ZipFile("rife_weights.zip", "r") as zf:
         for member in zf.infolist():
-            if not member.is_dir():
-                fname = os.path.basename(member.filename)
-                if fname:
-                    with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
-                        dst.write(src.read())
+            norm_name = member.filename.replace("\\\\", "/")
+            if member.is_dir() or norm_name.startswith("__MACOSX/") or "/__MACOSX/" in norm_name:
+                continue
+            fname = os.path.basename(norm_name)
+            if fname and not fname.startswith("._") and fname != ".DS_Store":
+                with zf.open(member) as src, open(os.path.join(train_log_dir, fname), "wb") as dst:
+                    dst.write(src.read())
     try:
         os.remove("rife_weights.zip")
     except Exception:
@@ -3122,6 +3291,8 @@ def process_job(job, api_base=API_BASE):
     crf = int(job.get("crf", 16))
     audio_copy = job.get("audioMode", "copy") == "copy"
     uhd_flag = detect_uhd_flag() if job.get("uhdMode") else ""
+    scene_detection = job.get("sceneDetection", True) is not False
+    scene_threshold = float(job.get("sceneThreshold", 0.3) or 0.3)
     fallback_fps = float(job.get("sourceFps") or 30)
     output_ext = "gif" if codec == "gif" else ("mov" if codec in ("prores", "mov") else "mp4")
     orig_ext = os.path.splitext(orig_name)[1].lower()
@@ -3192,6 +3363,9 @@ def process_job(job, api_base=API_BASE):
         base_fps = meta["avg_fps"] or r_fps_safe or fallback_fps
         detected_fps = round(base_fps, 2)
         fps_str = f"{base_fps:.3f}".rstrip("0").rstrip(".")
+        target_fps_calc = base_fps * (2 ** exp)
+        target_fps_str = f"{target_fps_calc:.6f}".rstrip("0").rstrip(".")
+        scene_cut_ssim = round(max(0.05, min(0.18, 0.24 - scene_threshold * 0.35)), 3) if scene_detection else 0.0
         is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
         norm_dur = meta["duration"] if meta["duration"] > 0 else float(job.get("durationSec") or 0)
         est_norm_frames = max(1, int(round(norm_dur * base_fps))) if norm_dur > 0 else max(1, total_out_est // (2 ** exp))
@@ -3233,14 +3407,14 @@ def process_job(job, api_base=API_BASE):
             if effective_chunk_sec > 0:
                 run_ffmpeg([
                     "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0",
-                    "-c:v", "copy", "-an", "-f", "segment",
+                    "-c:v", "copy", "-an", "-avoid_negative_ts", "make_zero", "-f", "segment",
                     "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1",
                     "parts_in/part_%04d.mp4"
                 ], "segmentar MP4")
             else:
                 run_ffmpeg([
                     "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0",
-                    "-c:v", "copy", "-an", "parts_in/part_0000.mp4"
+                    "-c:v", "copy", "-an", "-avoid_negative_ts", "make_zero", "parts_in/part_0000.mp4"
                 ], "preparar MP4")
         else:
             report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, total_out_est, log=f"[{video_title} · {orig_name}] Normalizando {orig_ext.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
@@ -3302,6 +3476,17 @@ def process_job(job, api_base=API_BASE):
                 parts.append(p)
         if os.path.exists("merge_pair.txt"):
             os.remove("merge_pair.txt")
+        if len(parts) >= 2 and count_video_frames(parts[0]) < 4:
+            merged_head = parts[1] + ".head_merged.mp4"
+            with open("merge_pair.txt", "w") as mf:
+                mf.write(f"file '{os.path.abspath(parts[0])}'\\n")
+                mf.write(f"file '{os.path.abspath(parts[1])}'\\n")
+            run_ffmpeg(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "merge_pair.txt", "-c", "copy", merged_head], "unir trecho inicial curto")
+            os.replace(merged_head, parts[1])
+            os.remove(parts[0])
+            parts.pop(0)
+            if os.path.exists("merge_pair.txt"):
+                os.remove("merge_pair.txt")
         if not parts:
             raise RuntimeError("Nenhum quadro de vídeo válido encontrado no arquivo enviado.")
 
@@ -3324,7 +3509,7 @@ def process_job(job, api_base=API_BASE):
         ]
         report(
             api_base, job_id, token, video_title, orig_name, "interpolating", 28, 0, total_out_frames,
-            log=f"[{video_title} · {orig_name}] Modo Turbo ativado: {' · '.join(turbo_tags)} ({total_parts} parte(s)).",
+            log=f"[{video_title} · {orig_name}] Modo Turbo ativado: {' · '.join(turbo_tags)} ({total_parts} parte(s) → {target_fps_calc:.2f} fps).",
             cur_part=1, tot_parts=total_parts, force_ui=True
         )
 
@@ -3333,7 +3518,12 @@ def process_job(job, api_base=API_BASE):
             part_in_frames = part_frame_counts[idx - 1]
 
             if part_in_frames < 2:
-                shutil.copy(part_path, part_out)
+                run_ffmpeg([
+                    "ffmpeg", "-y", "-i", part_path, "-an",
+                    "-vf", f"fps={target_fps_str}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                    "-pix_fmt", "yuv420p", "-bf", "0", part_out
+                ], f"ajustar trecho curto {idx}")
                 with part_progress_lock:
                     part_done_in[idx - 1] = part_in_frames
                 return
@@ -3348,6 +3538,7 @@ def process_job(job, api_base=API_BASE):
                 cmd = [
                     sys.executable, "_fluxo_rife_runner.py",
                     f"--exp={exp}",
+                    f"--fps={max(1, int(round(target_fps_calc)))}",
                     f"--model={abs_model_dir}",
                     f"--video={abs_part_in}",
                     f"--output={abs_part_out}",
@@ -3361,6 +3552,8 @@ def process_job(job, api_base=API_BASE):
                 sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
                 sub_env["FLUXO_TARGET_CODEC"] = codec
                 sub_env["FLUXO_TARGET_CRF"] = str(crf)
+                sub_env["FLUXO_TARGET_FPS"] = f"{target_fps_calc:.6f}"
+                sub_env["FLUXO_SCENE_CUT_SSIM"] = str(scene_cut_ssim)
                 if disable_pipe:
                     sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
 
@@ -3482,7 +3675,6 @@ def process_job(job, api_base=API_BASE):
             for ip in interp_parts:
                 cf.write(f"file '{os.path.abspath(ip)}'\\n")
 
-        target_fps_val = float(job.get("targetFps") or (detected_fps * mult))
         can_stream_copy = False
         if codec in ("h264", "mov"):
             try:
@@ -3496,12 +3688,13 @@ def process_job(job, api_base=API_BASE):
                         and m["pix_fmt"] == "yuv420p"
                         and m["width"] == first_m["width"]
                         and m["height"] == first_m["height"]
+                        and (m["avg_fps"] or 0.0) >= target_fps_calc * 0.90
                         for m in ip_metas
                     )
                 )
             except Exception:
                 can_stream_copy = False
-        enc_candidates = build_final_video_candidates(codec, crf, target_fps_val)
+        enc_candidates = build_final_video_candidates(codec, crf, target_fps_calc)
         if can_stream_copy:
             enc_candidates = [("Direct Stream Copy", ["-c:v", "copy"])] + enc_candidates
 
@@ -3520,6 +3713,16 @@ def process_job(job, api_base=API_BASE):
                 ff_cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt"] + cur_audio + c_args + faststart_args + [output_video]
                 try:
                     run_ffmpeg_with_progress(ff_cmd, f"codificar vídeo final ({enc_name})", norm_dur, _on_enc_progress)
+                    if codec != "gif" and os.path.exists(output_video):
+                        out_meta = probe_media(output_video)
+                        out_fps = out_meta.get("avg_fps") or out_meta.get("r_fps") or 0.0
+                        out_frames = count_video_frames(output_video)
+                        min_expected_fps = max(1.0, target_fps_calc * 0.85)
+                        min_expected_frames = max(1, int(total_out_frames * 0.85)) if total_out_frames >= 4 else 1
+                        if out_fps < min_expected_fps or out_frames < min_expected_frames:
+                            raise RuntimeError(
+                                f"saída ficou com {out_fps:.2f} fps ({out_frames} quadros), abaixo do esperado ({target_fps_calc:.2f} fps / {total_out_frames} quadros)"
+                            )
                     enc_done = True
                     break
                 except Exception as enc_err:
@@ -3534,7 +3737,7 @@ def process_job(job, api_base=API_BASE):
         file_size = os.path.getsize(output_video)
         if source_drive_id:
             _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(orig_name)[0], flags=re.IGNORECASE).strip() or os.path.splitext(orig_name)[0]
-            _fps_val = round(float(job.get("targetFps") or (detected_fps * mult)), 2)
+            _fps_val = round(target_fps_calc, 2)
             _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
             drive_out_name = f"{_stem}_{_fps_lbl}fps.{output_ext}"
             report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Salvando vídeo interpolado direto no Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)

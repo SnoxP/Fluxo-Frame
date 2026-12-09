@@ -283,16 +283,16 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
 
         if (!resolved) {
           const urlCandidates: Array<{ url: string; isGif: boolean }> = [];
-          if (job.resultUrl) {
-            urlCandidates.push({
-              url: job.resultUrl,
-              isGif: job.codec === 'gif' || isGifFileName(job.fileName),
-            });
-          }
-          if (job.sourceUrl && job.sourceUrl !== job.resultUrl) {
+          if (job.sourceUrl) {
             urlCandidates.push({
               url: job.sourceUrl,
               isGif: isGifFileName(job.fileName),
+            });
+          }
+          if (job.resultUrl && job.resultUrl !== job.sourceUrl) {
+            urlCandidates.push({
+              url: job.resultUrl,
+              isGif: job.codec === 'gif' || isGifFileName(job.fileName),
             });
           }
 
@@ -305,7 +305,7 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
             const extractedBlob = await extractFirstFrameFromUrl(authedUrl, candidate.isGif);
             if (cancelled) return;
             if (extractedBlob) {
-              await saveJobThumbnailBlob(job.id, extractedBlob);
+              await saveJobThumbnailBlob(job.id, extractedBlob, true);
               needsDirectExtractionRef.current.delete(job.id);
               resolved = true;
               break;
@@ -317,6 +317,9 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
         if (!cancelled) {
           attemptedResolveRef.current.add(attemptKey);
           needsDirectExtractionRef.current.delete(job.id);
+          if (uncached.length > 1) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 120));
+          }
         }
       }
     };
