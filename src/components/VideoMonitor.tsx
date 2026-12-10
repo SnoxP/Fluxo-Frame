@@ -158,7 +158,13 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const capturingRef = useRef(false);
   const rafTimerRef = useRef<number | null>(null);
 
+  const [loopEnabled, setLoopEnabled] = useState(false);
+
   const captureKey = `${jobId}:${mediaUrl}`;
+
+  useEffect(() => {
+    setLoopEnabled(false);
+  }, [jobId]);
 
   useEffect(() => {
     capturingRef.current = false;
@@ -273,25 +279,48 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   }
 
   return (
-    <div className="relative bg-black">
-      <video
-        key={captureKey}
-        ref={videoRef}
-        src={mediaUrl}
-        controls
-        playsInline
-        preload="auto"
-        disablePictureInPicture
-        onLoadedData={() => attemptPausedFrameCapture(true)}
-        onSeeked={() => attemptPausedFrameCapture(false)}
-        onPause={() => attemptPausedFrameCapture(false)}
-        className="aspect-video w-full bg-black object-contain"
-      />
-      {fpsLabel && (
-        <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-slate-200">
-          {fpsLabel}
+    <div className="bg-black">
+      <div className="relative bg-black">
+        <video
+          key={captureKey}
+          ref={videoRef}
+          src={mediaUrl}
+          controls
+          loop={loopEnabled}
+          playsInline
+          preload="auto"
+          disablePictureInPicture
+          onLoadedData={() => attemptPausedFrameCapture(true)}
+          onSeeked={() => attemptPausedFrameCapture(false)}
+          onPause={() => attemptPausedFrameCapture(false)}
+          className="aspect-video w-full bg-black object-contain"
+        />
+        {fpsLabel && (
+          <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+            {fpsLabel}
+          </span>
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2">
+        <button
+          type="button"
+          data-testid="single-video-loop-toggle"
+          aria-pressed={loopEnabled}
+          title={loopEnabled ? 'Desativar loop do vídeo' : 'Ativar loop do vídeo'}
+          onClick={() => setLoopEnabled((v) => !v)}
+          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+            loopEnabled
+              ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
+              : 'border-white/[0.08] bg-[#141B29] text-slate-400 hover:border-white/[0.2] hover:text-white'
+          }`}
+        >
+          <Repeat className={`h-3 w-3 ${loopEnabled ? 'text-sky-300' : 'text-slate-400'}`} />
+          Loop
+        </button>
+        <span className="text-[11px] text-slate-400">
+          {loopEnabled ? 'Repetição contínua ativada' : 'Reprodução única'}
         </span>
-      )}
+      </div>
     </div>
   );
 });
