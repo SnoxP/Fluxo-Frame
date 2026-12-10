@@ -557,6 +557,31 @@ export function evaluateComparePlaybackSync({
   return { action: 'none', playbackRate: 1 };
 }
 
+export function resolveCompareEndAction(params: {
+  loopEnabled: boolean;
+  masterTime: number;
+  masterDuration: number;
+  masterEnded: boolean;
+  slaveEnded: boolean;
+}): 'restart' | 'stop' | 'continue' {
+  const { loopEnabled, masterTime, masterDuration, masterEnded, slaveEnded } = params;
+  if (masterEnded) {
+    return loopEnabled ? 'restart' : 'stop';
+  }
+  if (
+    loopEnabled &&
+    slaveEnded &&
+    Number.isFinite(masterDuration) &&
+    masterDuration > 0 &&
+    Number.isFinite(masterTime) &&
+    masterTime >= Math.max(0, masterDuration - 0.15)
+  ) {
+    return 'restart';
+  }
+  return 'continue';
+}
+
+
 function readAscii(view: DataView, offset: number, len: number): string {
   let out = '';
   for (let i = 0; i < len && offset + i < view.byteLength; i++) {

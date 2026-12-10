@@ -34,6 +34,7 @@ import {
   isInterpolationInProgress,
   normalizePickedVideoFileName,
   normalizeWorkerBaseUrls,
+  resolveCompareEndAction,
 } from './interpolation';
 import {
   buildDriveDuplicateLookupQuery,
@@ -265,6 +266,49 @@ test('evaluateComparePlaybackSync respects seeking state, seek cooldown, and cal
       lastSeekAtMs: 0,
     }),
     { action: 'none', playbackRate: 1 }
+  );
+});
+
+test('resolveCompareEndAction coordinates looping when master or near-end slave finishes', () => {
+  assert.equal(
+    resolveCompareEndAction({
+      loopEnabled: true,
+      masterTime: 15,
+      masterDuration: 15,
+      masterEnded: true,
+      slaveEnded: false,
+    }),
+    'restart'
+  );
+  assert.equal(
+    resolveCompareEndAction({
+      loopEnabled: false,
+      masterTime: 15,
+      masterDuration: 15,
+      masterEnded: true,
+      slaveEnded: true,
+    }),
+    'stop'
+  );
+  assert.equal(
+    resolveCompareEndAction({
+      loopEnabled: true,
+      masterTime: 14.92,
+      masterDuration: 15,
+      masterEnded: false,
+      slaveEnded: true,
+    }),
+    'restart'
+  );
+  assert.equal(
+    resolveCompareEndAction({
+      loopEnabled: true,
+      masterTime: 6.5,
+      masterDuration: 15,
+      masterEnded: false,
+      slaveEnded: false,
+    }),
+    'continue'
   );
 });
 

@@ -13,6 +13,7 @@ import {
   MonitorPlay,
   Pause,
   Play,
+  Repeat,
   ShieldCheck,
 } from 'lucide-react';
 import type {
@@ -38,6 +39,7 @@ import {
   inferVideoMimeType,
   isGifFileName,
   isInterpolationInProgress,
+  resolveCompareEndAction,
 } from '../utils/interpolation';
 
 export interface VideoMonitorProps {
@@ -410,7 +412,10 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   const [compareDuration, setCompareDuration] = useState(durationSec);
   const [isBuffering, setIsBuffering] = useState(false);
   const [syncDriftMs, setSyncDriftMs] = useState(0);
+  const [loopEnabled, setLoopEnabled] = useState(true);
+  const loopEnabledRef = useRef(true);
 
+  loopEnabledRef.current = loopEnabled;
   playingRef.current = playing;
   const isCompareFullscreen = isNativeFullscreen || isOverlayFullscreen;
 
@@ -552,6 +557,28 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     }
   }, [jobId, effectiveResultUrl, effectiveSourceUrl]);
 
+  const restartCompareLoop = useCallback(async () => {
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    if (!v1 || !v2) return;
+    clearWaitingTimer();
+    setIsBuffering(false);
+    lastSyncSeekAtRef.current = performance.now();
+    playingRef.current = true;
+    setPlaying(true);
+    v1.playbackRate = 1;
+    v2.playbackRate = 1;
+    v1.currentTime = 0;
+    v2.currentTime = 0;
+    setCompareTime(0);
+    setSyncDriftMs(0);
+    try {
+      await Promise.all([v2.play(), v1.play()]);
+    } catch {
+      // handleVideoCanPlay resumes if either decoder needs a moment after seeking to 0
+    }
+  }, [clearWaitingTimer]);
+
   // Calm 250ms sync interval while actively playing
   useEffect(() => {
     if (!playing) return;
@@ -559,7 +586,20 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     const timerId = setInterval(() => {
       const v1 = origVideoRef.current;
       const v2 = interpVideoRef.current;
-      if (!v1 || !v2 || v2.paused || v1.paused) return;
+      if (!v1 || !v2) return;
+
+      const endAction = resolveCompareEndAction({
+        loopEnabled: loopEnabledRef.current,
+        masterTime: v2.currentTime,
+        masterDuration: v2.duration,
+        masterEnded: v2.ended,
+        slaveEnded: v1.ended,
+      });
+      if (endAction === 'restart') {
+        void restartCompareLoop();
+        return;
+      }
+      if (v2.paused || v1.paused) return;
 
       const nowMs = performance.now();
       const sync = evaluateComparePlaybackSync({
@@ -586,7 +626,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     }, 250);
 
     return () => clearInterval(timerId);
-  }, [playing]);
+  }, [playing, restartCompareLoop]);
 
   const compareThumbCapturedKeyRef = useRef<string | null>(null);
   const compareThumbCapturingRef = useRef(false);
@@ -669,6 +709,17 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   }, [clearWaitingTimer]);
 
   const handleMasterEnded = useCallback(() => {
+    const endAction = resolveCompareEndAction({
+      loopEnabled: loopEnabledRef.current,
+      masterTime: interpVideoRef.current?.currentTime ?? 0,
+      masterDuration: interpVideoRef.current?.duration ?? 0,
+      masterEnded: true,
+      slaveEnded: origVideoRef.current?.ended ?? false,
+    });
+    if (endAction === 'restart') {
+      void restartCompareLoop();
+      return;
+    }
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     clearWaitingTimer();
@@ -687,7 +738,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     }
     setCompareTime(0);
     setSyncDriftMs(0);
-  }, [clearWaitingTimer]);
+  }, [clearWaitingTimer, restartCompareLoop]);
 
   const handleScrub = useCallback((nextTime: number) => {
     const v1 = origVideoRef.current;
@@ -798,6 +849,21 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
             className="rounded-md border border-white/[0.08] bg-[#141B29] px-2.5 py-1.5 text-[11px] text-slate-400 transition-colors hover:text-white"
           >
             Início
+          </button>
+          <button
+            type="button"
+            data-testid="compare-loop-toggle"
+            aria-pressed={loopEnabled}
+            title={loopEnabled ? 'Loop ativado (repetir comparação continuamente)' : 'Ativar loop na comparação'}
+            onClick={() => setLoopEnabled((v) => !v)}
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              loopEnabled
+                ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
+                : 'border-white/[0.08] bg-[#141B29] text-slate-400 hover:border-white/[0.2] hover:text-white'
+            }`}
+          >
+            <Repeat className={`h-3 w-3 ${loopEnabled ? 'text-sky-300' : 'text-slate-400'}`} />
+            Loop
           </button>
         </div>
 
