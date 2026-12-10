@@ -69,6 +69,7 @@ export interface VideoMonitorProps {
   googleAccessToken?: string | null;
   colabBusy?: boolean;
   onGoogleConnect?: () => Promise<void>;
+  onCancelGoogleConnect?: () => void;
   onReportError?: (message: string, jobId?: string) => void;
 }
 
@@ -871,6 +872,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   googleAccessToken = null,
   colabBusy = false,
   onGoogleConnect,
+  onCancelGoogleConnect,
   onReportError,
 }) => {
   const isInterpolating = isInterpolationInProgress(status, queuedForWorker);
@@ -1237,6 +1239,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
                 <GoogleSignInButton
                   onClick={() => void onGoogleConnect()}
                   disabled={colabBusy}
+                  isConnecting={colabBusy}
+                  onCancel={onCancelGoogleConnect}
                   label={colabBusy ? 'Conectando...' : 'Reconectar com Google'}
                 />
               )}
@@ -1258,6 +1262,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
                 <GoogleSignInButton
                   onClick={() => void onGoogleConnect()}
                   disabled={colabBusy}
+                  isConnecting={colabBusy}
+                  onCancel={onCancelGoogleConnect}
                   label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
                 />
               </div>

@@ -34,12 +34,15 @@ interface JobSidebarProps {
   isLoggedIn: boolean;
   authResolved?: boolean;
   googleAccessToken?: string | null;
+  colabBusy?: boolean;
+  colabError?: string | null;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onSelectJob: (jobId: string) => void;
   onDeleteJob: (jobId: string) => Promise<void>;
   onOpenNewModal: () => void;
   onGoogleConnect: () => void;
+  onCancelGoogleConnect?: () => void;
 }
 
 type StatusFilter = 'all' | 'active' | 'completed';
@@ -76,12 +79,15 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
   isLoggedIn,
   authResolved = true,
   googleAccessToken = null,
+  colabBusy = false,
+  colabError = null,
   mobileOpen,
   onCloseMobile,
   onSelectJob,
   onDeleteJob,
   onOpenNewModal,
   onGoogleConnect,
+  onCancelGoogleConnect,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<StatusFilter>('all');
@@ -499,14 +505,35 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
             <button
               type="button"
               data-testid="sidebar-google-login-btn"
+              disabled={colabBusy}
               onClick={() => {
                 onCloseMobile();
                 onGoogleConnect();
               }}
-              className="btn-indigo-glow mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white transition-all whitespace-nowrap"
+              className="btn-indigo-glow mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white transition-all disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
             >
-              Conectar com Google
+              {colabBusy ? 'Conectando...' : 'Conectar com Google'}
             </button>
+            {colabBusy && onCancelGoogleConnect && (
+              <button
+                type="button"
+                data-testid="sidebar-google-cancel-btn"
+                onClick={onCancelGoogleConnect}
+                className="mt-2 inline-flex w-full items-center justify-center rounded-xl border border-indigo-300/20 bg-[#101833] px-3 py-2 text-[11px] font-semibold text-slate-200 transition-colors hover:border-rose-400/50 hover:text-white whitespace-nowrap"
+              >
+                Cancelar e reiniciar
+              </button>
+            )}
+            {colabError && (
+              <div
+                role="alert"
+                data-testid="sidebar-google-error"
+                className="mt-3 flex items-start gap-1.5 rounded-xl border border-rose-500/35 bg-rose-950/35 px-3 py-2 text-left text-[11px] text-rose-200"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" aria-hidden="true" />
+                <span className="leading-snug">{colabError}</span>
+              </div>
+            )}
           </div>
         ) : filteredJobs.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-2xl border border-indigo-300/[0.1] bg-[#0B1022]/65 px-4 py-10 text-center">

@@ -10,7 +10,12 @@ import {
   type User,
 } from 'firebase/auth';
 import type { GoogleUserInfo } from '../types/interpolation';
-import { OAUTH_SESSION_TTL_MS, isGoogleSessionActive } from './googleAuthHelpers';
+import {
+  OAUTH_SESSION_TTL_MS,
+  formatGoogleAuthErrorMessage,
+  isGoogleAuthCancellationError,
+  isGoogleSessionActive,
+} from './googleAuthHelpers';
 
 export const COLAB_SCOPES = [
   'https://www.googleapis.com/auth/colaboratory',
@@ -198,8 +203,28 @@ function buildColabProvider(loginHintEmail?: string): GoogleAuthProvider {
 }
 
 let isSigningIn = false;
+let currentAttemptId = 0;
+let activeAbortReject: ((err: Error) => void) | null = null;
+let persistenceApplied = false;
 // Access token is kept strictly in memory (never in localStorage or sessionStorage)
 let cachedGoogleAccessToken: string | null = null;
+
+export class GoogleSignInCancelledError extends Error {
+  readonly isCancelled = true;
+
+  constructor(message = 'Login com o Google cancelado.') {
+    super(message);
+    this.name = 'GoogleSignInCancelledError';
+  }
+}
+
+export function cancelGoogleColabSignIn(): void {
+  currentAttemptId += 1;
+  isSigningIn = false;
+  const rejectFn = activeAbortReject;
+  activeAbortReject = null;
+  rejectFn?.(new GoogleSignInCancelledError());
+}
 
 function mapFirebaseUser(user: User): GoogleUserInfo {
   return {
@@ -320,11 +345,130 @@ export async function googleColabSignIn(loginHintEmail?: string): Promise<{
       'Autenticação Google não configurada neste servidor. Defina as variáveis VITE_FIREBASE_* no ambiente de hospedagem.'
     );
   }
+
+  if (isSigningIn) {
+    cancelGoogleColabSignIn();
+  }
+
+  const attemptId = ++currentAttemptId;
+  isSigningIn = true;
+
+  const canWrapWindowOpen = typeof window !== 'undefined' && typeof window.open === 'function';
+  const origWindowOpen = canWrapWindowOpen ? window.open.bind(window) : null;
+  let popupRef: Window | null = null;
+  let popupOpenedAt = 0;
+  let coopProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  let hadCoopFalsePositive = false;
+  let restoredWindowOpen = false;
+
+  const restoreWindowOpen = () => {
+    if (canWrapWindowOpen && origWindowOpen && !restoredWindowOpen) {
+      window.open = origWindowOpen;
+      restoredWindowOpen = true;
+    }
+  };
+
+  const scheduleCancelledGrace = () => {
+    if (graceTimer || attemptId !== currentAttemptId) return;
+    graceTimer = setTimeout(() => {
+      graceTimer = null;
+      if (attemptId === currentAttemptId) {
+        cancelGoogleColabSignIn();
+      }
+    }, 1400);
+  };
+
+  const handleWindowFocus = () => {
+    if (
+      attemptId === currentAttemptId &&
+      popupRef &&
+      !hadCoopFalsePositive &&
+      popupOpenedAt > 0 &&
+      Date.now() - popupOpenedAt >= 1200 &&
+      popupRef.closed
+    ) {
+      scheduleCancelledGrace();
+    }
+  };
+
   try {
-    isSigningIn = true;
-    await setPersistence(auth, browserLocalPersistence).catch(() => {});
+    if (!persistenceApplied) {
+      await setPersistence(auth, browserLocalPersistence).catch(() => {});
+      persistenceApplied = true;
+    }
+
+    if (attemptId !== currentAttemptId) {
+      throw new GoogleSignInCancelledError();
+    }
+
+    if (canWrapWindowOpen && origWindowOpen) {
+      window.open = ((...args: Parameters<typeof window.open>) => {
+        const opened = origWindowOpen(...args);
+        if (opened) {
+          popupRef = opened;
+          popupOpenedAt = Date.now();
+        }
+        restoreWindowOpen();
+        return opened;
+      }) as typeof window.open;
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleWindowFocus);
+    }
+
+    const abortPromise = new Promise<never>((_, reject) => {
+      activeAbortReject = reject;
+    });
+
+    coopProbeTimer = setTimeout(() => {
+      coopProbeTimer = null;
+      if (attemptId !== currentAttemptId || !popupRef) return;
+      try {
+        if (popupRef.closed) {
+          hadCoopFalsePositive = true;
+          return;
+        }
+      } catch {
+        hadCoopFalsePositive = true;
+        return;
+      }
+
+      pollTimer = setInterval(() => {
+        if (attemptId !== currentAttemptId) {
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          return;
+        }
+        try {
+          if (popupRef?.closed) {
+            if (pollTimer) {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+            scheduleCancelledGrace();
+          }
+        } catch {
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        }
+      }, 300);
+    }, 400);
+
     const provider = buildColabProvider(loginHintEmail);
-    const result = await signInWithPopup(auth, provider);
+    const result = await Promise.race([signInWithPopup(auth, provider), abortPromise]);
+    restoreWindowOpen();
+
+    if (attemptId !== currentAttemptId) {
+      throw new GoogleSignInCancelledError();
+    }
+
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Não foi possível obter o token de acesso do Google Colab.');
@@ -347,26 +491,22 @@ export async function googleColabSignIn(loginHintEmail?: string): Promise<{
       expiresAt,
     };
   } catch (err: unknown) {
-    const code =
-      typeof err === 'object' && err !== null && 'code' in err
-        ? String((err as { code?: unknown }).code)
-        : '';
-    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error('Login com o Google cancelado.');
+    if (attemptId !== currentAttemptId || isGoogleAuthCancellationError(err)) {
+      throw new GoogleSignInCancelledError();
     }
-    if (code === 'auth/popup-blocked') {
-      throw new Error(
-        'O navegador bloqueou o popup do Google. Permita popups para este site e tente novamente.'
-      );
-    }
-    if (code === 'auth/unauthorized-domain') {
-      throw new Error(
-        'Este domínio ainda não está autorizado nas configurações de autenticação do projeto.'
-      );
-    }
-    throw err instanceof Error ? err : new Error('Falha ao conectar com a conta Google.');
+    throw new Error(formatGoogleAuthErrorMessage(err));
   } finally {
-    isSigningIn = false;
+    restoreWindowOpen();
+    if (coopProbeTimer) clearTimeout(coopProbeTimer);
+    if (pollTimer) clearInterval(pollTimer);
+    if (graceTimer) clearTimeout(graceTimer);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', handleWindowFocus);
+    }
+    if (attemptId === currentAttemptId) {
+      activeAbortReject = null;
+      isSigningIn = false;
+    }
   }
 }
 

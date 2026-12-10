@@ -34,6 +34,7 @@ import {
   normalizeWorkerBaseUrls,
 } from './utils/interpolation';
 import {
+  cancelGoogleColabSignIn,
   googleColabSignIn,
   googleColabSignOut,
   initGoogleAuth,
@@ -41,7 +42,11 @@ import {
   setInMemoryGoogleAccessToken,
   type RestoredGoogleAuth,
 } from './utils/googleAuth';
-import { getRemainingGoogleSessionMs } from './utils/googleAuthHelpers';
+import {
+  formatGoogleAuthErrorMessage,
+  getRemainingGoogleSessionMs,
+  isGoogleAuthCancellationError,
+} from './utils/googleAuthHelpers';
 import {
   type DriveExistingFileMatch,
   type DriveInterpolatedFileMatch,
@@ -142,6 +147,7 @@ export default function App() {
   const activeBearerTokenRef = useRef<string | null>(null);
   const handleInspectColabRef = useRef<((tokenOverride?: string) => Promise<void>) | null>(null);
   const handleGoogleDisconnectRef = useRef<(() => Promise<void>) | null>(null);
+  const googleConnectAttemptRef = useRef(0);
   const googleUserRef = useRef<GoogleUserInfo | null>(null);
   googleUserRef.current = googleUser;
   const jobsRef = useRef<VideoJob[]>([]);
@@ -224,6 +230,8 @@ export default function App() {
       if (!accessToken) {
         setRestoringGoogleOAuth(true);
       }
+      const ctrl = new AbortController();
+      const timeoutId = setTimeout(() => ctrl.abort(), 12000);
       try {
         const prevBearer = activeBearerTokenRef.current;
         const res = await fetch('/api/auth/google-session', {
@@ -234,6 +242,7 @@ export default function App() {
             ...(prevBearer ? { Authorization: `Bearer ${prevBearer}` } : {}),
           },
           body: JSON.stringify({ idToken, accessToken }),
+          signal: ctrl.signal,
         });
         if (!res.ok) {
           if (res.status === 401) {
@@ -280,6 +289,7 @@ export default function App() {
       } catch {
         // Silent fallback; client auth state stays intact and can retry on next action
       } finally {
+        clearTimeout(timeoutId);
         setRestoringGoogleOAuth(false);
       }
     },
@@ -1579,10 +1589,13 @@ export default function App() {
       if (!tokenToUse) return;
       setColabAuthBusy(true);
       setColabAuthError(null);
+      const ctrl = new AbortController();
+      const timeoutId = setTimeout(() => ctrl.abort(), 12000);
       try {
         const res = await fetch('/api/colab/inspect', {
           method: 'POST',
           headers: colabHeaders(tokenToUse),
+          signal: ctrl.signal,
         });
         const data = (await res.json().catch(() => ({}))) as ColabInspectResult & { error?: string };
         if (!res.ok) {
@@ -1593,13 +1606,19 @@ export default function App() {
         }
         setColabInspect(data);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Erro ao consultar GPUs do Google Colab.';
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const msg = isAbort
+          ? 'Tempo esgotado ao consultar GPUs do Google Colab.'
+          : err instanceof Error
+            ? err.message
+            : 'Erro ao consultar GPUs do Google Colab.';
         setColabAuthError(msg);
         appendErrorToLogsRef.current(activeJobIdRef.current, msg, {
           context: 'Google Colab',
           syncCloud: false,
         });
       } finally {
+        clearTimeout(timeoutId);
         setColabAuthBusy(false);
       }
     },
@@ -1643,28 +1662,45 @@ export default function App() {
     }
   }, [authHeaders, colabHeaders, googleAccessToken]);
 
+  const handleCancelGoogleConnect = useCallback(() => {
+    googleConnectAttemptRef.current += 1;
+    cancelGoogleColabSignIn();
+    setColabAuthBusy(false);
+    setColabAuthError(null);
+  }, []);
+
   const handleGoogleConnect = async (loginHintEmail?: string): Promise<string | null> => {
+    const attemptId = ++googleConnectAttemptRef.current;
     setColabAuthBusy(true);
     setColabAuthError(null);
     try {
       const hint = typeof loginHintEmail === 'string' ? loginHintEmail : googleUser?.email;
       const { user: gUser, accessToken, idToken, expiresAt } = await googleColabSignIn(hint);
+      if (attemptId !== googleConnectAttemptRef.current) {
+        return null;
+      }
       setGoogleUser(gUser);
       setGoogleAccessToken(accessToken);
       setGoogleLoginExpiresAt(expiresAt);
-      await syncGoogleServerSession(idToken, accessToken, {
+      void syncGoogleServerSession(idToken, accessToken, {
         uid: gUser.uid,
         email: gUser.email,
       });
-      await handleInspectColab(accessToken);
+      void handleInspectColab(accessToken);
       return accessToken;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Falha ao conectar conta Google.';
+      if (attemptId !== googleConnectAttemptRef.current || isGoogleAuthCancellationError(err)) {
+        setColabAuthError(null);
+        return null;
+      }
+      const msg = formatGoogleAuthErrorMessage(err);
       setColabAuthError(msg);
       appendErrorToLogs(activeJobIdRef.current, msg, { context: 'Login Google / Colab', syncCloud: false });
       return null;
     } finally {
-      setColabAuthBusy(false);
+      if (attemptId === googleConnectAttemptRef.current) {
+        setColabAuthBusy(false);
+      }
     }
   };
 
@@ -2040,12 +2076,15 @@ export default function App() {
         isLoggedIn={Boolean(googleUser)}
         authResolved={authResolved}
         googleAccessToken={googleAccessToken}
+        colabBusy={colabAuthBusy}
+        colabError={colabAuthError}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectJob={(jobId) => setActiveJobId(jobId)}
         onDeleteJob={handleDeleteJob}
         onOpenNewModal={() => setNewModalOpen(true)}
         onGoogleConnect={() => void handleGoogleConnect()}
+        onCancelGoogleConnect={handleCancelGoogleConnect}
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col studio-ambient-bg overflow-hidden">
@@ -2234,6 +2273,7 @@ export default function App() {
                   googleLoginExpiresAt={googleLoginExpiresAt}
                   restoringGoogleOAuth={restoringGoogleOAuth}
                   colabBusy={colabAuthBusy}
+                  colabError={colabAuthError}
                   externalDriveDuplicateNotice={
                     driveDuplicateWarning?.jobId === displayedJob.id
                       ? driveDuplicateWarning.message
@@ -2291,6 +2331,8 @@ export default function App() {
                   }
                   onDismissExternalDriveDuplicateNotice={() => setDriveDuplicateWarning(null)}
                   onGoogleConnect={handleGoogleConnectStable}
+                  onCancelGoogleConnect={handleCancelGoogleConnect}
+                  onDismissColabError={() => setColabAuthError(null)}
                   onUploadSource={handleUploadSource}
                   onCreateAndUpload={handleCreateAndUpload}
                   onSaveConfig={handleSaveConfig}
@@ -2360,6 +2402,7 @@ export default function App() {
         colabBusy={colabAuthBusy}
         colabError={colabAuthError}
         onGoogleConnect={handleGoogleConnectStable}
+        onCancelGoogleConnect={handleCancelGoogleConnect}
         onGoogleDisconnect={handleGoogleDisconnect}
         onInspectColab={() => handleInspectColab()}
         onInspectActiveGpu={handleInspectActiveGpu}

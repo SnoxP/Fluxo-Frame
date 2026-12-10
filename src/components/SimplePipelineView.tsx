@@ -72,11 +72,14 @@ interface SimplePipelineViewProps {
   googleLoginExpiresAt?: number | null;
   restoringGoogleOAuth?: boolean;
   colabBusy?: boolean;
+  colabError?: string | null;
   externalDriveDuplicateNotice?: string | null;
   externalDriveDuplicateActionLabel?: string | null;
   onExecuteExternalDriveDuplicateAction?: () => Promise<void> | void;
   onDismissExternalDriveDuplicateNotice?: () => void;
   onGoogleConnect?: () => Promise<void>;
+  onCancelGoogleConnect?: () => void;
+  onDismissColabError?: () => void;
   onGoogleDisconnect?: () => Promise<void>;
   onUploadSource: (
     jobId: string,
@@ -130,11 +133,14 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   googleLoginExpiresAt = null,
   restoringGoogleOAuth = false,
   colabBusy = false,
+  colabError = null,
   externalDriveDuplicateNotice = null,
   externalDriveDuplicateActionLabel = null,
   onExecuteExternalDriveDuplicateAction,
   onDismissExternalDriveDuplicateNotice,
   onGoogleConnect,
+  onCancelGoogleConnect,
+  onDismissColabError,
   onUploadSource,
   onCreateAndUpload,
   onSaveConfig,
@@ -534,22 +540,48 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 </div>
               </div>
             ) : (
-              <div
-                data-testid="drive-mode-prompt"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/25 bg-[#081126] px-3.5 py-2.5 text-xs text-slate-300"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <Cloud className="h-4 w-4 shrink-0 text-sky-400" />
-                  <span>
-                    Conecte com o Google antes de enviar para usar seu <strong className="text-white">Google Drive</strong> e economizar 100% da banda do servidor.
-                  </span>
+              <div className="space-y-2.5">
+                <div
+                  data-testid="drive-mode-prompt"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/25 bg-[#081126] px-3.5 py-2.5 text-xs text-slate-300"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Cloud className="h-4 w-4 shrink-0 text-sky-400" />
+                    <span>
+                      Conecte com o Google antes de enviar para usar seu <strong className="text-white">Google Drive</strong> e economizar 100% da banda do servidor.
+                    </span>
+                  </div>
+                  {onGoogleConnect && (
+                    <GoogleSignInButton
+                      onClick={() => void onGoogleConnect()}
+                      disabled={colabBusy}
+                      isConnecting={colabBusy}
+                      onCancel={onCancelGoogleConnect}
+                      label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
+                    />
+                  )}
                 </div>
-                {onGoogleConnect && (
-                  <GoogleSignInButton
-                    onClick={() => void onGoogleConnect()}
-                    disabled={colabBusy}
-                    label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
-                  />
+                {colabError && (
+                  <div
+                    role="alert"
+                    data-testid="google-auth-error-banner"
+                    className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/35 px-3.5 py-2.5 text-xs text-rose-200"
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+                      <span className="leading-relaxed">{colabError}</span>
+                    </div>
+                    {onDismissColabError && (
+                      <button
+                        type="button"
+                        onClick={onDismissColabError}
+                        aria-label="Fechar erro de login"
+                        className="rounded-md p-0.5 text-rose-300/80 transition-colors hover:bg-rose-400/15 hover:text-rose-100 shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -898,6 +930,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                       <GoogleSignInButton
                         onClick={() => void onGoogleConnect()}
                         disabled={colabBusy}
+                        isConnecting={colabBusy}
+                        onCancel={onCancelGoogleConnect}
                         label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
                       />
                     )}
@@ -1309,6 +1343,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         googleAccessToken={googleAccessToken}
         colabBusy={colabBusy}
         onGoogleConnect={onGoogleConnect}
+        onCancelGoogleConnect={onCancelGoogleConnect}
         onReportError={onReportError}
       />
     </div>

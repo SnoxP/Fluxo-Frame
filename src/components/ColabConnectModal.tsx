@@ -60,6 +60,7 @@ interface ColabConnectModalProps {
   colabBusy: boolean;
   colabError: string | null;
   onGoogleConnect: () => Promise<void>;
+  onCancelGoogleConnect?: () => void;
   onGoogleDisconnect: () => Promise<void>;
   onInspectColab: () => Promise<void>;
   onInspectActiveGpu?: (runtimeName?: string) => Promise<void>;
@@ -90,6 +91,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   colabBusy,
   colabError,
   onGoogleConnect,
+  onCancelGoogleConnect,
   onGoogleDisconnect,
   onInspectColab,
   onInspectActiveGpu,
@@ -291,6 +293,8 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                       <GoogleSignInButton
                         onClick={() => void onGoogleConnect()}
                         disabled={colabBusy}
+                        isConnecting={colabBusy}
+                        onCancel={onCancelGoogleConnect}
                         label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
                       />
                     </div>

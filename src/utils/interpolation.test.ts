@@ -43,6 +43,10 @@ import {
   pickBestDriveDuplicateMatch,
   pickBestInterpolatedDriveMatch,
 } from './googleDrive';
+import {
+  formatGoogleAuthErrorMessage,
+  isGoogleAuthCancellationError,
+} from './googleAuthHelpers';
 import type { VideoJob } from '../types/interpolation';
 
 const sampleJob: VideoJob = {
@@ -1105,4 +1109,26 @@ test('pickBestInterpolatedDriveMatch finds existing interpolated videos across e
   assert.equal(wrongExt.bestMatch, null);
   assert.equal(wrongExt.alternateMatch?.id, 'out_gif');
 });
+
+test('isGoogleAuthCancellationError and formatGoogleAuthErrorMessage classify user cancellations and errors cleanly', () => {
+  assert.equal(isGoogleAuthCancellationError({ code: 'auth/popup-closed-by-user' }), true);
+  assert.equal(isGoogleAuthCancellationError({ code: 'auth/cancelled-popup-request' }), true);
+  assert.equal(isGoogleAuthCancellationError({ code: 'auth/user-cancelled' }), true);
+  assert.equal(
+    isGoogleAuthCancellationError({ name: 'GoogleSignInCancelledError', isCancelled: true }),
+    true
+  );
+  assert.equal(isGoogleAuthCancellationError(new Error('Login com o Google cancelado.')), true);
+  assert.equal(isGoogleAuthCancellationError({ code: 'auth/popup-blocked' }), false);
+  assert.equal(isGoogleAuthCancellationError({ code: 'auth/unauthorized-domain' }), false);
+
+  assert.match(formatGoogleAuthErrorMessage({ code: 'auth/popup-blocked' }), /bloqueou o popup/i);
+  assert.match(formatGoogleAuthErrorMessage({ code: 'auth/unauthorized-domain' }), /domínio/i);
+  assert.match(formatGoogleAuthErrorMessage({ code: 'auth/network-request-failed' }), /rede/i);
+  assert.equal(
+    formatGoogleAuthErrorMessage({ code: 'auth/popup-closed-by-user' }),
+    'Login com o Google cancelado.'
+  );
+});
+
 
