@@ -60,3 +60,25 @@ export function formatGoogleAuthErrorMessage(err: unknown): string {
   return 'Falha ao conectar com a conta Google.';
 }
 
+export function buildGoogleOAuthCustomParameters(opts?: {
+  loginHintEmail?: string;
+  forceConsent?: boolean;
+}): Record<string, string> {
+  const hint = opts?.loginHintEmail?.trim() || '';
+  if (opts?.forceConsent) {
+    return {
+      ...(hint ? { login_hint: hint } : {}),
+      prompt: 'consent',
+      include_granted_scopes: 'true',
+    };
+  }
+  if (hint) {
+    return {
+      login_hint: hint,
+    };
+  }
+  return {
+    prompt: 'select_account',
+  };
+}
+

@@ -12,6 +12,7 @@ import {
 import type { GoogleUserInfo } from '../types/interpolation';
 import {
   OAUTH_SESSION_TTL_MS,
+  buildGoogleOAuthCustomParameters,
   formatGoogleAuthErrorMessage,
   isGoogleAuthCancellationError,
   isGoogleSessionActive,
@@ -185,20 +186,26 @@ export function getSharedFirebaseAuth(): Auth | null {
   return getFirebaseAuthInstance();
 }
 
-function buildColabProvider(loginHintEmail?: string): GoogleAuthProvider {
+export interface GoogleSignInOptions {
+  loginHintEmail?: string;
+  forceConsent?: boolean;
+}
+
+function normalizeSignInOptions(
+  opts?: string | GoogleSignInOptions
+): GoogleSignInOptions | undefined {
+  if (typeof opts === 'string') {
+    return { loginHintEmail: opts };
+  }
+  return opts;
+}
+
+function buildColabProvider(opts?: string | GoogleSignInOptions): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
   for (const scope of COLAB_SCOPES) {
     provider.addScope(scope);
   }
-  if (loginHintEmail && loginHintEmail.trim()) {
-    provider.setCustomParameters({
-      login_hint: loginHintEmail.trim(),
-    });
-  } else {
-    provider.setCustomParameters({
-      prompt: 'select_account',
-    });
-  }
+  provider.setCustomParameters(buildGoogleOAuthCustomParameters(normalizeSignInOptions(opts)));
   return provider;
 }
 
@@ -333,7 +340,9 @@ export function initGoogleAuth(
   };
 }
 
-export async function googleColabSignIn(loginHintEmail?: string): Promise<{
+export async function googleColabSignIn(
+  options?: string | GoogleSignInOptions
+): Promise<{
   user: GoogleUserInfo;
   accessToken: string;
   idToken: string;
@@ -461,7 +470,7 @@ export async function googleColabSignIn(loginHintEmail?: string): Promise<{
       }, 300);
     }, 400);
 
-    const provider = buildColabProvider(loginHintEmail);
+    const provider = buildColabProvider(options);
     const result = await Promise.race([signInWithPopup(auth, provider), abortPromise]);
     restoreWindowOpen();
 

@@ -300,10 +300,7 @@ async function queryDriveFilesPage(
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) {
-    if (res.status === 401) {
-      throw mapDriveError(401, 'Sua sessão Google expirou.');
-    }
-    return { files: [] };
+    throw mapDriveError(res.status, 'Não foi possível consultar os arquivos no seu Google Drive.');
   }
   const json = (await res.json()) as { files?: DriveRawFileEntry[]; nextPageToken?: string };
   return {
@@ -516,7 +513,7 @@ export async function findExistingDriveAssetsForVideo(
   // Fallback scan across Drive (immune to Drive underscore/prefix tokenization & multiple folders)
   const driveAllQuery = `mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`;
   let pageToken: string | undefined;
-  for (let pageIdx = 0; pageIdx < 2; pageIdx += 1) {
+  for (let pageIdx = 0; pageIdx < 3; pageIdx += 1) {
     const page = await queryDriveFilesPage(accessToken, driveAllQuery, 250, pageToken);
     collected = mergeDriveEntries(collected, page.files);
     const current = evaluate();

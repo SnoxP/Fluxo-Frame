@@ -9,6 +9,7 @@ import {
   Lock,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Terminal,
@@ -77,6 +78,7 @@ interface SimplePipelineViewProps {
   externalDriveDuplicateActionLabel?: string | null;
   onExecuteExternalDriveDuplicateAction?: () => Promise<void> | void;
   onDismissExternalDriveDuplicateNotice?: () => void;
+  onRecheckDrive?: (jobId: string) => Promise<void>;
   onGoogleConnect?: () => Promise<void>;
   onCancelGoogleConnect?: () => void;
   onDismissColabError?: () => void;
@@ -138,6 +140,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   externalDriveDuplicateActionLabel = null,
   onExecuteExternalDriveDuplicateAction,
   onDismissExternalDriveDuplicateNotice,
+  onRecheckDrive,
   onGoogleConnect,
   onCancelGoogleConnect,
   onDismissColabError,
@@ -164,6 +167,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const [uploadErr, setUploadErr] = useState<string | null>(null);
   const [driveReuseNotice, setDriveReuseNotice] = useState<string | null>(null);
   const [applyingAlternateDrive, setApplyingAlternateDrive] = useState(false);
+  const [checkingDrive, setCheckingDrive] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -1096,7 +1100,25 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onRecheckDrive && googleAccessToken && job.hasUploadedSource && !job.hasUploadedResult && !isDraft && (
+                <button
+                  type="button"
+                  data-testid="recheck-drive-btn"
+                  disabled={checkingDrive}
+                  onClick={() => {
+                    setCheckingDrive(true);
+                    void Promise.resolve(onRecheckDrive(job.id)).finally(() => {
+                      setCheckingDrive(false);
+                    });
+                  }}
+                  title="Verificar novamente se a versão interpolada já está pronta no seu Google Drive"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/10 px-3.5 py-2 text-xs font-semibold text-sky-200 transition-all hover:border-sky-300/70 hover:bg-sky-500/20 hover:text-white disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 text-sky-300 ${checkingDrive ? 'animate-spin' : ''}`} />
+                  {checkingDrive ? 'Verificando...' : 'Verificar no Drive'}
+                </button>
+              )}
               {job.status === 'waiting_colab' ? (
                 <button
                   type="button"

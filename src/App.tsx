@@ -60,6 +60,13 @@ import {
   uploadVideoToDrive,
 } from './utils/googleDrive';
 import {
+  AI_STUDIO_RUNNING_RECONCILE_MS,
+  buildAutoDriveReconcileKey,
+  inferMultiplierForTargetFps,
+  shouldAutoReconcileJobFromDrive,
+  shouldKeepLocalJobOverCloudSnapshot,
+} from './utils/driveReconcile';
+import {
   captureAndCacheFirstFrameFromFile,
   deleteCachedJobThumbnail,
 } from './utils/videoThumbnails';
@@ -160,6 +167,9 @@ export default function App() {
   const cleanedCloudIdsRef = useRef<Set<string>>(new Set());
   const uploadingJobIdsRef = useRef<Set<string>>(new Set());
   const hydratedServerIdsRef = useRef<Set<string>>(new Set());
+  const sessionColabStartedIdsRef = useRef<Set<string>>(new Set());
+  const autoDriveCheckRef = useRef<Map<string, number>>(new Map());
+  const autoDriveInFlightIdsRef = useRef<Set<string>>(new Set());
   const firestoreSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const [loading, setLoading] = useState(true);
@@ -455,6 +465,9 @@ export default function App() {
         cleanedCloudIdsRef.current.clear();
         recentlyCreatedIdsRef.current.clear();
         hydratedServerIdsRef.current.clear();
+        sessionColabStartedIdsRef.current.clear();
+        autoDriveCheckRef.current.clear();
+        autoDriveInFlightIdsRef.current.clear();
         for (const timer of firestoreSyncTimersRef.current.values()) {
           clearTimeout(timer);
         }
@@ -507,13 +520,8 @@ export default function App() {
         setJobs((prev) => {
           const merged = visibleCloudJobs.map((cloudJob) => {
             const local = prev.find((p) => p.id === cloudJob.id);
-            if (
-              local &&
-              Date.parse(local.updatedAt) > Date.parse(cloudJob.updatedAt) &&
-              ((local.status === 'running' && cloudJob.status !== 'completed') ||
-                (local.hasUploadedSource && !cloudJob.hasUploadedSource))
-            ) {
-              return local;
+            if (shouldKeepLocalJobOverCloudSnapshot(local, cloudJob)) {
+              return local!;
             }
             return cloudJob;
           });
@@ -581,12 +589,18 @@ export default function App() {
               void createJobInFirestore(uid, sJob).catch(() => {});
             }
           } else if (
-            sJob.status === 'running' ||
-            Date.parse(sJob.updatedAt) > Date.parse(existing.updatedAt) ||
-            (sJob.hasUploadedSource && !existing.hasUploadedSource)
+            !shouldKeepLocalJobOverCloudSnapshot(existing, sJob) &&
+            (sJob.status === 'running' ||
+              Date.parse(sJob.updatedAt) > Date.parse(existing.updatedAt) ||
+              (sJob.hasUploadedResult && !existing.hasUploadedResult) ||
+              (sJob.hasUploadedSource && !existing.hasUploadedSource))
           ) {
             byId.set(sJob.id, sJob);
-            if (isVisible && sJob.hasUploadedSource && !existing.hasUploadedSource) {
+            if (
+              isVisible &&
+              ((sJob.hasUploadedSource && !existing.hasUploadedSource) ||
+                (sJob.hasUploadedResult && !existing.hasUploadedResult))
+            ) {
               scheduleFirestoreSync(sJob, true);
             }
           }
@@ -964,23 +978,35 @@ export default function App() {
           ? buildVideoTitleWithFps(baseSourceName, interpolatedMatch.parsedFps)
           : title;
 
-      const regRes = await fetch(`/api/jobs/${jobId}/drive-reuse-result`, {
+      const payloadJson = JSON.stringify({
+        driveFileId: interpolatedMatch.id,
+        driveFolderId: interpolatedMatch.folderId ?? driveFolderId,
+        fileName: interpolatedMatch.name,
+        fileSizeBytes: interpolatedMatch.sizeBytes > 0 ? interpolatedMatch.sizeBytes : undefined,
+        ...(sourceDriveFileId ? { sourceDriveFileId } : {}),
+        ...(sourceFileName ? { sourceFileName } : {}),
+        ...(typeof sourceSizeBytes === 'number' && sourceSizeBytes >= 0 ? { sourceSizeBytes } : {}),
+        ...(interpolatedMatch.parsedFps > 0 ? { detectedTargetFps: interpolatedMatch.parsedFps } : {}),
+        ...(multiplier ? { multiplier } : {}),
+        codec: resolvedCodec,
+        ...(syncedTitle ? { title: syncedTitle } : {}),
+      });
+
+      await ensureJobHydratedOnServer(jobId);
+      let regRes = await fetch(`/api/jobs/${jobId}/drive-reuse-result`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({
-          driveFileId: interpolatedMatch.id,
-          driveFolderId: interpolatedMatch.folderId ?? driveFolderId,
-          fileName: interpolatedMatch.name,
-          fileSizeBytes: interpolatedMatch.sizeBytes > 0 ? interpolatedMatch.sizeBytes : undefined,
-          ...(sourceDriveFileId ? { sourceDriveFileId } : {}),
-          ...(sourceFileName ? { sourceFileName } : {}),
-          ...(typeof sourceSizeBytes === 'number' && sourceSizeBytes >= 0 ? { sourceSizeBytes } : {}),
-          ...(interpolatedMatch.parsedFps > 0 ? { detectedTargetFps: interpolatedMatch.parsedFps } : {}),
-          ...(multiplier ? { multiplier } : {}),
-          codec: resolvedCodec,
-          ...(syncedTitle ? { title: syncedTitle } : {}),
-        }),
+        body: payloadJson,
       });
+      if (regRes.status === 404) {
+        hydratedServerIdsRef.current.delete(jobId);
+        await ensureJobHydratedOnServer(jobId);
+        regRes = await fetch(`/api/jobs/${jobId}/drive-reuse-result`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: payloadJson,
+        });
+      }
       if (!regRes.ok) {
         const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
         throw new Error(
@@ -991,7 +1017,7 @@ export default function App() {
       applyUpdatedJobState(updated);
       return updated;
     },
-    [authHeaders, applyUpdatedJobState, resolveCodecForDriveMatch]
+    [authHeaders, applyUpdatedJobState, ensureJobHydratedOnServer, resolveCodecForDriveMatch]
   );
 
   const findExistingInterpolatedJobInHistory = useCallback(
@@ -1304,6 +1330,12 @@ export default function App() {
       } catch (err) {
         if (err instanceof GoogleDriveError && err.status === 401) {
           void handleGoogleDisconnectRef.current?.();
+        } else if (err instanceof GoogleDriveError && err.status === 403) {
+          setDriveDuplicateWarning({
+            jobId,
+            message: err.message,
+            needsDriveScopeRefresh: true,
+          });
         }
         throw err;
       }
@@ -1394,7 +1426,7 @@ export default function App() {
 
     try {
       if (file) {
-        await handleUploadSource(created.id, file, () => {}, {
+        const outcome = await handleUploadSource(created.id, file, () => {}, {
           targetFps: created.targetFps,
           codec: created.codec,
           multiplier: created.multiplier,
@@ -1404,6 +1436,10 @@ export default function App() {
           allowInferBestMultiplier: true,
         });
         uploadingJobIdsRef.current.delete(created.id);
+        const latestJob = jobsRef.current.find((j) => j.id === created.id) ?? outcome.job;
+        if (latestJob && isHistoryVisibleJob(latestJob)) {
+          scheduleFirestoreSync(latestJob, true);
+        }
       }
     } catch (err) {
       uploadingJobIdsRef.current.delete(created.id);
@@ -1461,6 +1497,10 @@ export default function App() {
     try {
       const outcome = await handleUploadSource(created.id, file, onProgress, options);
       uploadingJobIdsRef.current.delete(created.id);
+      const latestJob = jobsRef.current.find((j) => j.id === created.id) ?? outcome.job;
+      if (latestJob && isHistoryVisibleJob(latestJob)) {
+        scheduleFirestoreSync(latestJob, true);
+      }
       return outcome;
     } catch (err) {
       uploadingJobIdsRef.current.delete(created.id);
@@ -1669,16 +1709,23 @@ export default function App() {
     setColabAuthError(null);
   }, []);
 
-  const handleGoogleConnect = async (loginHintEmail?: string): Promise<string | null> => {
+  const handleGoogleConnect = async (
+    loginHintEmail?: string,
+    forceConsent = false
+  ): Promise<string | null> => {
     const attemptId = ++googleConnectAttemptRef.current;
     setColabAuthBusy(true);
     setColabAuthError(null);
     try {
       const hint = typeof loginHintEmail === 'string' ? loginHintEmail : googleUser?.email;
-      const { user: gUser, accessToken, idToken, expiresAt } = await googleColabSignIn(hint);
+      const { user: gUser, accessToken, idToken, expiresAt } = await googleColabSignIn({
+        loginHintEmail: hint,
+        forceConsent,
+      });
       if (attemptId !== googleConnectAttemptRef.current) {
         return null;
       }
+      autoDriveCheckRef.current.clear();
       setGoogleUser(gUser);
       setGoogleAccessToken(accessToken);
       setGoogleLoginExpiresAt(expiresAt);
@@ -1724,6 +1771,9 @@ export default function App() {
       cleanedCloudIdsRef.current.clear();
       recentlyCreatedIdsRef.current.clear();
       hydratedServerIdsRef.current.clear();
+      sessionColabStartedIdsRef.current.clear();
+      autoDriveCheckRef.current.clear();
+      autoDriveInFlightIdsRef.current.clear();
       for (const timer of firestoreSyncTimersRef.current.values()) {
         clearTimeout(timer);
       }
@@ -1891,10 +1941,42 @@ export default function App() {
             });
             return;
           }
+
+          if (assets.alternateInterpolatedMatch) {
+            const alt = assets.alternateInterpolatedMatch;
+            setDriveDuplicateWarning({
+              jobId,
+              message: `Aviso: encontramos uma versão já interpolada "${alt.name}" (${alt.parsedFps} fps) no seu Google Drive. Carregue-a direto no site ou ajuste a taxa antes de interpolar novamente.`,
+              alternateDriveResult: alt,
+              alternateSourceDriveId: matchedSourceId,
+              alternateFolderId: matchedFolderId,
+            });
+            return;
+          }
+
+          const scopeStatus = await checkGoogleDriveReadScope(googleAccessToken);
+          if (scopeStatus === 'drive_file_only') {
+            setDriveDuplicateWarning({
+              jobId,
+              message:
+                'Sua sessão Google atual só consegue listar arquivos enviados por este navegador. Se já existe uma versão interpolada deste vídeo no Drive, atualize a permissão abaixo antes de interpolar.',
+              needsDriveScopeRefresh: true,
+            });
+            return;
+          }
         } catch (driveCheckErr) {
           if (driveCheckErr instanceof GoogleDriveError && driveCheckErr.status === 401) {
             void handleGoogleDisconnectRef.current?.();
             throw driveCheckErr;
+          }
+          if (driveCheckErr instanceof GoogleDriveError && driveCheckErr.status === 403) {
+            setDriveDuplicateWarning({
+              jobId,
+              message:
+                'Sua conexão Google atual não tem permissão para listar os vídeos no seu Drive. Atualize a permissão abaixo para verificar se a versão interpolada já existe.',
+              needsDriveScopeRefresh: true,
+            });
+            return;
           }
           // Non-fatal pre-check error; fall through to Colab run
         }
@@ -1917,6 +1999,8 @@ export default function App() {
           );
         }
         const updated = (await res.json()) as VideoJob;
+        sessionColabStartedIdsRef.current.add(updated.id);
+        autoDriveCheckRef.current.delete(buildAutoDriveReconcileKey(updated));
         applyUpdatedJobState(updated);
         return;
       }
@@ -1969,73 +2053,208 @@ export default function App() {
     }
   };
 
-  const recheckDriveAssetsForJob = async (jobId: string, tokenOverride?: string | null) => {
-    const tokenToUse = tokenOverride ?? googleAccessToken;
-    const targetJob = jobsRef.current.find((j) => j.id === jobId);
-    if (!tokenToUse || !targetJob) return;
-
-    const folderId =
-      targetJob.driveFolderId || (await ensureFluxoFrameDriveFolder(tokenToUse));
-    const assets = await findExistingDriveAssetsForVideo(tokenToUse, {
-      fileName: targetJob.fileName,
-      targetFps: targetJob.targetFps,
-      codec: targetJob.codec,
-      multiplier: targetJob.multiplier,
-      sourceFps: targetJob.sourceFps,
-      sourceFpsKnown: true,
-      allowInferBestMultiplier: true,
-      folderId,
-    });
-
-    let matchedInterpolated = assets.interpolatedMatch ?? assets.alternateInterpolatedMatch;
-    let matchedMultiplier = assets.inferredMultiplier ?? targetJob.multiplier;
-    let matchedSourceId = targetJob.sourceDriveFileId ?? assets.sourceMatch?.id;
-    let matchedFolderId = matchedInterpolated?.folderId ?? targetJob.driveFolderId ?? folderId;
-
-    if (!matchedInterpolated) {
-      const historyHit = await findExistingInterpolatedJobInHistory({
-        fileName: targetJob.fileName,
-        targetFps: targetJob.targetFps,
-        codec: targetJob.codec,
-        multiplier: targetJob.multiplier,
-        sourceFps: targetJob.sourceFps,
-        sourceFpsKnown: true,
-        allowInferBestMultiplier: true,
-        excludeJobId: targetJob.id,
-        accessToken: tokenToUse,
-      });
-      if (historyHit) {
-        matchedInterpolated = historyHit.interpolatedMatch;
-        matchedMultiplier = historyHit.inferredMultiplier ?? matchedMultiplier;
-        matchedSourceId = matchedSourceId ?? historyHit.sourceDriveFileId;
-        matchedFolderId = historyHit.driveFolderId ?? matchedFolderId;
+  const recheckDriveAssetsForJob = useCallback(
+    async (
+      jobId: string,
+      tokenOverride?: string | null,
+      opts?: { silentIfNone?: boolean }
+    ): Promise<boolean> => {
+      const tokenToUse = tokenOverride ?? googleAccessToken;
+      const targetJob = jobsRef.current.find((j) => j.id === jobId);
+      if (!tokenToUse || !targetJob || targetJob.hasUploadedResult || !targetJob.fileName.trim()) {
+        return false;
       }
-    }
+      if (autoDriveInFlightIdsRef.current.has(jobId)) {
+        return false;
+      }
+      autoDriveInFlightIdsRef.current.add(jobId);
 
-    if (matchedInterpolated) {
-      await applyExistingInterpolatedDriveResult({
-        jobId: targetJob.id,
-        interpolatedMatch: matchedInterpolated,
-        sourceDriveFileId: matchedSourceId,
-        sourceFileName: targetJob.fileName,
-        sourceSizeBytes: targetJob.fileSizeBytes,
-        driveFolderId: matchedFolderId,
-        multiplier: matchedMultiplier,
-        fallbackCodec: targetJob.codec,
-      });
-      setDriveDuplicateWarning({
-        jobId: targetJob.id,
-        message: `Aviso: o vídeo já interpolado "${matchedInterpolated.name}" (${matchedInterpolated.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto na saída do site.`,
-      });
-      return;
-    }
+      try {
+        await ensureJobHydratedOnServer(jobId);
+        let folderId = targetJob.driveFolderId;
+        if (!folderId) {
+          try {
+            folderId = await ensureFluxoFrameDriveFolder(tokenToUse);
+          } catch (folderErr) {
+            if (folderErr instanceof GoogleDriveError && folderErr.status === 401) {
+              void handleGoogleDisconnectRef.current?.();
+              return false;
+            }
+            if (folderErr instanceof GoogleDriveError && folderErr.status === 403) {
+              setDriveDuplicateWarning({
+                jobId: targetJob.id,
+                message:
+                  'Sua conexão Google atual não tem permissão para listar os vídeos no seu Drive. Atualize a permissão abaixo para carregar o vídeo já interpolado.',
+                needsDriveScopeRefresh: true,
+              });
+              return false;
+            }
+            throw folderErr;
+          }
+        }
 
-    setDriveDuplicateWarning({
-      jobId: targetJob.id,
-      message:
-        'Permissão do Google Drive atualizada, mas nenhuma versão já interpolada para este vídeo foi encontrada no seu Drive.',
-    });
-  };
+        const assets = await findExistingDriveAssetsForVideo(tokenToUse, {
+          fileName: targetJob.fileName,
+          targetFps: targetJob.targetFps,
+          codec: targetJob.codec,
+          multiplier: targetJob.multiplier,
+          sourceFps: targetJob.sourceFps,
+          sourceFpsKnown: true,
+          allowInferBestMultiplier: true,
+          folderId,
+        });
+
+        const requireNonEmpty = opts?.silentIfNone === true && targetJob.status === 'running';
+        let matchedInterpolated =
+          assets.interpolatedMatch && (!requireNonEmpty || assets.interpolatedMatch.sizeBytes > 0)
+            ? assets.interpolatedMatch
+            : null;
+        let matchedMultiplier = assets.inferredMultiplier ?? targetJob.multiplier;
+        let matchedSourceId = targetJob.sourceDriveFileId ?? assets.sourceMatch?.id;
+        let matchedFolderId = matchedInterpolated?.folderId ?? targetJob.driveFolderId ?? folderId;
+
+        if (!matchedInterpolated) {
+          const alt = assets.alternateInterpolatedMatch;
+          if (alt && (!requireNonEmpty || alt.sizeBytes > 0)) {
+            matchedInterpolated = alt;
+            matchedMultiplier =
+              inferMultiplierForTargetFps({
+                parsedFps: alt.parsedFps,
+                sourceFps: targetJob.sourceFps,
+                fallbackMultiplier: targetJob.multiplier,
+              }) ?? matchedMultiplier;
+            matchedFolderId = alt.folderId ?? matchedFolderId;
+          }
+        }
+
+        if (!matchedInterpolated) {
+          const historyHit = await findExistingInterpolatedJobInHistory({
+            fileName: targetJob.fileName,
+            targetFps: targetJob.targetFps,
+            codec: targetJob.codec,
+            multiplier: targetJob.multiplier,
+            sourceFps: targetJob.sourceFps,
+            sourceFpsKnown: true,
+            allowInferBestMultiplier: true,
+            excludeJobId: targetJob.id,
+            accessToken: tokenToUse,
+          });
+          if (historyHit) {
+            matchedInterpolated = historyHit.interpolatedMatch;
+            matchedMultiplier = historyHit.inferredMultiplier ?? matchedMultiplier;
+            matchedSourceId = matchedSourceId ?? historyHit.sourceDriveFileId;
+            matchedFolderId = historyHit.driveFolderId ?? matchedFolderId;
+          }
+        }
+
+        if (matchedInterpolated) {
+          await applyExistingInterpolatedDriveResult({
+            jobId: targetJob.id,
+            interpolatedMatch: matchedInterpolated,
+            sourceDriveFileId: matchedSourceId,
+            sourceFileName: targetJob.fileName,
+            sourceSizeBytes: targetJob.fileSizeBytes,
+            driveFolderId: matchedFolderId,
+            multiplier: matchedMultiplier,
+            fallbackCodec: targetJob.codec,
+          });
+          setDriveDuplicateWarning({
+            jobId: targetJob.id,
+            message: `Aviso: o vídeo já interpolado "${matchedInterpolated.name}" (${matchedInterpolated.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto na saída do site.`,
+          });
+          return true;
+        }
+
+        const driveScopeStatus = await checkGoogleDriveReadScope(tokenToUse);
+        if (driveScopeStatus === 'drive_file_only') {
+          setDriveDuplicateWarning({
+            jobId: targetJob.id,
+            message:
+              'Sua conexão Google atual permite listar apenas arquivos enviados por este navegador. Se a versão interpolada já está no seu Drive, clique abaixo para liberar a leitura completa e verificar.',
+            needsDriveScopeRefresh: true,
+          });
+          return false;
+        }
+
+        if (!opts?.silentIfNone) {
+          setDriveDuplicateWarning({
+            jobId: targetJob.id,
+            message:
+              'Nenhuma versão já interpolada para este vídeo foi encontrada no seu Google Drive ainda.',
+          });
+        }
+        return false;
+      } catch (err) {
+        if (err instanceof GoogleDriveError && err.status === 401) {
+          void handleGoogleDisconnectRef.current?.();
+          return false;
+        }
+        if (err instanceof GoogleDriveError && err.status === 403) {
+          setDriveDuplicateWarning({
+            jobId: targetJob.id,
+            message:
+              'Sua conexão Google atual não tem permissão para listar os vídeos no seu Drive. Atualize a permissão abaixo para carregar o vídeo já interpolado.',
+            needsDriveScopeRefresh: true,
+          });
+          return false;
+        }
+        if (!opts?.silentIfNone) {
+          appendErrorToLogs(targetJob.id, err, {
+            context: 'Falha ao verificar vídeo no Google Drive',
+            syncCloud: false,
+          });
+        }
+        return false;
+      } finally {
+        autoDriveInFlightIdsRef.current.delete(jobId);
+      }
+    },
+    [
+      appendErrorToLogs,
+      applyExistingInterpolatedDriveResult,
+      ensureJobHydratedOnServer,
+      findExistingInterpolatedJobInHistory,
+      googleAccessToken,
+    ]
+  );
+
+  // Automatically reconcile active non-completed jobs (including stuck 2% jobs restored from Firestore) with Drive
+  useEffect(() => {
+    if (restoringGoogleOAuth || !googleAccessToken || !activeJob) return;
+
+    const isAiStudioHost = isAiStudioUrl(window.location.origin);
+    const runCheckIfEligible = () => {
+      const latest = jobsRef.current.find((j) => j.id === activeJob.id);
+      if (!latest) return;
+      const runningLocallyInSession = sessionColabStartedIdsRef.current.has(latest.id);
+      if (
+        !shouldAutoReconcileJobFromDrive({
+          job: latest,
+          workerConnected: workerStatus.connected,
+          runningLocallyInSession,
+          isAiStudioHost,
+        })
+      ) {
+        return;
+      }
+
+      const key = buildAutoDriveReconcileKey(latest);
+      const now = Date.now();
+      const cooldownMs = latest.status === 'running' ? AI_STUDIO_RUNNING_RECONCILE_MS : 120_000;
+      const lastCheckedAt = autoDriveCheckRef.current.get(key) ?? 0;
+      if (now - lastCheckedAt < cooldownMs) return;
+
+      autoDriveCheckRef.current.set(key, now);
+      void recheckDriveAssetsForJob(latest.id, googleAccessToken, { silentIfNone: true });
+    };
+
+    runCheckIfEligible();
+    if (activeJob.status === 'running' && !activeJob.hasUploadedResult) {
+      const timer = setInterval(runCheckIfEligible, AI_STUDIO_RUNNING_RECONCILE_MS);
+      return () => clearInterval(timer);
+    }
+    return undefined;
+  }, [activeJob, googleAccessToken, recheckDriveAssetsForJob, restoringGoogleOAuth, workerStatus.connected]);
 
   const handleGoogleConnectRef = useRef<(() => Promise<void>) | null>(null);
   handleGoogleConnectRef.current = async () => {
@@ -2297,12 +2516,10 @@ export default function App() {
                           if (!warningSnapshot) return;
                           if (warningSnapshot.alternateDriveResult) {
                             const alt = warningSnapshot.alternateDriveResult;
-                            const inferredAltMultiplier = ([2, 4, 8] as const).find((m) => {
-                              const expected = displayedJob.sourceFps * m;
-                              return (
-                                displayedJob.sourceFps > 0 &&
-                                Math.abs(alt.parsedFps - expected) <= Math.max(1.5, expected * 0.15)
-                              );
+                            const inferredAltMultiplier = inferMultiplierForTargetFps({
+                              parsedFps: alt.parsedFps,
+                              sourceFps: displayedJob.sourceFps,
+                              fallbackMultiplier: displayedJob.multiplier,
                             });
                             await applyExistingInterpolatedDriveResult({
                               jobId: displayedJob.id,
@@ -2321,15 +2538,26 @@ export default function App() {
                             return;
                           }
                           if (warningSnapshot.needsDriveScopeRefresh) {
-                            const freshToken = await handleGoogleConnect();
+                            const freshToken = await handleGoogleConnect(googleUser?.email, true);
                             if (freshToken) {
-                              await recheckDriveAssetsForJob(displayedJob.id, freshToken);
+                              await recheckDriveAssetsForJob(displayedJob.id, freshToken, {
+                                silentIfNone: false,
+                              });
                             }
                           }
                         }
                       : undefined
                   }
                   onDismissExternalDriveDuplicateNotice={() => setDriveDuplicateWarning(null)}
+                  onRecheckDrive={
+                    googleAccessToken
+                      ? async (jobId) => {
+                          await recheckDriveAssetsForJob(jobId, googleAccessToken, {
+                            silentIfNone: false,
+                          });
+                        }
+                      : undefined
+                  }
                   onGoogleConnect={handleGoogleConnectStable}
                   onCancelGoogleConnect={handleCancelGoogleConnect}
                   onDismissColabError={() => setColabAuthError(null)}

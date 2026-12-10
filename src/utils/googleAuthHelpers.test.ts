@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   OAUTH_SESSION_TTL_MS,
+  buildGoogleOAuthCustomParameters,
   getRemainingGoogleSessionMs,
   isGoogleSessionActive,
 } from './googleAuthHelpers';
@@ -26,3 +27,22 @@ test('getRemainingGoogleSessionMs clamps cleanly to zero when expired', () => {
   assert.equal(getRemainingGoogleSessionMs(now - 5_000, now), 0);
   assert.equal(getRemainingGoogleSessionMs(null, now), 0);
 });
+
+test('buildGoogleOAuthCustomParameters forces consent screen when refreshing Drive permissions', () => {
+  assert.deepEqual(buildGoogleOAuthCustomParameters(), { prompt: 'select_account' });
+  assert.deepEqual(buildGoogleOAuthCustomParameters({ loginHintEmail: 'user@example.com' }), {
+    login_hint: 'user@example.com',
+  });
+  assert.deepEqual(
+    buildGoogleOAuthCustomParameters({
+      loginHintEmail: 'user@example.com',
+      forceConsent: true,
+    }),
+    {
+      login_hint: 'user@example.com',
+      prompt: 'consent',
+      include_granted_scopes: 'true',
+    }
+  );
+});
+
