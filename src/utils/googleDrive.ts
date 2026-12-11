@@ -695,11 +695,33 @@ export async function fetchDriveFileBlobUrl(
 }
 
 export async function deleteDriveFile(fileId: string, accessToken: string): Promise<void> {
-  const res = await fetch(`${DRIVE_FILES_API}/${encodeURIComponent(fileId)}`, {
+  const url = `${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?supportsAllDrives=true`;
+  const res = await fetch(url, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (res.status === 404) return;
+  if (res.status === 403) {
+    const trashRes = await fetch(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ trashed: true }),
+    });
+    if (trashRes.ok || trashRes.status === 404) return;
+    const errText = await trashRes.text().catch(() => '');
+    if (
+      errText.includes('appNotAuthorizedToFile') ||
+      errText.includes('insufficientFilePermissions')
+    ) {
+      throw new GoogleDriveError(
+        'O Google Drive bloqueou a exclusão automática porque este arquivo foi enviado fora desta sessão do aplicativo. Você pode removê-lo apenas da Biblioteca ou excluí-lo manualmente no Google Drive.',
+        403
+      );
+    }
+  }
   if (!res.ok) {
     throw mapDriveError(res.status, 'Não foi possível excluir o arquivo no Google Drive.');
   }

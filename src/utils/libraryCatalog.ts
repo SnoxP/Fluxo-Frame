@@ -12,7 +12,7 @@ import {
 } from './interpolation';
 
 export type LibraryVideoKind = 'uploaded' | 'interpolated';
-export type LibraryFilterMode = 'all' | 'interpolated' | 'uploaded';
+export type LibraryFilterMode = 'all' | 'interpolated' | 'uploaded' | 'duplicates';
 export type LibrarySortMode = 'newest' | 'fps_desc' | 'name_asc';
 
 export interface LibraryVideoItem {
@@ -28,6 +28,9 @@ export interface LibraryVideoItem {
   fps: number | null;
   sourceFps?: number;
   multiplier?: 2 | 4 | 8;
+  interpolationCount?: number;
+  isDuplicate?: boolean;
+  duplicateGroupCount?: number;
   width?: number;
   height?: number;
   durationSec?: number;
@@ -45,12 +48,14 @@ export interface LibraryVideoItem {
   linkedSourceFileName?: string;
   linkedSourceSizeBytes?: number;
   stemKey: string;
+  canonicalStemKey?: string;
 }
 
 export interface LibrarySummary {
   totalCount: number;
   interpolatedCount: number;
   uploadedCount: number;
+  duplicateCount: number;
   totalBytes: number;
 }
 
@@ -64,6 +69,59 @@ export function normalizeLibraryStemKey(fileName: string): string {
   const parsed = extractStemAndFpsFromFileName(fileName || '');
   const base = parsed.stem || fileName.replace(/\.[^.]+$/, '');
   return base.trim().normalize('NFC').toLowerCase();
+}
+
+export function normalizeCanonicalLibraryStemKey(fileName: string): string {
+  const cleanName = (fileName || '').trim();
+  const dotIdx = cleanName.lastIndexOf('.');
+  const hasExt = dotIdx > 0;
+  const rawBase = hasExt ? cleanName.slice(0, dotIdx) : cleanName;
+  const rawExt = hasExt ? cleanName.slice(dotIdx) : '';
+
+  const stripCopySuffixes = (input: string): string => {
+    let val = input.trim();
+    for (let i = 0; i < 3; i += 1) {
+      const next = val
+        .replace(/\s*\(\s*\d+\s*\)\s*$/i, '')
+        .replace(/(?:[_\-\s]+(?:copy|copia|cópia))(?:\s*\d+)?\s*$/i, '')
+        .trim();
+      if (next === val) break;
+      val = next;
+    }
+    return val;
+  };
+
+  const withoutCopy = stripCopySuffixes(rawBase);
+  const withoutFps = normalizeLibraryStemKey(`${withoutCopy}${rawExt}`);
+  return stripCopySuffixes(withoutFps);
+}
+
+function inferMultiplierFromFps(
+  targetFps: number | null | undefined,
+  sourceFps: number | null | undefined
+): 2 | 4 | 8 | undefined {
+  if (!targetFps || !sourceFps || targetFps <= 0 || sourceFps <= 0) return undefined;
+  const ratio = targetFps / sourceFps;
+  for (const candidate of [2, 4, 8] as const) {
+    if (Math.abs(ratio - candidate) <= candidate * 0.08) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+export function formatInterpolatedStatusLabel(
+  item: Pick<LibraryVideoItem, 'kind' | 'multiplier' | 'interpolationCount'>
+): string {
+  if (item.kind !== 'interpolated') {
+    return 'Original enviado';
+  }
+  const times = Math.max(1, item.interpolationCount ?? 1);
+  const timesLabel = `${times} ${times === 1 ? 'vez' : 'vezes'}`;
+  if (item.multiplier) {
+    return `Interpolado ${item.multiplier}x · ${timesLabel}`;
+  }
+  return `Interpolado · ${timesLabel}`;
 }
 
 function formatCodecBadgeLabel(codec: OutputCodec | undefined, fileName: string, mimeType?: string): string {
@@ -223,6 +281,7 @@ export function buildLibraryCatalog(params: {
         thumbnailLink: df?.thumbnailLink ?? null,
         serverUrl: job.sourceUrl,
         stemKey: normalizeLibraryStemKey(fileName),
+        canonicalStemKey: normalizeCanonicalLibraryStemKey(fileName),
       });
     }
 
@@ -277,6 +336,7 @@ export function buildLibraryCatalog(params: {
         linkedSourceFileName: job.fileName,
         linkedSourceSizeBytes: job.fileSizeBytes,
         stemKey: normalizeLibraryStemKey(job.fileName || fileName),
+        canonicalStemKey: normalizeCanonicalLibraryStemKey(job.fileName || fileName),
       });
     }
   }
@@ -296,6 +356,7 @@ export function buildLibraryCatalog(params: {
     const kind: LibraryVideoKind = isInterpolated ? 'interpolated' : 'uploaded';
     const ts = parseIsoMs(df.modifiedTime || df.createdTime);
     const stemKey = normalizeLibraryStemKey(df.name);
+    const canonicalStemKey = normalizeCanonicalLibraryStemKey(df.name);
     const cleanBase = cleanVideoTitleBase(df.name) || df.name;
     const title =
       kind === 'interpolated' && parsed.fps
@@ -320,33 +381,69 @@ export function buildLibraryCatalog(params: {
       driveFolderId: df.folderId,
       thumbnailLink: df.thumbnailLink ?? null,
       stemKey,
+      canonicalStemKey,
     });
   }
 
   const allItems = Array.from(byKey.values());
-  // Link Drive-only interpolated items to matching uploaded source in the catalog by stemKey
+  // Link Drive-only interpolated items to matching uploaded source in the catalog by stemKey / canonicalStemKey
   const uploadedByStem = new Map<string, LibraryVideoItem>();
   for (const item of allItems) {
-    if (item.kind === 'uploaded' && item.stemKey) {
-      const prev = uploadedByStem.get(item.stemKey);
-      if (!prev || (!prev.driveFileId && item.driveFileId)) {
-        uploadedByStem.set(item.stemKey, item);
+    if (item.kind === 'uploaded') {
+      const lookupKeys = [item.stemKey, item.canonicalStemKey].filter(
+        (k): k is string => Boolean(k)
+      );
+      for (const k of lookupKeys) {
+        const prev = uploadedByStem.get(k);
+        if (!prev || (!prev.driveFileId && item.driveFileId)) {
+          uploadedByStem.set(k, item);
+        }
       }
     }
   }
 
   for (const item of allItems) {
-    if (item.kind === 'interpolated' && !item.linkedSourceDriveFileId && item.stemKey) {
-      const matchedSource = uploadedByStem.get(item.stemKey);
-      if (matchedSource?.driveFileId) {
-        item.linkedSourceDriveFileId = matchedSource.driveFileId;
-        item.linkedSourceFileName = matchedSource.fileName;
-        item.linkedSourceSizeBytes = matchedSource.sizeBytes;
+    if (item.kind === 'interpolated') {
+      const matchedSource =
+        uploadedByStem.get(item.stemKey) ??
+        (item.canonicalStemKey ? uploadedByStem.get(item.canonicalStemKey) : undefined);
+      if (matchedSource) {
+        if (!item.linkedSourceDriveFileId && matchedSource.driveFileId) {
+          item.linkedSourceDriveFileId = matchedSource.driveFileId;
+          item.linkedSourceFileName = matchedSource.fileName;
+          item.linkedSourceSizeBytes = matchedSource.sizeBytes;
+        }
         if (!item.sourceFps && matchedSource.fps) {
           item.sourceFps = matchedSource.fps;
         }
       }
+      if (!item.multiplier && item.fps && item.sourceFps) {
+        item.multiplier = inferMultiplierFromFps(item.fps, item.sourceFps);
+      }
     }
+  }
+
+  // Compute interpolation counts per canonical stem & duplicate groups per (kind, canonicalStem)
+  const interpolatedCountByStem = new Map<string, number>();
+  const duplicateGroupCounts = new Map<string, number>();
+
+  for (const item of allItems) {
+    const canon = item.canonicalStemKey || item.stemKey || item.id;
+    item.canonicalStemKey = canon;
+    const groupKey = `${item.kind}:${canon}`;
+    duplicateGroupCounts.set(groupKey, (duplicateGroupCounts.get(groupKey) ?? 0) + 1);
+    if (item.kind === 'interpolated') {
+      interpolatedCountByStem.set(canon, (interpolatedCountByStem.get(canon) ?? 0) + 1);
+    }
+  }
+
+  for (const item of allItems) {
+    const canon = item.canonicalStemKey || item.stemKey || item.id;
+    const groupKey = `${item.kind}:${canon}`;
+    const groupCount = duplicateGroupCounts.get(groupKey) ?? 1;
+    item.duplicateGroupCount = groupCount;
+    item.isDuplicate = groupCount > 1;
+    item.interpolationCount = interpolatedCountByStem.get(canon) ?? (item.kind === 'interpolated' ? 1 : 0);
   }
 
   return allItems.sort((a, b) => {
@@ -367,6 +464,7 @@ export function filterAndSortLibraryItems(
   const filtered = items.filter((item) => {
     if (opts.filter === 'interpolated' && item.kind !== 'interpolated') return false;
     if (opts.filter === 'uploaded' && item.kind !== 'uploaded') return false;
+    if (opts.filter === 'duplicates' && !item.isDuplicate) return false;
     if (!q) return true;
     return (
       item.title.toLowerCase().includes(q) ||
@@ -386,6 +484,28 @@ export function filterAndSortLibraryItems(
     });
   } else if (opts.sort === 'name_asc') {
     sorted.sort((a, b) => a.title.localeCompare(b.title, 'pt-BR', { sensitivity: 'base' }));
+  } else if (opts.filter === 'duplicates') {
+    // Group duplicates sharing the same canonicalStemKey side-by-side (newest group first)
+    const groupNewestTs = new Map<string, number>();
+    for (const item of sorted) {
+      const gKey = `${item.kind}:${item.canonicalStemKey || item.stemKey}`;
+      const prev = groupNewestTs.get(gKey) ?? 0;
+      if (item.timestampMs > prev) {
+        groupNewestTs.set(gKey, item.timestampMs);
+      }
+    }
+    sorted.sort((a, b) => {
+      const ga = `${a.kind}:${a.canonicalStemKey || a.stemKey}`;
+      const gb = `${b.kind}:${b.canonicalStemKey || b.stemKey}`;
+      if (ga !== gb) {
+        const ta = groupNewestTs.get(ga) ?? 0;
+        const tb = groupNewestTs.get(gb) ?? 0;
+        if (tb !== ta) return tb - ta;
+        return ga.localeCompare(gb, 'pt-BR');
+      }
+      if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
+      return a.fileName.localeCompare(b.fileName, 'pt-BR');
+    });
   } else {
     sorted.sort((a, b) => {
       if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
@@ -398,12 +518,16 @@ export function filterAndSortLibraryItems(
 export function computeLibrarySummary(items: LibraryVideoItem[]): LibrarySummary {
   let interpolatedCount = 0;
   let uploadedCount = 0;
+  let duplicateCount = 0;
   let totalBytes = 0;
   for (const item of items) {
     if (item.kind === 'interpolated') {
       interpolatedCount += 1;
     } else {
       uploadedCount += 1;
+    }
+    if (item.isDuplicate) {
+      duplicateCount += 1;
     }
     if (item.sizeBytes > 0) {
       totalBytes += item.sizeBytes;
@@ -413,6 +537,7 @@ export function computeLibrarySummary(items: LibraryVideoItem[]): LibrarySummary
     totalCount: items.length,
     interpolatedCount,
     uploadedCount,
+    duplicateCount,
     totalBytes,
   };
 }

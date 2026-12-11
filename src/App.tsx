@@ -1584,6 +1584,13 @@ export default function App() {
         for (const fid of driveIds) {
           await deleteDriveFile(fid, googleAccessToken);
         }
+        if (driveIds.length > 0) {
+          const removedSet = new Set(driveIds);
+          setDriveLibraryFiles((prev) => prev.filter((f) => !removedSet.has(f.id)));
+          for (const fid of driveIds) {
+            void deleteCachedJobThumbnail(`drive_${fid}`);
+          }
+        }
       }
 
       const res = await fetch(`/api/jobs/${targetJob.id}`, {
@@ -2498,6 +2505,119 @@ export default function App() {
     [applyExistingInterpolatedDriveResult, applyUpdatedJobState, authHeaders, navigateTo]
   );
 
+  const handleDeleteLibraryItem = useCallback(
+    async (item: LibraryVideoItem, alsoDeleteFromDrive: boolean) => {
+      if (alsoDeleteFromDrive) {
+        if (!item.driveFileId) {
+          throw new Error('Este vídeo não possui arquivo vinculado no Google Drive.');
+        }
+        if (!googleAccessToken) {
+          throw new Error('Conecte sua conta Google para excluir arquivos do Google Drive.');
+        }
+        await deleteDriveFile(item.driveFileId, googleAccessToken);
+        const deletedDriveId = item.driveFileId;
+        setDriveLibraryFiles((prev) => prev.filter((f) => f.id !== deletedDriveId));
+        void deleteCachedJobThumbnail(`drive_${deletedDriveId}`);
+      }
+
+      const affectedJobs = jobsRef.current.filter((job) => {
+        if (item.kind === 'uploaded') {
+          return (
+            (item.driveFileId && job.sourceDriveFileId === item.driveFileId) ||
+            (item.serverUrl && job.sourceUrl === item.serverUrl) ||
+            (!item.driveFileId && !item.serverUrl && job.id === item.jobId)
+          );
+        }
+        return (
+          (item.driveFileId && job.resultDriveFileId === item.driveFileId) ||
+          (item.serverUrl && job.resultUrl === item.serverUrl) ||
+          (!item.driveFileId && !item.serverUrl && job.id === item.jobId)
+        );
+      });
+
+      if (item.jobId && !affectedJobs.some((j) => j.id === item.jobId)) {
+        const direct = jobsRef.current.find((j) => j.id === item.jobId);
+        if (direct) {
+          const matchesKindField =
+            item.kind === 'uploaded'
+              ? !item.driveFileId || direct.sourceDriveFileId === item.driveFileId
+              : !item.driveFileId || direct.resultDriveFileId === item.driveFileId;
+          if (matchesKindField) {
+            affectedJobs.push(direct);
+          }
+        }
+      }
+
+      for (const job of affectedJobs) {
+        const pendingSyncTimer = firestoreSyncTimersRef.current.get(job.id);
+        if (pendingSyncTimer) {
+          clearTimeout(pendingSyncTimer);
+          firestoreSyncTimersRef.current.delete(job.id);
+        }
+
+        const keepsCounterpart =
+          item.kind === 'interpolated'
+            ? Boolean(job.hasUploadedSource && (job.sourceDriveFileId || job.sourceUrl))
+            : Boolean(job.hasUploadedResult && (job.resultDriveFileId || job.resultUrl));
+
+        if (keepsCounterpart) {
+          await ensureJobHydratedOnServer(job.id);
+          const patchBody = item.kind === 'interpolated' ? { clearResult: true } : { clearSource: true };
+          const sendPatch = () =>
+            fetch(`/api/jobs/${job.id}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
+              body: JSON.stringify(patchBody),
+            });
+          let patchRes = await sendPatch();
+          if (patchRes.status === 404) {
+            hydratedServerIdsRef.current.delete(job.id);
+            await ensureJobHydratedOnServer(job.id);
+            patchRes = await sendPatch();
+          }
+          if (!patchRes.ok) {
+            const errBody = (await patchRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errBody.error || 'Não foi possível atualizar a tarefa após excluir o vídeo.'
+            );
+          }
+          const updated = (await patchRes.json()) as VideoJob;
+          applyUpdatedJobState(updated);
+        } else {
+          const delRes = await fetch(`/api/jobs/${job.id}`, {
+            method: 'DELETE',
+            headers: {
+              ...authHeaders(),
+              ...(job.token ? { 'X-Job-Token': job.token } : {}),
+            },
+          });
+          if (!delRes.ok && delRes.status !== 404) {
+            const errBody = (await delRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errBody.error || 'Não foi possível excluir a tarefa da Biblioteca.');
+          }
+          if (googleUserRef.current) {
+            await deleteJobFromFirestore(googleUserRef.current.uid, job.id);
+          }
+          sessionJobIdsRef.current.delete(job.id);
+          syncedCloudIdsRef.current.delete(job.id);
+          hydratedServerIdsRef.current.delete(job.id);
+          recentlyCreatedIdsRef.current.delete(job.id);
+          void deleteCachedJobThumbnail(job.id);
+          setJobs((prev) => {
+            const next = prev.filter((j) => j.id !== job.id);
+            setActiveJobId((curr) => {
+              if (curr !== job.id) return curr;
+              const nextHistory = next.filter(isHistoryVisibleJob);
+              return nextHistory[0]?.id ?? null;
+            });
+            return next;
+          });
+        }
+      }
+    },
+    [applyUpdatedJobState, authHeaders, ensureJobHydratedOnServer, googleAccessToken]
+  );
+
   if (routePath === '/privacidade') {
     return <LegalPage mode="privacy" onNavigate={navigateTo} />;
   }
@@ -2666,6 +2786,7 @@ export default function App() {
                   navigateTo('/');
                 }}
                 onOpenInStudio={handleOpenLibraryItemInStudio}
+                onDeleteItem={handleDeleteLibraryItem}
               />
             ) : loading ? (
               <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">

@@ -2861,7 +2861,10 @@ async function startServer() {
       return res.status(409).json({ error: 'Não é possível alterar parâmetros durante o processamento.' });
     }
 
-    const patch = req.body as Partial<CreateJobPayload>;
+    const patch = req.body as Partial<CreateJobPayload> & {
+      clearSource?: boolean;
+      clearResult?: boolean;
+    };
     const sourceFps = patch.sourceFps ? Math.max(1, Math.min(240, Number(patch.sourceFps))) : existing.sourceFps;
     const multiplier =
       patch.multiplier === 2 || patch.multiplier === 4 || patch.multiplier === 8
@@ -2888,7 +2891,7 @@ async function startServer() {
     });
 
     const now = new Date().toISOString();
-    const updated: VideoJob = {
+    let updated: VideoJob = {
       ...existing,
       title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
       fileName: patch.fileName !== undefined ? patch.fileName.trim() || existing.fileName : existing.fileName,
@@ -2918,6 +2921,47 @@ async function startServer() {
       totalTargetFrames: specs.outputFrames,
       updatedAt: now,
     };
+
+    if (patch.clearResult) {
+      stopSimulation(existing.id);
+      updated = {
+        ...updated,
+        hasUploadedResult: false,
+        resultDriveFileId: undefined,
+        resultFileName: undefined,
+        resultSizeBytes: undefined,
+        resultUrl: undefined,
+        completedAt: undefined,
+        status: 'waiting_colab',
+        stage: 'idle',
+        progressPercent: 0,
+        currentFrame: 0,
+        processingFps: 0,
+        etaSeconds: null,
+        queuedForWorker: false,
+      };
+      try {
+        const resultFile = resolveUploadPath(`${existing.id}_result.mp4`);
+        if (fs.existsSync(resultFile)) fs.unlinkSync(resultFile);
+      } catch {
+        // Ignore invalid path
+      }
+    }
+
+    if (patch.clearSource) {
+      updated = {
+        ...updated,
+        hasUploadedSource: false,
+        sourceDriveFileId: undefined,
+        sourceUrl: undefined,
+      };
+      try {
+        const sourceFile = resolveUploadPath(`${existing.id}_source.mp4`);
+        if (fs.existsSync(sourceFile)) fs.unlinkSync(sourceFile);
+      } catch {
+        // Ignore invalid path
+      }
+    }
 
     jobs[idx] = updated;
     saveJobs(jobs);

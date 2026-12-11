@@ -6,7 +6,9 @@ import {
   buildLibraryCatalog,
   computeLibrarySummary,
   filterAndSortLibraryItems,
+  formatInterpolatedStatusLabel,
   isSupportedLibraryMediaFile,
+  normalizeCanonicalLibraryStemKey,
 } from './libraryCatalog';
 
 function makeJob(overrides: Partial<VideoJob> = {}): VideoJob {
@@ -234,3 +236,143 @@ test('filterAndSortLibraryItems supports filtering by kind, search query, and so
   assert.equal(onlyUploadedAlpha[0].kind, 'uploaded');
   assert.equal(onlyUploadedAlpha[0].fileName, 'alpha.mp4');
 });
+
+test('normalizeCanonicalLibraryStemKey strips FPS and copy suffixes and formats interpolation counts cleanly', () => {
+  assert.equal(normalizeCanonicalLibraryStemKey('cena_luta_59.94fps (1).mp4'), 'cena_luta');
+  assert.equal(normalizeCanonicalLibraryStemKey('cena_luta - Copy.mp4'), 'cena_luta');
+  assert.equal(normalizeCanonicalLibraryStemKey('cena_luta_copia 2.mp4'), 'cena_luta');
+
+  assert.equal(
+    formatInterpolatedStatusLabel({ kind: 'uploaded', multiplier: undefined, interpolationCount: 3 }),
+    'Original enviado'
+  );
+  assert.equal(
+    formatInterpolatedStatusLabel({ kind: 'interpolated', multiplier: 4, interpolationCount: 1 }),
+    'Interpolado 4x · 1 vez'
+  );
+  assert.equal(
+    formatInterpolatedStatusLabel({ kind: 'interpolated', multiplier: 2, interpolationCount: 3 }),
+    'Interpolado 2x · 3 vezes'
+  );
+  assert.equal(
+    formatInterpolatedStatusLabel({ kind: 'interpolated', multiplier: undefined, interpolationCount: 2 }),
+    'Interpolado · 2 vezes'
+  );
+});
+
+test('buildLibraryCatalog tracks interpolationCount, distinguishes clean pairs from duplicates, and groups duplicates', () => {
+  const cleanPairJob = makeJob({
+    id: 'job_clean',
+    title: 'Cena Limpa 60fps',
+    fileName: 'limpa.mp4',
+    sourceFps: 30,
+    multiplier: 2,
+    targetFps: 60,
+    sourceDriveFileId: 'drv_limpa_src',
+    resultDriveFileId: 'drv_limpa_60',
+    resultFileName: 'limpa_60fps.mp4',
+    hasUploadedSource: true,
+    hasUploadedResult: true,
+    status: 'completed',
+    createdAt: '2026-10-01T10:00:00.000Z',
+    completedAt: '2026-10-01T10:05:00.000Z',
+  });
+
+  const repeatedJob2x = makeJob({
+    id: 'job_rep_2x',
+    title: 'Batalha 47.96fps',
+    fileName: 'batalha.mp4',
+    sourceFps: 23.98,
+    multiplier: 2,
+    targetFps: 47.96,
+    sourceDriveFileId: 'drv_bat_src',
+    resultDriveFileId: 'drv_bat_48',
+    resultFileName: 'batalha_47.96fps.mp4',
+    hasUploadedSource: true,
+    hasUploadedResult: true,
+    status: 'completed',
+    createdAt: '2026-10-02T10:00:00.000Z',
+    completedAt: '2026-10-02T10:05:00.000Z',
+  });
+
+  const repeatedJob4x = makeJob({
+    id: 'job_rep_4x',
+    title: 'Batalha 95.92fps',
+    fileName: 'batalha.mp4',
+    sourceFps: 23.98,
+    multiplier: 4,
+    targetFps: 95.92,
+    sourceDriveFileId: 'drv_bat_src',
+    resultDriveFileId: 'drv_bat_96',
+    resultFileName: 'batalha_95.92fps.mp4',
+    hasUploadedSource: true,
+    hasUploadedResult: true,
+    status: 'completed',
+    createdAt: '2026-10-02T12:00:00.000Z',
+    completedAt: '2026-10-02T12:05:00.000Z',
+  });
+
+  const driveFiles: DriveLibraryFileEntry[] = [
+    {
+      id: 'drv_bat_src_copy',
+      name: 'batalha (1).mp4',
+      sizeBytes: 5_000_000,
+      mimeType: 'video/mp4',
+      modifiedTime: '2026-10-03T08:00:00.000Z',
+    },
+    {
+      id: 'drv_bat_191_drive_only',
+      name: 'batalha_191.84fps.mp4',
+      sizeBytes: 20_000_000,
+      mimeType: 'video/mp4',
+      modifiedTime: '2026-10-03T09:00:00.000Z',
+    },
+  ];
+
+  const catalog = buildLibraryCatalog({
+    jobs: [cleanPairJob, repeatedJob2x, repeatedJob4x],
+    driveFiles,
+  });
+
+  // Clean 1:1 pair must NOT be marked as duplicate
+  const cleanSrc = catalog.find((i) => i.driveFileId === 'drv_limpa_src');
+  const cleanOut = catalog.find((i) => i.driveFileId === 'drv_limpa_60');
+  assert.ok(cleanSrc && cleanOut);
+  assert.equal(cleanSrc.isDuplicate, false);
+  assert.equal(cleanOut.isDuplicate, false);
+  assert.equal(cleanOut.interpolationCount, 1);
+
+  // Repeated outputs (2x job + 4x job + 8x drive_only) => interpolationCount === 3
+  const batOut4x = catalog.find((i) => i.driveFileId === 'drv_bat_96');
+  const batOut8x = catalog.find((i) => i.driveFileId === 'drv_bat_191_drive_only');
+  assert.ok(batOut4x && batOut8x);
+  assert.equal(batOut4x.interpolationCount, 3);
+  assert.equal(batOut8x.interpolationCount, 3);
+  assert.equal(batOut8x.multiplier, 8);
+  assert.equal(batOut4x.isDuplicate, true);
+  assert.equal(batOut4x.duplicateGroupCount, 3);
+
+  // Uploaded copies ("batalha.mp4" + "batalha (1).mp4") => 2 duplicates
+  const batSrc = catalog.find((i) => i.driveFileId === 'drv_bat_src');
+  const batSrcCopy = catalog.find((i) => i.driveFileId === 'drv_bat_src_copy');
+  assert.ok(batSrc && batSrcCopy);
+  assert.equal(batSrc.isDuplicate, true);
+  assert.equal(batSrcCopy.isDuplicate, true);
+  assert.equal(batSrc.duplicateGroupCount, 2);
+
+  const summary = computeLibrarySummary(catalog);
+  assert.equal(summary.duplicateCount, 5);
+
+  const dupFiltered = filterAndSortLibraryItems(catalog, {
+    filter: 'duplicates',
+    query: '',
+    sort: 'newest',
+  });
+  assert.equal(dupFiltered.length, 5);
+  assert.ok(dupFiltered.every((i) => i.isDuplicate));
+  // Side-by-side grouping keeps all 3 interpolated batalha items contiguous and all 2 uploaded batalha items contiguous
+  assert.equal(dupFiltered[0].kind, dupFiltered[1].kind);
+  assert.equal(dupFiltered[1].kind, dupFiltered[2].kind);
+  assert.equal(dupFiltered[3].kind, dupFiltered[4].kind);
+});
+

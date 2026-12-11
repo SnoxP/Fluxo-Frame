@@ -13,6 +13,7 @@ import {
   Repeat,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { VideoJob } from '../types/interpolation';
@@ -25,6 +26,7 @@ import {
   buildLibraryCatalog,
   computeLibrarySummary,
   filterAndSortLibraryItems,
+  formatInterpolatedStatusLabel,
 } from '../utils/libraryCatalog';
 import {
   extractFirstFrameFromDriveFile,
@@ -50,6 +52,7 @@ interface LibraryPageProps {
   onGoogleConnect: () => void;
   onOpenNewModal: () => void;
   onOpenInStudio: (item: LibraryVideoItem) => Promise<void>;
+  onDeleteItem: (item: LibraryVideoItem, alsoDeleteFromDrive: boolean) => Promise<void>;
 }
 
 interface CachedThumbEntry {
@@ -96,6 +99,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onGoogleConnect,
   onOpenNewModal,
   onOpenInStudio,
+  onDeleteItem,
 }) => {
   const [filter, setFilter] = useState<LibraryFilterMode>('all');
   const [sort, setSort] = useState<LibrarySortMode>('newest');
@@ -103,6 +107,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
   const [downloadingItemId, setDownloadingItemId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  // Delete confirmation modal state
+  const [pendingDeleteItem, setPendingDeleteItem] = useState<LibraryVideoItem | null>(null);
+  const [deletingItem, setDeletingItem] = useState(false);
+  const [deleteItemError, setDeleteItemError] = useState<string | null>(null);
 
   // Preview modal state
   const [previewItem, setPreviewItem] = useState<LibraryVideoItem | null>(null);
@@ -387,7 +396,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   }, [previewItem, googleAccessToken]);
 
   useEffect(() => {
-    if (!previewItem) return;
+    if (!previewItem || pendingDeleteItem) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPreviewItem(null);
@@ -395,7 +404,19 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [previewItem]);
+  }, [previewItem, pendingDeleteItem]);
+
+  useEffect(() => {
+    if (!pendingDeleteItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingItem) {
+        setPendingDeleteItem(null);
+        setDeleteItemError(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingDeleteItem, deletingItem]);
 
   const handleOpenItem = async (item: LibraryVideoItem) => {
     setActionError(null);
@@ -449,12 +470,38 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     }
   };
 
+  const handleConfirmDelete = async (alsoDeleteFromDrive: boolean) => {
+    if (!pendingDeleteItem || deletingItem) return;
+    const target = pendingDeleteItem;
+    setDeletingItem(true);
+    setDeleteItemError(null);
+    setActionError(null);
+    try {
+      await onDeleteItem(target, alsoDeleteFromDrive);
+      setPendingDeleteItem(null);
+      if (previewItem?.id === target.id) {
+        setPreviewItem(null);
+      }
+    } catch (err) {
+      setDeleteItemError(
+        err instanceof Error ? err.message : 'Não foi possível excluir este vídeo.'
+      );
+    } finally {
+      setDeletingItem(false);
+    }
+  };
+
   const summaryParts = useMemo(() => {
     const parts: string[] = [
       `${summary.totalCount} ${summary.totalCount === 1 ? 'vídeo' : 'vídeos'}`,
       `${summary.interpolatedCount} ${summary.interpolatedCount === 1 ? 'interpolado' : 'interpolados'}`,
       `${summary.uploadedCount} ${summary.uploadedCount === 1 ? 'original' : 'originais'}`,
     ];
+    if (summary.duplicateCount > 0) {
+      parts.push(
+        `${summary.duplicateCount} ${summary.duplicateCount === 1 ? 'repetido' : 'repetidos'}`
+      );
+    }
     if (summary.totalBytes > 0) {
       parts.push(formatBytes(summary.totalBytes));
     }
@@ -590,13 +637,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             <div
               role="tablist"
               aria-label="Filtrar biblioteca por tipo de vídeo"
-              className="grid grid-cols-3 gap-1.5 sm:inline-flex"
+              className="grid grid-cols-2 gap-1.5 sm:inline-flex sm:flex-wrap"
             >
               {(
                 [
                   { key: 'all', label: `Todos (${summary.totalCount})` },
                   { key: 'interpolated', label: `Interpolados (${summary.interpolatedCount})` },
                   { key: 'uploaded', label: `Originais (${summary.uploadedCount})` },
+                  { key: 'duplicates', label: `Repetidos (${summary.duplicateCount})` },
                 ] as const
               ).map((tab) => {
                 const selected = filter === tab.key;
@@ -779,13 +827,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     <div className="flex flex-1 flex-col p-4">
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <span
-                          className={`font-semibold tracking-wide ${
+                          data-testid="library-card-status"
+                          className={`min-w-0 truncate font-semibold tracking-wide ${
                             isInterp ? 'text-emerald-400' : 'text-sky-400'
                           }`}
                         >
-                          {isInterp ? 'Interpolado' : 'Original enviado'}
+                          {formatInterpolatedStatusLabel(item)}
                         </span>
-                        <span className="text-slate-500 truncate">
+                        <span className="shrink-0 text-slate-500">
+                          {item.isDuplicate ? 'Repetido · ' : ''}
                           {item.driveFileId ? 'Google Drive' : 'Servidor'}
                         </span>
                       </div>
@@ -851,6 +901,21 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                             <Download className="h-4 w-4" aria-hidden="true" />
                           )}
                         </button>
+
+                        <button
+                          type="button"
+                          data-testid="library-delete-btn"
+                          disabled={deletingItem}
+                          onClick={() => {
+                            setDeleteItemError(null);
+                            setPendingDeleteItem(item);
+                          }}
+                          aria-label={`Excluir ${item.fileName}`}
+                          title={`Excluir ${item.fileName}`}
+                          className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90 text-slate-300 transition-colors hover:border-rose-400/55 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-55 shrink-0"
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        </button>
                         </div>
                       </div>
                     </div>
@@ -884,7 +949,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   {previewItem.title}
                 </h2>
                 <p className="mt-0.5 truncate text-xs text-slate-400 tabular-nums">
-                  {previewItem.kind === 'interpolated' ? 'Interpolado' : 'Original enviado'}
+                  {formatInterpolatedStatusLabel(previewItem)}
                   {previewItem.fps ? ` · ${previewItem.fps} fps` : ''}
                   {` · ${previewItem.codecLabel}`}
                   {previewItem.sizeBytes > 0 ? ` · ${formatBytes(previewItem.sizeBytes)}` : ''}
@@ -954,6 +1019,20 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  data-testid="library-preview-delete-btn"
+                  disabled={deletingItem}
+                  onClick={() => {
+                    setDeleteItemError(null);
+                    setPendingDeleteItem(previewItem);
+                  }}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-950/30 px-3.5 py-2 text-xs font-semibold text-rose-200 transition-colors hover:border-rose-400/70 hover:bg-rose-900/45 hover:text-white disabled:opacity-55 whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Excluir
+                </button>
+
+                <button
+                  type="button"
                   disabled={downloadingItemId === previewItem.id}
                   onClick={() => void handleDownloadItem(previewItem)}
                   className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-sky-400/50 hover:text-white disabled:opacity-55 whitespace-nowrap"
@@ -972,6 +1051,126 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   {previewItem.kind === 'interpolated' ? 'Abrir no Estúdio' : 'Interpolar no Estúdio'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {pendingDeleteItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="library-delete-title"
+          data-testid="library-delete-modal"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4"
+          onClick={() => {
+            if (!deletingItem) {
+              setPendingDeleteItem(null);
+              setDeleteItemError(null);
+            }
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-indigo-300/[0.18] bg-[#0B1022] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-rose-400/35 bg-rose-500/15 text-rose-300">
+                <Trash2 className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <h2 id="library-delete-title" className="font-display text-base font-semibold text-white">
+                  Excluir vídeo da Biblioteca
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                  {pendingDeleteItem.driveFileId ? (
+                    <>
+                      Este arquivo também será removido da pasta{' '}
+                      <strong className="text-white">FluxoFrame</strong> no seu Google Drive.
+                    </>
+                  ) : (
+                    'Esta ação removerá o vídeo da sua Biblioteca e do histórico.'
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 space-y-1 rounded-xl border border-indigo-300/[0.1] bg-[#070B1A] p-3 text-xs text-slate-300">
+              <p className="truncate font-semibold text-white" title={pendingDeleteItem.title}>
+                {pendingDeleteItem.title}
+              </p>
+              <p className="truncate font-mono text-[11px] text-slate-400" title={pendingDeleteItem.fileName}>
+                {pendingDeleteItem.fileName}
+              </p>
+              <p className="text-[11px] text-slate-400 tabular-nums">
+                {formatInterpolatedStatusLabel(pendingDeleteItem)}
+                {pendingDeleteItem.sizeBytes > 0 ? ` · ${formatBytes(pendingDeleteItem.sizeBytes)}` : ''}
+                {pendingDeleteItem.driveFileId ? ' · Google Drive' : ' · Servidor'}
+              </p>
+            </div>
+
+            {pendingDeleteItem.driveFileId && !googleAccessToken && (
+              <p className="mt-3 text-xs leading-relaxed text-amber-300">
+                Conecte sua conta Google para confirmar a exclusão permanente no Google Drive.
+              </p>
+            )}
+
+            {deleteItemError && (
+              <p role="alert" className="mt-3 text-xs font-medium leading-relaxed text-rose-400">
+                {deleteItemError}
+              </p>
+            )}
+
+            <div className="mt-5 flex flex-col gap-2">
+              {pendingDeleteItem.driveFileId ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="library-delete-confirm-drive-btn"
+                    disabled={deletingItem || !googleAccessToken}
+                    onClick={() => void handleConfirmDelete(true)}
+                    className="btn-danger-glow inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white transition-all disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {deletingItem && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                    {deletingItem ? 'Excluindo...' : 'Excluir da Biblioteca e do Drive'}
+                  </button>
+                  {pendingDeleteItem.jobId && pendingDeleteItem.origin !== 'drive_only' && (
+                    <button
+                      type="button"
+                      data-testid="library-delete-confirm-library-only-btn"
+                      disabled={deletingItem}
+                      onClick={() => void handleConfirmDelete(false)}
+                      className="min-h-[40px] w-full rounded-xl border border-indigo-300/[0.18] bg-[#121933] px-4 py-2.5 text-xs font-semibold text-slate-200 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-50"
+                    >
+                      Desvincular do histórico (manter no Drive)
+                    </button>
+                  )}
+                </>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="library-delete-confirm-local-btn"
+                  disabled={deletingItem}
+                  onClick={() => void handleConfirmDelete(false)}
+                  className="btn-danger-glow inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold text-white transition-all disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {deletingItem && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  {deletingItem ? 'Excluindo...' : 'Excluir vídeo'}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="library-delete-cancel-btn"
+                disabled={deletingItem}
+                onClick={() => {
+                  setPendingDeleteItem(null);
+                  setDeleteItemError(null);
+                }}
+                className="min-h-[40px] w-full rounded-xl px-4 py-2 text-xs font-medium text-slate-400 transition-colors hover:text-white disabled:opacity-50"
+              >
+                Cancelar
+              </button>
             </div>
           </div>
         </div>
