@@ -1104,12 +1104,17 @@ _last_progress_log_ts = 0.0
 _last_http_report_ts = 0.0
 _last_sent_log_line = ""
 _colab_log_history = []
+_state_dir = "/content" if os.path.isdir("/content") else "."
+_safe_job_slug = re.sub(r"[^a-zA-Z0-9_-]", "", JOB_ID) or "default"
+STATE_FILE = os.path.join(_state_dir, f"_fluxo_state_{_safe_job_slug}.json")
+_state_seq = 0
+_state_logs = []
 _cached_colab_drive_token = None
 _report_lock = threading.Lock()
 _http_session = requests.Session()
 _gpu_stats_cache = {"ts": 0.0, "val": ("GPU", 0, 0)}
 _nvenc_ok_cache = None
-_hb_state = {"active": False, "stage": "connecting_gpu", "pct": 5.0, "cur_frame": 0, "tot_frames": ${job.totalTargetFrames}, "fps": 0.0, "eta": None, "cur_part": None, "tot_parts": None}
+_hb_state = {"active": False, "stage": "connecting_gpu", "pct": 5.0, "cur_frame": 0, "tot_frames": ${job.totalTargetFrames}, "fps": 0.0, "eta": None, "cur_part": None, "tot_parts": None, "source_fps": None, "result_drive_id": None, "result_file_name": None, "result_size_bytes": None}
 
 def has_module(mod_name):
     try:
@@ -1843,8 +1848,8 @@ def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_n
 class JobCanceledError(Exception):
     pass
 
-def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False, heartbeat_only=False):
-    global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line
+def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False, heartbeat_only=False, result_drive_id=None, result_file_name=None, result_size_bytes=None):
+    global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line, _state_seq
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
         "connecting_gpu": "Conectando GPU",
@@ -1865,6 +1870,15 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
     effective_log = log
     should_post_http = True
     with _report_lock:
+        if source_fps is not None:
+            _hb_state["source_fps"] = round(float(source_fps), 2)
+        if result_drive_id:
+            _hb_state["result_drive_id"] = str(result_drive_id)
+        if result_file_name:
+            _hb_state["result_file_name"] = str(result_file_name)
+        if result_size_bytes is not None:
+            _hb_state["result_size_bytes"] = int(result_size_bytes)
+
         if not heartbeat_only and status == "running":
             _hb_state["stage"] = stage
             _hb_state["pct"] = pct
@@ -1887,6 +1901,43 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
                 del _colab_log_history[:-120]
         else:
             effective_log = None
+
+        _state_seq += 1
+        if effective_log:
+            _state_logs.append({"seq": _state_seq, "level": level, "message": effective_log})
+            if len(_state_logs) > 40:
+                del _state_logs[:-40]
+
+        state_snapshot = {
+            "seq": _state_seq,
+            "status": status,
+            "stage": stage,
+            "progressPercent": round(float(pct), 1),
+            "currentFrame": int(current_frame),
+            "totalTargetFrames": int(total_frames),
+            "processingFps": round(float(proc_fps), 1),
+            "etaSeconds": eta,
+            "gpuName": gpu_name,
+            "vramUsedMb": vram_used,
+            "vramTotalMb": vram_total,
+            "sourceFps": _hb_state.get("source_fps"),
+            "currentPart": int(cur_part) if cur_part is not None else None,
+            "totalParts": int(tot_parts) if tot_parts is not None else None,
+            "errorMessage": str(error_message)[:400] if error_message else None,
+            "resultDriveFileId": _hb_state.get("result_drive_id"),
+            "resultFileName": _hb_state.get("result_file_name"),
+            "resultSizeBytes": _hb_state.get("result_size_bytes"),
+            "logs": list(_state_logs),
+            "updatedAtMs": int(now_ts * 1000),
+        }
+        try:
+            _tmp_state = f"{STATE_FILE}.tmp"
+            with open(_tmp_state, "w", encoding="utf-8") as _sf:
+                json.dump(state_snapshot, _sf, ensure_ascii=False)
+            os.replace(_tmp_state, STATE_FILE)
+        except Exception:
+            pass
+
         if status == "running" and not heartbeat_only and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
             should_post_http = False
         else:
@@ -1926,6 +1977,8 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
     for attempt_idx in range(max_attempts):
         try:
             r = _http_session.post(f"{API_BASE}/api/jobs/{JOB_ID}/progress", json=payload, timeout=req_timeout)
+            if r.status_code == 404:
+                break
             r.raise_for_status()
             try:
                 if status == "running" and r.json().get("canceled"):
@@ -2375,6 +2428,9 @@ try:
         raise last_enc_err or RuntimeError("Falha ao codificar vídeo final.")
 
     file_size = os.path.getsize(OUTPUT_VIDEO)
+    drive_res_id = None
+    drive_out_name = None
+    drive_res_bytes = None
     if SOURCE_DRIVE_FILE_ID:
         _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(ORIG_FILENAME)[0], flags=re.IGNORECASE).strip() or os.path.splitext(ORIG_FILENAME)[0]
         _fps_val = round(detected_fps * (2 ** EXP_FACTOR), 2)
@@ -2386,17 +2442,22 @@ try:
         drive_res_id, drive_res_bytes = upload_drive_file(OUTPUT_VIDEO, drive_out_name, DRIVE_FOLDER_ID, get_drive_token(), _on_drive_up)
         if not drive_res_id:
             raise RuntimeError("Google Drive não retornou o ID do vídeo final salvo.")
-        reg = requests.post(
-            f"{API_BASE}/api/jobs/{JOB_ID}/result/drive",
-            json={
-                "token": JOB_TOKEN,
-                "driveFileId": drive_res_id,
-                "fileName": drive_out_name,
-                "fileSizeBytes": drive_res_bytes,
-            },
-            timeout=30,
-        )
-        reg.raise_for_status()
+        report("uploading_result", 99.5, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts, result_drive_id=drive_res_id, result_file_name=drive_out_name, result_size_bytes=drive_res_bytes)
+        try:
+            reg = requests.post(
+                f"{API_BASE}/api/jobs/{JOB_ID}/result/drive",
+                json={
+                    "token": JOB_TOKEN,
+                    "driveFileId": drive_res_id,
+                    "fileName": drive_out_name,
+                    "fileSizeBytes": drive_res_bytes,
+                },
+                timeout=30,
+            )
+            if reg.status_code != 404:
+                reg.raise_for_status()
+        except Exception as reg_err:
+            print("Aviso ao registrar Drive via HTTP (estado MCP mantido):", reg_err)
     else:
         upload_chunks = max(1, math.ceil(file_size / UPLOAD_CHUNK_BYTES))
         report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Enviando vídeo pronto em {upload_chunks} parte(s)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
@@ -2414,7 +2475,7 @@ try:
                 up_pct = 92 + ((chunk_idx + 1) / upload_chunks) * 7
                 report("uploading_result", up_pct, total_out_frames, total_out_frames, cur_part=chunk_idx + 1, tot_parts=upload_chunks)
 
-    report("completed", 100, total_out_frames, total_out_frames, 0, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Concluído! Disponível no site para baixar.", level="success", status="completed", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+    report("completed", 100, total_out_frames, total_out_frames, 0, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Concluído! Disponível no site para baixar.", level="success", status="completed", cur_part=total_parts, tot_parts=total_parts, result_drive_id=drive_res_id, result_file_name=drive_out_name, result_size_bytes=drive_res_bytes, force_ui=True)
 except JobCanceledError as c_err:
     print(f"\\n[{JOB_TITLE}] {c_err}")
 except BaseException as e:

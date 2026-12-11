@@ -39,6 +39,7 @@ import {
   isAiStudioOrPrivateUrl,
   isReusableDeadlineOrTransientError,
   parseColabGpuInspectOutput,
+  parseColabProcessCheckOutput,
   selectGpuSpecs,
   translateColabErrorToPortuguese,
   verifyGoogleOAuthToken,
@@ -1754,14 +1755,6 @@ async function startServer() {
       if (!isJobStillActive()) return;
 
       const gpuLabel = formatRuntimeGpuLabel(runtime);
-      const nowIso = new Date().toISOString();
-      workerStates.set(ownerId, {
-        lastSeenMs: Date.now(),
-        lastSeenAt: nowIso,
-        gpuName: gpuLabel,
-        vramTotalMb: null,
-      });
-      broadcastSse(ownerId, 'worker_status', getWorkerStatus(ownerId));
 
       const cachedRt = googleColabRuntimes.get(ownerId);
       let sessionName =
@@ -1879,12 +1872,6 @@ async function startServer() {
       while (attempt < 4) {
         const current = isJobStillActive();
         if (!current) return;
-        workerStates.set(ownerId, {
-          lastSeenMs: Date.now(),
-          lastSeenAt: new Date().toISOString(),
-          gpuName: gpuLabel,
-          vramTotalMb: workerStates.get(ownerId)?.vramTotalMb ?? null,
-        });
         try {
           execRes = await client.executeCode({
             session: sessionName,
@@ -1943,7 +1930,26 @@ async function startServer() {
 
       let checkClient: ColabMcpClient | null = client;
       let lastRuntimeCheckMs = 0;
+      let lastStatePollMs = 0;
+      let lastAliveSignalMs = execStartedAt;
+      let lastAppliedSeq = 0;
+      let lastAppliedLogSeq = 0;
       let keepaliveNoticeSent = false;
+      const validStages = new Set<PipelineStage>([
+        'idle',
+        'connecting_gpu',
+        'downloading_source',
+        'installing_rife',
+        'extracting_frames',
+        'interpolating',
+        'encoding_video',
+        'uploading_result',
+        'completed',
+        'error',
+      ]);
+      const toValidStage = (val?: string): PipelineStage | undefined =>
+        val && validStages.has(val as PipelineStage) ? (val as PipelineStage) : undefined;
+
       while (true) {
         await new Promise((r) => setTimeout(r, 3000));
         const watched = jobs.find((j) => j.id === jobId);
@@ -1958,15 +1964,214 @@ async function startServer() {
           return;
         }
 
-        workerStates.set(ownerId, {
-          lastSeenMs: Date.now(),
-          lastSeenAt: new Date().toISOString(),
-          gpuName: gpuLabel,
-          vramTotalMb: workerStates.get(ownerId)?.vramTotalMb ?? null,
-        });
+        const nowMs = Date.now();
+        const lastHttpMs = lastColabWebhookMs.get(jobId) ?? 0;
+        const webhooksSilentMs = nowMs - Math.max(lastHttpMs, execStartedAt);
 
-        const latestHook = Math.max(lastColabWebhookMs.get(jobId) ?? 0, execStartedAt);
-        const silentMs = Date.now() - latestHook;
+        if (webhooksSilentMs >= 4_000 && nowMs - lastStatePollMs >= 4_000) {
+          lastStatePollMs = nowMs;
+          try {
+            if (!checkClient) {
+              checkClient = new ColabMcpClient({
+                accessToken: googleToken,
+                projectId: GOOGLE_CLOUD_PROJECT_ID,
+              });
+              await checkClient.initialize();
+            }
+
+            let procCheck = await checkClient
+              .executeCode({
+                session: sessionName,
+                code: buildColabProcessCheckPython(jobId),
+                executionId: crypto.randomUUID(),
+              })
+              .catch(async (pollErr) => {
+                const msg = pollErr instanceof Error ? pollErr.message.toLowerCase() : '';
+                if (msg.includes('not_found') || msg.includes('404') || msg.includes('session')) {
+                  sessionName = await checkClient!.createSession(runtime.name);
+                  const curRt = googleColabRuntimes.get(ownerId);
+                  if (curRt && curRt.runtimeName === runtime.name) {
+                    googleColabRuntimes.set(ownerId, {
+                      ...curRt,
+                      sessionName,
+                      updatedAtMs: Date.now(),
+                    });
+                  }
+                  return checkClient!.executeCode({
+                    session: sessionName,
+                    code: buildColabProcessCheckPython(jobId),
+                    executionId: crypto.randomUUID(),
+                  });
+                }
+                throw pollErr;
+              });
+
+            const parsed = procCheck?.stdout ? parseColabProcessCheckOutput(procCheck.stdout) : null;
+            if (parsed?.alive) {
+              lastAliveSignalMs = Date.now();
+            }
+
+            if (parsed?.state) {
+              const st = parsed.state;
+              lastAliveSignalMs = Date.now();
+              const unseenLogs = (st.logs ?? []).filter((entry) => entry.seq > lastAppliedLogSeq);
+              if (unseenLogs.length > 0) {
+                lastAppliedLogSeq = unseenLogs[unseenLogs.length - 1].seq;
+              }
+
+              const curIdx = jobs.findIndex((j) => j.id === jobId);
+              if (curIdx !== -1 && unseenLogs.length > 1) {
+                const stampNow = new Date().toISOString();
+                const extraLogs = unseenLogs
+                  .slice(0, -1)
+                  .map((entry) => createLog(entry.level, entry.message, stampNow));
+                jobs[curIdx] = {
+                  ...jobs[curIdx],
+                  logs: [...jobs[curIdx].logs, ...extraLogs].slice(-300),
+                };
+              }
+              const trailingLog = unseenLogs.length > 0 ? unseenLogs[unseenLogs.length - 1] : undefined;
+
+              if (st.seq > lastAppliedSeq || trailingLog) {
+                if (st.seq > lastAppliedSeq) {
+                  lastAppliedSeq = st.seq;
+                }
+
+                if (st.status === 'completed') {
+                  const curJob = jobs.find((j) => j.id === jobId);
+                  if (!curJob || canceledJobIds.has(jobId)) return;
+
+                  if (st.resultDriveFileId && isValidDriveId(st.resultDriveFileId)) {
+                    const driveId = st.resultDriveFileId.trim();
+                    const driveFileName =
+                      typeof st.resultFileName === 'string' && st.resultFileName.trim()
+                        ? st.resultFileName.trim()
+                        : curJob.resultFileName;
+                    const driveSizeBytes =
+                      typeof st.resultSizeBytes === 'number' && Number.isFinite(st.resultSizeBytes) && st.resultSizeBytes >= 0
+                        ? Math.round(st.resultSizeBytes)
+                        : curJob.resultSizeBytes;
+                    const doneNow = new Date().toISOString();
+                    const doneIdx = jobs.findIndex((j) => j.id === jobId);
+                    if (doneIdx !== -1) {
+                      const prev = jobs[doneIdx];
+                      const nextLogs = trailingLog
+                        ? [...prev.logs.slice(-299), createLog(trailingLog.level, trailingLog.message, doneNow)]
+                        : prev.logs;
+                      const finalized: VideoJob = {
+                        ...prev,
+                        storageMode: 'google_drive',
+                        hasUploadedResult: true,
+                        resultDriveFileId: driveId,
+                        resultFileName: driveFileName,
+                        resultSizeBytes: driveSizeBytes,
+                        resultUrl: undefined,
+                        queuedForWorker: false,
+                        status: 'completed',
+                        stage: 'completed',
+                        progressPercent: 100,
+                        currentFrame: st.totalTargetFrames ?? prev.totalTargetFrames,
+                        totalTargetFrames: st.totalTargetFrames ?? prev.totalTargetFrames,
+                        sourceFps: typeof st.sourceFps === 'number' && st.sourceFps >= 1 && st.sourceFps <= 240 ? Math.round(st.sourceFps * 100) / 100 : prev.sourceFps,
+                        processingFps: 0,
+                        etaSeconds: 0,
+                        gpuName: st.gpuName !== undefined ? st.gpuName : prev.gpuName,
+                        vramUsedMb: st.vramUsedMb !== undefined ? st.vramUsedMb : prev.vramUsedMb,
+                        vramTotalMb: st.vramTotalMb !== undefined ? st.vramTotalMb : prev.vramTotalMb,
+                        updatedAt: doneNow,
+                        completedAt: prev.completedAt || doneNow,
+                        logs: nextLogs,
+                      };
+                      jobs[doneIdx] = finalized;
+                      saveJobs(jobs);
+                      broadcastSse(ownerId, 'job_updated', finalized);
+                    }
+                    return;
+                  }
+
+                  if (!curJob.sourceDriveFileId || curJob.hasUploadedResult) {
+                    updateJobState({
+                      status: 'completed',
+                      stage: 'completed',
+                      progressPercent: 100,
+                      currentFrame: st.totalTargetFrames,
+                      totalTargetFrames: st.totalTargetFrames,
+                      processingFps: 0,
+                      etaSeconds: 0,
+                      gpuName: st.gpuName,
+                      vramUsedMb: st.vramUsedMb,
+                      vramTotalMb: st.vramTotalMb,
+                      sourceFps: typeof st.sourceFps === 'number' ? st.sourceFps : undefined,
+                      logMessage: trailingLog?.message,
+                      logLevel: trailingLog?.level,
+                    });
+                    return;
+                  }
+                } else if (st.status === 'error') {
+                  updateJobState({
+                    status: 'error',
+                    stage: 'error',
+                    errorMessage: st.errorMessage || 'O processo no Google Colab retornou um erro.',
+                    gpuName: st.gpuName,
+                    vramUsedMb: st.vramUsedMb,
+                    vramTotalMb: st.vramTotalMb,
+                    logMessage: trailingLog?.message || st.errorMessage || 'Erro no processamento do Google Colab.',
+                    logLevel: 'error',
+                  });
+                  return;
+                } else {
+                  updateJobState({
+                    status: 'running',
+                    stage: toValidStage(st.stage),
+                    progressPercent: st.progressPercent,
+                    currentFrame: st.currentFrame,
+                    totalTargetFrames: st.totalTargetFrames,
+                    processingFps: st.processingFps,
+                    etaSeconds: st.etaSeconds,
+                    gpuName: st.gpuName,
+                    vramUsedMb: st.vramUsedMb,
+                    vramTotalMb: st.vramTotalMb,
+                    sourceFps: typeof st.sourceFps === 'number' ? st.sourceFps : undefined,
+                    currentPart: typeof st.currentPart === 'number' ? st.currentPart : undefined,
+                    totalParts: typeof st.totalParts === 'number' ? st.totalParts : undefined,
+                    logMessage: trailingLog?.message,
+                    logLevel: trailingLog?.level,
+                  });
+                }
+              }
+            }
+
+            if (parsed && !parsed.alive && procCheck?.stdout && procCheck.stdout.includes('FLUXO_PROC_DEAD:')) {
+              await new Promise((r) => setTimeout(r, 2500));
+              const recheck = jobs.find((j) => j.id === jobId);
+              if (
+                recheck &&
+                !canceledJobIds.has(jobId) &&
+                recheck.status !== 'completed' &&
+                !recheck.hasUploadedResult &&
+                recheck.status !== 'error' &&
+                recheck.status !== 'waiting_colab'
+              ) {
+                const rawTail = parsed.deadTail || '';
+                const errMsg = rawTail
+                  ? `O processo no Google Colab encerrou antes de concluir: ${rawTail}`
+                  : 'O processo no Google Colab encerrou inesperadamente durante a etapa atual.';
+                updateJobState({
+                  status: 'error',
+                  errorMessage: errMsg,
+                  logMessage: errMsg,
+                  logLevel: 'error',
+                });
+              }
+              return;
+            }
+          } catch {
+            checkClient = null;
+          }
+        }
+
+        const latestSignal = Math.max(lastHttpMs, lastAliveSignalMs);
+        const silentMs = Date.now() - latestSignal;
 
         if (silentMs > 45_000 && Date.now() - lastRuntimeCheckMs > 30_000) {
           lastRuntimeCheckMs = Date.now();
@@ -2008,51 +2213,11 @@ async function startServer() {
               return;
             }
 
-            if (silentMs > 55_000) {
-              const procCheck = await checkClient
-                .executeCode({
-                  session: sessionName,
-                  code: buildColabProcessCheckPython(jobId),
-                  executionId: crypto.randomUUID(),
-                })
-                .catch(() => null);
-
-              if (procCheck?.stdout && procCheck.stdout.includes('FLUXO_PROC_DEAD:')) {
-                await new Promise((r) => setTimeout(r, 2500));
-                const recheck = jobs.find((j) => j.id === jobId);
-                if (
-                  recheck &&
-                  !canceledJobIds.has(jobId) &&
-                  recheck.status !== 'completed' &&
-                  !recheck.hasUploadedResult &&
-                  recheck.status !== 'error' &&
-                  recheck.status !== 'waiting_colab'
-                ) {
-                  const markerIdx = procCheck.stdout.indexOf('FLUXO_PROC_DEAD:');
-                  const rawTail = procCheck.stdout
-                    .slice(markerIdx + 'FLUXO_PROC_DEAD:'.length)
-                    .replace(/\s+/g, ' ')
-                    .trim()
-                    .slice(-260);
-                  const errMsg = rawTail
-                    ? `O processo no Google Colab encerrou antes de concluir: ${rawTail}`
-                    : 'O processo no Google Colab encerrou inesperadamente durante a etapa atual.';
-                  updateJobState({
-                    status: 'error',
-                    errorMessage: errMsg,
-                    logMessage: errMsg,
-                    logLevel: 'error',
-                  });
-                }
-                return;
-              }
-            }
-
             if (!keepaliveNoticeSent && silentMs > 90_000) {
               keepaliveNoticeSent = true;
               updateJobState({
                 logMessage:
-                  'Runtime e processo do Colab seguem ativos em segundo plano; mantendo sessão aquecida enquanto a GPU conclui...',
+                  'Runtime do Colab segue ativo em segundo plano; mantendo sessão aquecida enquanto a GPU conclui...',
                 logLevel: 'info',
               });
             }
@@ -2258,12 +2423,11 @@ async function startServer() {
       const details = parseColabGpuInspectOutput(execRes.stdout, targetRuntime, tokenInfo.email);
       const prevWorker = workerStates.get(ownerId);
       const nextGpuLabel = details.gpuName || formatRuntimeGpuLabel(targetRuntime);
-      if (details.vramTotalMb || prevWorker) {
+      if (prevWorker && getWorkerStatus(ownerId).connected) {
         workerStates.set(ownerId, {
-          lastSeenMs: prevWorker?.lastSeenMs ?? Date.now(),
-          lastSeenAt: prevWorker?.lastSeenAt ?? new Date().toISOString(),
+          ...prevWorker,
           gpuName: nextGpuLabel,
-          vramTotalMb: details.vramTotalMb ?? prevWorker?.vramTotalMb ?? null,
+          vramTotalMb: details.vramTotalMb ?? prevWorker.vramTotalMb,
         });
       }
       googleColabRuntimes.set(ownerId, {

@@ -236,3 +236,82 @@ test('findExistingDriveAssetsForVideo detects interpolated hash_119.88fps.mp4 al
   }
 });
 
+test('shouldAutoReconcileJobFromDrive waits before reconciling locally queued worker jobs', () => {
+  const baseTime = Date.parse('2026-12-10T10:00:00.000Z');
+  const queuedJob = makeJob({
+    status: 'waiting_colab',
+    queuedForWorker: true,
+    updatedAt: '2026-12-10T10:00:00.000Z',
+  });
+
+  assert.equal(
+    shouldAutoReconcileJobFromDrive({
+      job: queuedJob,
+      nowMs: baseTime + 2_000,
+      runningLocallyInSession: true,
+      isAiStudioHost: true,
+    }),
+    false
+  );
+
+  assert.equal(
+    shouldAutoReconcileJobFromDrive({
+      job: queuedJob,
+      nowMs: baseTime + 16_000,
+      runningLocallyInSession: true,
+      isAiStudioHost: true,
+    }),
+    true
+  );
+});
+
+test('findExistingDriveAssetsForVideo with allowInferBestMultiplier=false does not overwrite 95.92fps (4x) with existing 47.96fps (2x)', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        files: [
+          {
+            id: 'drive_interp_4796',
+            name: '635e7756a75cbfcb12db6eb05a57b3f9_47.96fps.mp4',
+            size: '40764229',
+            mimeType: 'video/mp4',
+            parents: ['folder_fluxo'],
+          },
+          {
+            id: 'drive_src_2398',
+            name: '635e7756a75cbfcb12db6eb05a57b3f9.mp4',
+            size: '4686686',
+            mimeType: 'video/mp4',
+            parents: ['folder_fluxo'],
+          },
+        ],
+      }),
+      {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }
+    )) as typeof fetch;
+
+  try {
+    const assets = await findExistingDriveAssetsForVideo('tok_4x_test', {
+      fileName: '635e7756a75cbfcb12db6eb05a57b3f9.mp4',
+      targetFps: 95.92,
+      codec: 'h264',
+      multiplier: 4,
+      sourceFps: 23.98,
+      sourceFpsKnown: true,
+      allowInferBestMultiplier: false,
+      folderId: 'folder_fluxo',
+    });
+
+    assert.equal(assets.sourceMatch?.id, 'drive_src_2398');
+    assert.equal(assets.interpolatedMatch, null);
+    assert.equal(assets.alternateInterpolatedMatch?.id, 'drive_interp_4796');
+    assert.equal(assets.alternateInterpolatedMatch?.parsedFps, 47.96);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+

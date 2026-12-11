@@ -40,6 +40,15 @@ export interface DriveRawFileEntry {
   size?: string | number;
   mimeType?: string;
   parents?: string[];
+  createdTime?: string;
+  modifiedTime?: string;
+  thumbnailLink?: string;
+}
+
+export interface DriveLibraryFileEntry extends DriveExistingFileMatch {
+  createdTime?: string;
+  modifiedTime?: string;
+  thumbnailLink?: string | null;
 }
 
 export interface ExistingDriveVideoAssets {
@@ -292,10 +301,14 @@ async function queryDriveFilesPage(
   accessToken: string,
   query: string,
   pageSize = 50,
-  pageToken?: string
+  pageToken?: string,
+  includeExtendedFields = false
 ): Promise<{ files: DriveRawFileEntry[]; nextPageToken?: string }> {
   const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-  const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=nextPageToken,files(id,name,size,mimeType,parents)&pageSize=${pageSize}${tokenParam}`;
+  const fields = includeExtendedFields
+    ? 'nextPageToken,files(id,name,size,mimeType,parents,createdTime,modifiedTime,thumbnailLink)'
+    : 'nextPageToken,files(id,name,size,mimeType,parents)';
+  const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=${fields}&pageSize=${pageSize}${tokenParam}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
@@ -405,6 +418,68 @@ export async function ensureFluxoFrameDriveFolder(accessToken: string): Promise<
     throw new GoogleDriveError('O Google Drive não retornou o ID da pasta criada.');
   }
   return created.id;
+}
+
+export async function listFluxoFrameDriveVideos(
+  accessToken: string,
+  preferredFolderId?: string
+): Promise<{
+  files: DriveLibraryFileEntry[];
+  folderIds: string[];
+  scopeStatus: 'full_read' | 'drive_file_only' | 'unknown';
+}> {
+  if (!accessToken) {
+    return { files: [], folderIds: [], scopeStatus: 'unknown' };
+  }
+
+  const folderQ = encodeURIComponent(
+    `name='${FLUXO_FRAME_FOLDER_NAME}' and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`
+  );
+  const folderRes = await fetch(
+    `${DRIVE_FILES_API}?q=${folderQ}&orderBy=modifiedTime%20desc&fields=files(id,name)&pageSize=10`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  if (!folderRes.ok) {
+    throw mapDriveError(folderRes.status, 'Não foi possível consultar a pasta FluxoFrame no seu Google Drive.');
+  }
+  const folderJson = (await folderRes.json()) as { files?: Array<{ id?: string }> };
+  const folderIds = Array.from(
+    new Set(
+      [
+        preferredFolderId?.trim(),
+        ...(folderJson.files ?? []).map((f) => f.id?.trim()),
+      ].filter((id): id is string => Boolean(id))
+    )
+  );
+
+  let collected: DriveRawFileEntry[] = [];
+  if (folderIds.length > 0) {
+    const parentClause = folderIds.map((id) => `'${escapeDriveQueryString(id)}' in parents`).join(' or ');
+    const query = `(${parentClause}) and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`;
+    let pageToken: string | undefined;
+    for (let pageIdx = 0; pageIdx < 4; pageIdx += 1) {
+      const page = await queryDriveFilesPage(accessToken, query, 200, pageToken, true);
+      collected = mergeDriveEntries(collected, page.files);
+      if (!page.nextPageToken) break;
+      pageToken = page.nextPageToken;
+    }
+  } else {
+    const fallbackQuery = `(mimeType contains 'video/' or mimeType='image/gif') and trashed=false`;
+    const page = await queryDriveFilesPage(accessToken, fallbackQuery, 100, undefined, true);
+    collected = mergeDriveEntries(collected, page.files);
+  }
+
+  const scopeStatus = await checkGoogleDriveReadScope(accessToken);
+  const files: DriveLibraryFileEntry[] = collected
+    .filter((f) => typeof f.id === 'string' && f.id.trim().length > 0 && typeof f.name === 'string' && f.name.trim().length > 0)
+    .map((f) => ({
+      ...toDriveMatch(f),
+      createdTime: typeof f.createdTime === 'string' ? f.createdTime : undefined,
+      modifiedTime: typeof f.modifiedTime === 'string' ? f.modifiedTime : undefined,
+      thumbnailLink: typeof f.thumbnailLink === 'string' && f.thumbnailLink ? f.thumbnailLink : null,
+    }));
+
+  return { files, folderIds, scopeStatus };
 }
 
 export async function findExistingVideoInDrive(

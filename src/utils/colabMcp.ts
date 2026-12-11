@@ -140,13 +140,57 @@ export function buildDetachedColabLauncher(pythonCode: string, jobId: string): s
   ].join('\n');
 }
 
+export interface ColabRemoteLogEntry {
+  seq: number;
+  level: 'info' | 'warn' | 'error' | 'success';
+  message: string;
+}
+
+export interface ColabRemoteStatePayload {
+  seq: number;
+  status?: 'running' | 'completed' | 'error';
+  stage?: string;
+  progressPercent?: number;
+  currentFrame?: number;
+  totalTargetFrames?: number;
+  processingFps?: number;
+  etaSeconds?: number | null;
+  gpuName?: string | null;
+  vramUsedMb?: number | null;
+  vramTotalMb?: number | null;
+  sourceFps?: number | null;
+  currentPart?: number | null;
+  totalParts?: number | null;
+  errorMessage?: string | null;
+  resultDriveFileId?: string | null;
+  resultFileName?: string | null;
+  resultSizeBytes?: number | null;
+  logs?: ColabRemoteLogEntry[];
+  updatedAtMs?: number;
+}
+
+export interface ColabProcessCheckResult {
+  alive: boolean;
+  pid?: string;
+  deadTail?: string;
+  state: ColabRemoteStatePayload | null;
+}
+
 export function buildColabProcessCheckPython(jobId: string): string {
   const safeJob = sanitizeColabJobSlug(jobId);
   return [
-    'import os',
+    'import json, os',
     '_base_dir = "/content" if os.path.isdir("/content") else "."',
     `_target = "_fluxo_${safeJob}.py"`,
     `_log_path = os.path.join(_base_dir, "_fluxo_${safeJob}.log")`,
+    `_state_path = os.path.join(_base_dir, "_fluxo_state_${safeJob}.json")`,
+    'try:',
+    '    if os.path.exists(_state_path):',
+    '        with open(_state_path, "r", encoding="utf-8", errors="ignore") as _sf:',
+    '            _state_obj = json.load(_sf)',
+    '        print("FLUXO_STATE_JSON:" + json.dumps(_state_obj, ensure_ascii=False))',
+    'except Exception:',
+    '    pass',
     '_alive_pid = None',
     'for _entry in os.listdir("/proc"):',
     '    if not _entry.isdigit():',
@@ -173,6 +217,89 @@ export function buildColabProcessCheckPython(jobId: string): string {
     '        pass',
     '    print("FLUXO_PROC_DEAD:" + _tail)',
   ].join('\n');
+}
+
+export function parseColabProcessCheckOutput(stdout: string): ColabProcessCheckResult {
+  let state: ColabRemoteStatePayload | null = null;
+  let alive = false;
+  let pid: string | undefined;
+  let deadTail: string | undefined;
+
+  const lines = stdout.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith('FLUXO_STATE_JSON:')) {
+      const jsonPart = trimmed.slice('FLUXO_STATE_JSON:'.length).trim();
+      try {
+        const raw = JSON.parse(jsonPart) as Record<string, unknown>;
+        if (raw && typeof raw === 'object' && typeof raw.seq === 'number' && Number.isFinite(raw.seq)) {
+          const validLogs: ColabRemoteLogEntry[] = Array.isArray(raw.logs)
+            ? raw.logs
+                .filter(
+                  (item): item is Record<string, unknown> =>
+                    Boolean(item) && typeof item === 'object' && typeof (item as Record<string, unknown>).message === 'string'
+                )
+                .map((item) => {
+                  const lvl = String(item.level || 'info');
+                  const level: ColabRemoteLogEntry['level'] =
+                    lvl === 'warn' || lvl === 'error' || lvl === 'success' ? lvl : 'info';
+                  return {
+                    seq: typeof item.seq === 'number' && Number.isFinite(item.seq) ? item.seq : 0,
+                    level,
+                    message: String(item.message).trim(),
+                  };
+                })
+                .filter((item) => item.message.length > 0)
+            : [];
+
+          const rawStatus = typeof raw.status === 'string' ? raw.status : undefined;
+          const status: ColabRemoteStatePayload['status'] =
+            rawStatus === 'running' || rawStatus === 'completed' || rawStatus === 'error' ? rawStatus : undefined;
+
+          state = {
+            seq: raw.seq,
+            status,
+            stage: typeof raw.stage === 'string' ? raw.stage : undefined,
+            progressPercent: typeof raw.progressPercent === 'number' && Number.isFinite(raw.progressPercent) ? raw.progressPercent : undefined,
+            currentFrame: typeof raw.currentFrame === 'number' && Number.isFinite(raw.currentFrame) ? raw.currentFrame : undefined,
+            totalTargetFrames: typeof raw.totalTargetFrames === 'number' && Number.isFinite(raw.totalTargetFrames) ? raw.totalTargetFrames : undefined,
+            processingFps: typeof raw.processingFps === 'number' && Number.isFinite(raw.processingFps) ? raw.processingFps : undefined,
+            etaSeconds: raw.etaSeconds === null ? null : (typeof raw.etaSeconds === 'number' && Number.isFinite(raw.etaSeconds) ? raw.etaSeconds : undefined),
+            gpuName: typeof raw.gpuName === 'string' ? raw.gpuName : raw.gpuName === null ? null : undefined,
+            vramUsedMb: typeof raw.vramUsedMb === 'number' && Number.isFinite(raw.vramUsedMb) ? raw.vramUsedMb : raw.vramUsedMb === null ? null : undefined,
+            vramTotalMb: typeof raw.vramTotalMb === 'number' && Number.isFinite(raw.vramTotalMb) ? raw.vramTotalMb : raw.vramTotalMb === null ? null : undefined,
+            sourceFps: typeof raw.sourceFps === 'number' && Number.isFinite(raw.sourceFps) ? raw.sourceFps : raw.sourceFps === null ? null : undefined,
+            currentPart: typeof raw.currentPart === 'number' && Number.isFinite(raw.currentPart) ? raw.currentPart : raw.currentPart === null ? null : undefined,
+            totalParts: typeof raw.totalParts === 'number' && Number.isFinite(raw.totalParts) ? raw.totalParts : raw.totalParts === null ? null : undefined,
+            errorMessage: typeof raw.errorMessage === 'string' ? raw.errorMessage : raw.errorMessage === null ? null : undefined,
+            resultDriveFileId: typeof raw.resultDriveFileId === 'string' ? raw.resultDriveFileId : raw.resultDriveFileId === null ? null : undefined,
+            resultFileName: typeof raw.resultFileName === 'string' ? raw.resultFileName : raw.resultFileName === null ? null : undefined,
+            resultSizeBytes: typeof raw.resultSizeBytes === 'number' && Number.isFinite(raw.resultSizeBytes) ? raw.resultSizeBytes : raw.resultSizeBytes === null ? null : undefined,
+            logs: validLogs,
+            updatedAtMs: typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs) ? raw.updatedAtMs : undefined,
+          };
+        }
+      } catch {
+        // Ignore malformed JSON snapshot line
+      }
+    } else if (trimmed.startsWith('FLUXO_PROC_ALIVE:')) {
+      alive = true;
+      pid = trimmed.slice('FLUXO_PROC_ALIVE:'.length).trim() || undefined;
+    }
+  }
+
+  if (!alive) {
+    const markerIdx = stdout.indexOf('FLUXO_PROC_DEAD:');
+    if (markerIdx !== -1) {
+      deadTail = stdout
+        .slice(markerIdx + 'FLUXO_PROC_DEAD:'.length)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(-260);
+    }
+  }
+
+  return { alive, pid, deadTail, state };
 }
 
 export type ColabMonitorDecision = 'ok' | 'runtime_dead' | 'silent_timeout';

@@ -14,6 +14,7 @@ import {
   normalizeRuntimeSpecs,
   normalizeRuntimes,
   parseColabGpuInspectOutput,
+  parseColabProcessCheckOutput,
   parseMcpRpcResponse,
   selectGpuSpecs,
   shouldMonitorActiveColabAfterError,
@@ -322,6 +323,8 @@ test('buildDetachedColabLauncher and buildColabProcessCheckPython generate valid
 
   const checker = buildColabProcessCheckPython('job_abc/123');
   assert.match(checker, /_fluxo_job_abc123\.py/);
+  assert.match(checker, /_fluxo_state_job_abc123\.json/);
+  assert.match(checker, /FLUXO_STATE_JSON:/);
   assert.match(checker, /FLUXO_PROC_ALIVE:/);
   assert.match(checker, /FLUXO_PROC_DEAD:/);
 
@@ -335,4 +338,64 @@ test('buildDetachedColabLauncher and buildColabProcessCheckPython generate valid
     assert.equal(parseRes.status, 0, parseRes.stderr || 'Python AST parse failed');
   }
 });
+
+test('parseColabProcessCheckOutput parses state snapshot, logs, completion Drive ID, and dead fallback', () => {
+  const runningOut = [
+    'FLUXO_STATE_JSON:' +
+      JSON.stringify({
+        seq: 12,
+        status: 'running',
+        stage: 'interpolating',
+        progressPercent: 46.5,
+        currentFrame: 1116,
+        totalTargetFrames: 2400,
+        processingFps: 18.4,
+        etaSeconds: 70,
+        gpuName: 'Tesla T4',
+        vramUsedMb: 4120,
+        vramTotalMb: 15360,
+        logs: [{ seq: 11, level: 'info', message: 'Interpolando quadros na GPU: 46.5%' }],
+      }),
+    'FLUXO_PROC_ALIVE:4812',
+  ].join('\n');
+
+  const parsedRunning = parseColabProcessCheckOutput(runningOut);
+  assert.equal(parsedRunning.alive, true);
+  assert.equal(parsedRunning.pid, '4812');
+  assert.equal(parsedRunning.state?.seq, 12);
+  assert.equal(parsedRunning.state?.stage, 'interpolating');
+  assert.equal(parsedRunning.state?.progressPercent, 46.5);
+  assert.equal(parsedRunning.state?.logs?.length, 1);
+
+  const completedExitedOut = [
+    'FLUXO_STATE_JSON:' +
+      JSON.stringify({
+        seq: 99,
+        status: 'completed',
+        stage: 'completed',
+        progressPercent: 100,
+        resultDriveFileId: '1DgdrSSg3gnFnrcX4kZs2tpdw4rOTXmmV',
+        resultFileName: 'clip_120fps.mp4',
+        resultSizeBytes: 1234567,
+        logs: [{ seq: 99, level: 'success', message: 'Concluído!' }],
+      }),
+    'FLUXO_PROC_DEAD:',
+  ].join('\n');
+
+  const parsedDone = parseColabProcessCheckOutput(completedExitedOut);
+  assert.equal(parsedDone.alive, false);
+  assert.equal(parsedDone.state?.status, 'completed');
+  assert.equal(parsedDone.state?.resultDriveFileId, '1DgdrSSg3gnFnrcX4kZs2tpdw4rOTXmmV');
+  assert.equal(parsedDone.state?.resultFileName, 'clip_120fps.mp4');
+
+  const deadBrokenOut = [
+    'FLUXO_STATE_JSON:{corrupted_json',
+    'FLUXO_PROC_DEAD:RuntimeError: CUDA out of memory',
+  ].join('\n');
+  const parsedDead = parseColabProcessCheckOutput(deadBrokenOut);
+  assert.equal(parsedDead.alive, false);
+  assert.equal(parsedDead.state, null);
+  assert.equal(parsedDead.deadTail, 'RuntimeError: CUDA out of memory');
+});
+
 

@@ -23,7 +23,15 @@ export function shouldAutoReconcileJobFromDrive(params: {
   if (!job.fileName || !job.fileName.trim()) return false;
 
   if (job.status === 'waiting_colab') {
-    return Boolean(job.hasUploadedSource || job.queuedForWorker);
+    if (job.queuedForWorker) {
+      if (!runningLocallyInSession) {
+        return true;
+      }
+      const updatedMs = Date.parse(job.updatedAt);
+      const elapsedMs = Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : 0;
+      return elapsedMs >= AI_STUDIO_RUNNING_RECONCILE_MS;
+    }
+    return Boolean(job.hasUploadedSource);
   }
 
   if (job.status === 'error') {

@@ -1,0 +1,981 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowUpRight,
+  Download,
+  Film,
+  LayoutGrid,
+  Loader2,
+  Lock,
+  Play,
+  Plus,
+  RefreshCw,
+  Repeat,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import type { VideoJob } from '../types/interpolation';
+import { formatBytes } from '../utils/interpolation';
+import { type DriveLibraryFileEntry, fetchDriveFileBlobUrl } from '../utils/googleDrive';
+import {
+  type LibraryFilterMode,
+  type LibrarySortMode,
+  type LibraryVideoItem,
+  buildLibraryCatalog,
+  computeLibrarySummary,
+  filterAndSortLibraryItems,
+} from '../utils/libraryCatalog';
+import {
+  extractFirstFrameFromDriveFile,
+  extractFirstFrameFromUrl,
+  fetchDriveFileThumbMeta,
+  getCachedJobThumbnailBlob,
+  onThumbnailCacheUpdated,
+  saveJobThumbnailBlob,
+} from '../utils/videoThumbnails';
+
+interface LibraryPageProps {
+  jobs: VideoJob[];
+  driveFiles: DriveLibraryFileEntry[];
+  driveLoading: boolean;
+  driveError: string | null;
+  driveScopeLimited: boolean;
+  isLoggedIn: boolean;
+  authResolved: boolean;
+  googleAccessToken: string | null;
+  colabBusy: boolean;
+  onRefreshDrive: () => Promise<void>;
+  onUpgradeDriveScope: () => Promise<void>;
+  onGoogleConnect: () => void;
+  onOpenNewModal: () => void;
+  onOpenInStudio: (item: LibraryVideoItem) => Promise<void>;
+}
+
+interface CachedThumbEntry {
+  url: string;
+  revocable: boolean;
+}
+
+function getThumbStorageKey(item: LibraryVideoItem): string {
+  if (item.driveFileId) return `drive_${item.driveFileId}`;
+  return item.id;
+}
+
+function formatLibraryDate(iso: string, ts: number): string {
+  const effectiveMs = ts > 0 ? ts : Date.parse(iso);
+  if (!Number.isFinite(effectiveMs) || effectiveMs <= 0) return '';
+  return new Date(effectiveMs).toLocaleDateString('pt-BR', {
+    day: '2-digit',
+    month: 'short',
+  });
+}
+
+function scheduleRevokeUrl(url: string): void {
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked URL
+    }
+  }, 1500);
+}
+
+export const LibraryPage: React.FC<LibraryPageProps> = ({
+  jobs,
+  driveFiles,
+  driveLoading,
+  driveError,
+  driveScopeLimited,
+  isLoggedIn,
+  authResolved,
+  googleAccessToken,
+  colabBusy,
+  onRefreshDrive,
+  onUpgradeDriveScope,
+  onGoogleConnect,
+  onOpenNewModal,
+  onOpenInStudio,
+}) => {
+  const [filter, setFilter] = useState<LibraryFilterMode>('all');
+  const [sort, setSort] = useState<LibrarySortMode>('newest');
+  const [query, setQuery] = useState('');
+  const [openingItemId, setOpeningItemId] = useState<string | null>(null);
+  const [downloadingItemId, setDownloadingItemId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  // Preview modal state
+  const [previewItem, setPreviewItem] = useState<LibraryVideoItem | null>(null);
+  const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewLoop, setPreviewLoop] = useState(false);
+
+  // Thumbnails
+  const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
+  const [fallbackTick, setFallbackTick] = useState(0);
+  const thumbEntriesRef = useRef<Map<string, CachedThumbEntry>>(new Map());
+  const attemptedResolveRef = useRef<Set<string>>(new Set());
+  const failedExternalUrlsRef = useRef<Set<string>>(new Set());
+  const needsDirectExtractionRef = useRef<Set<string>>(new Set());
+
+  const catalogItems = useMemo(
+    () => (isLoggedIn ? buildLibraryCatalog({ jobs, driveFiles }) : []),
+    [isLoggedIn, jobs, driveFiles]
+  );
+
+  const summary = useMemo(() => computeLibrarySummary(catalogItems), [catalogItems]);
+
+  const filteredItems = useMemo(
+    () => filterAndSortLibraryItems(catalogItems, { filter, query, sort }),
+    [catalogItems, filter, query, sort]
+  );
+
+  const itemsRef = useRef<LibraryVideoItem[]>(catalogItems);
+  itemsRef.current = catalogItems;
+
+  // Cleanup object URLs on unmount
+  useEffect(() => {
+    const entries = thumbEntriesRef.current;
+    return () => {
+      for (const entry of entries.values()) {
+        if (entry.revocable) {
+          URL.revokeObjectURL(entry.url);
+        }
+      }
+      entries.clear();
+    };
+  }, []);
+
+  // Listen to IndexedDB thumbnail cache updates
+  useEffect(() => {
+    return onThumbnailCacheUpdated((updatedKey) => {
+      void (async () => {
+        const matchingItem = itemsRef.current.find(
+          (item) => getThumbStorageKey(item) === updatedKey || item.jobId === updatedKey
+        );
+        if (!matchingItem) return;
+        const blob = await getCachedJobThumbnailBlob(updatedKey);
+        if (!blob) return;
+        const prev = thumbEntriesRef.current.get(matchingItem.id);
+        const nextUrl = URL.createObjectURL(blob);
+        thumbEntriesRef.current.set(matchingItem.id, { url: nextUrl, revocable: true });
+        setThumbMap((curr) => ({ ...curr, [matchingItem.id]: nextUrl }));
+        if (prev?.revocable) {
+          scheduleRevokeUrl(prev.url);
+        }
+      })();
+    });
+  }, []);
+
+  const handleThumbImgError = useCallback((itemId: string, failedUrl: string) => {
+    if (!failedUrl || failedUrl.startsWith('blob:') || failedUrl.startsWith('data:')) {
+      return;
+    }
+    failedExternalUrlsRef.current.add(failedUrl);
+    needsDirectExtractionRef.current.add(itemId);
+
+    const existing = thumbEntriesRef.current.get(itemId);
+    if (existing && existing.url === failedUrl) {
+      thumbEntriesRef.current.delete(itemId);
+    }
+    setThumbMap((curr) => {
+      if (curr[itemId] !== failedUrl) return curr;
+      const next = { ...curr };
+      delete next[itemId];
+      return next;
+    });
+    setFallbackTick((t) => t + 1);
+  }, []);
+
+  const mediaSignature = useMemo(
+    () =>
+      catalogItems
+        .map((i) => `${i.id}:${i.driveFileId || ''}:${i.serverUrl || ''}:${i.thumbnailLink || ''}`)
+        .join('|'),
+    [catalogItems]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const currentItems = itemsRef.current;
+    const activeIds = new Set(currentItems.map((i) => i.id));
+    let removedAny = false;
+    for (const [id, entry] of thumbEntriesRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        if (entry.revocable) scheduleRevokeUrl(entry.url);
+        thumbEntriesRef.current.delete(id);
+        removedAny = true;
+      }
+    }
+    if (removedAny) {
+      const snap: Record<string, string> = {};
+      for (const [id, entry] of thumbEntriesRef.current.entries()) {
+        snap[id] = entry.url;
+      }
+      setThumbMap(snap);
+    }
+
+    if (currentItems.length === 0) return () => {};
+
+    const resolveThumbnails = async () => {
+      const uncached: LibraryVideoItem[] = [];
+      for (const item of currentItems) {
+        if (cancelled) return;
+        const existingEntry = thumbEntriesRef.current.get(item.id);
+        if (existingEntry?.revocable) continue;
+
+        const storageKey = getThumbStorageKey(item);
+        let blob = await getCachedJobThumbnailBlob(storageKey);
+        if (!blob && item.jobId) {
+          blob = await getCachedJobThumbnailBlob(item.jobId);
+        }
+        if (cancelled) return;
+        if (blob) {
+          const objUrl = URL.createObjectURL(blob);
+          thumbEntriesRef.current.set(item.id, { url: objUrl, revocable: true });
+          setThumbMap((curr) => ({ ...curr, [item.id]: objUrl }));
+          needsDirectExtractionRef.current.delete(item.id);
+        } else if (!existingEntry || needsDirectExtractionRef.current.has(item.id)) {
+          if (
+            item.thumbnailLink &&
+            !needsDirectExtractionRef.current.has(item.id) &&
+            !failedExternalUrlsRef.current.has(item.thumbnailLink)
+          ) {
+            thumbEntriesRef.current.set(item.id, { url: item.thumbnailLink, revocable: false });
+            setThumbMap((curr) =>
+              curr[item.id] ? curr : { ...curr, [item.id]: item.thumbnailLink! }
+            );
+          } else {
+            uncached.push(item);
+          }
+        }
+      }
+
+      for (const item of uncached) {
+        if (cancelled) return;
+        const forceDirect = needsDirectExtractionRef.current.has(item.id);
+        const attemptKey = `${item.id}:${googleAccessToken ? '1' : '0'}:${item.driveFileId || ''}:${item.serverUrl || ''}`;
+        if (!forceDirect && attemptedResolveRef.current.has(attemptKey)) continue;
+
+        let resolved = false;
+        const storageKey = getThumbStorageKey(item);
+
+        if (item.driveFileId && googleAccessToken) {
+          let thumbUrl = item.thumbnailLink ?? null;
+          let sizeBytes: number | null = item.sizeBytes > 0 ? item.sizeBytes : null;
+          let mimeType: string | null = item.mimeType || null;
+
+          if (!thumbUrl && !forceDirect) {
+            const meta = await fetchDriveFileThumbMeta(item.driveFileId, googleAccessToken);
+            if (cancelled) return;
+            thumbUrl = meta?.thumbnailLink ?? null;
+            sizeBytes = meta?.sizeBytes ?? sizeBytes;
+            mimeType = meta?.mimeType ?? mimeType;
+          }
+
+          if (!forceDirect && thumbUrl && !failedExternalUrlsRef.current.has(thumbUrl)) {
+            thumbEntriesRef.current.set(item.id, { url: thumbUrl, revocable: false });
+            setThumbMap((curr) => (curr[item.id] ? curr : { ...curr, [item.id]: thumbUrl! }));
+            resolved = true;
+          } else {
+            const extractedBlob = await extractFirstFrameFromDriveFile(
+              item.driveFileId,
+              googleAccessToken,
+              { sizeBytes, mimeType, isGif: item.isGif }
+            );
+            if (cancelled) return;
+            if (extractedBlob) {
+              await saveJobThumbnailBlob(storageKey, extractedBlob, true);
+              needsDirectExtractionRef.current.delete(item.id);
+              resolved = true;
+            }
+          }
+        }
+
+        if (!resolved && item.serverUrl) {
+          const sep = item.serverUrl.includes('?') ? '&' : '?';
+          const authedUrl = item.jobToken
+            ? `${item.serverUrl}${sep}token=${encodeURIComponent(item.jobToken)}`
+            : item.serverUrl;
+          const extractedBlob = await extractFirstFrameFromUrl(authedUrl, item.isGif);
+          if (cancelled) return;
+          if (extractedBlob) {
+            await saveJobThumbnailBlob(storageKey, extractedBlob, true);
+            needsDirectExtractionRef.current.delete(item.id);
+            resolved = true;
+          }
+        }
+
+        if (!cancelled) {
+          attemptedResolveRef.current.add(attemptKey);
+          needsDirectExtractionRef.current.delete(item.id);
+          if (uncached.length > 1) {
+            await new Promise<void>((r) => setTimeout(r, 120));
+          }
+        }
+      }
+    };
+
+    void resolveThumbnails();
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaSignature, googleAccessToken, fallbackTick]);
+
+  // Load media URL for Preview Modal
+  useEffect(() => {
+    if (!previewItem) {
+      setPreviewMediaUrl(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    let blobUrlToRevoke: string | null = null;
+    setPreviewLoop(false);
+    setPreviewError(null);
+
+    if (previewItem.driveFileId) {
+      if (!googleAccessToken) {
+        setPreviewMediaUrl(null);
+        setPreviewLoading(false);
+        setPreviewError('Conecte sua conta Google para reproduzir este vídeo direto do Google Drive.');
+        return;
+      }
+      setPreviewLoading(true);
+      setPreviewMediaUrl(null);
+      fetchDriveFileBlobUrl(previewItem.driveFileId, googleAccessToken, previewItem.mimeType)
+        .then((url) => {
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          blobUrlToRevoke = url;
+          setPreviewMediaUrl(url);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setPreviewError(
+              err instanceof Error
+                ? err.message
+                : 'Não foi possível carregar o vídeo do Google Drive.'
+            );
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false);
+        });
+    } else if (previewItem.serverUrl) {
+      const sep = previewItem.serverUrl.includes('?') ? '&' : '?';
+      const url = previewItem.jobToken
+        ? `${previewItem.serverUrl}${sep}token=${encodeURIComponent(previewItem.jobToken)}`
+        : previewItem.serverUrl;
+      setPreviewMediaUrl(url);
+      setPreviewLoading(false);
+    } else {
+      setPreviewError('Nenhuma fonte de reprodução disponível para este item.');
+    }
+
+    return () => {
+      cancelled = true;
+      if (blobUrlToRevoke) {
+        URL.revokeObjectURL(blobUrlToRevoke);
+      }
+    };
+  }, [previewItem, googleAccessToken]);
+
+  useEffect(() => {
+    if (!previewItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPreviewItem(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewItem]);
+
+  const handleOpenItem = async (item: LibraryVideoItem) => {
+    setActionError(null);
+    setOpeningItemId(item.id);
+    try {
+      await onOpenInStudio(item);
+      setPreviewItem(null);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Não foi possível abrir este vídeo no Estúdio.'
+      );
+    } finally {
+      setOpeningItemId(null);
+    }
+  };
+
+  const handleDownloadItem = async (item: LibraryVideoItem) => {
+    setActionError(null);
+    setDownloadingItemId(item.id);
+    try {
+      let href = '';
+      let shouldRevoke = false;
+      if (item.driveFileId) {
+        if (!googleAccessToken) {
+          throw new Error('Conecte sua conta Google para baixar arquivos do Google Drive.');
+        }
+        href = await fetchDriveFileBlobUrl(item.driveFileId, googleAccessToken, item.mimeType);
+        shouldRevoke = true;
+      } else if (item.serverUrl) {
+        const sep = item.serverUrl.includes('?') ? '&' : '?';
+        href = item.jobToken
+          ? `${item.serverUrl}${sep}token=${encodeURIComponent(item.jobToken)}`
+          : item.serverUrl;
+      } else {
+        throw new Error('Link de download indisponível para este vídeo.');
+      }
+
+      const anchor = document.createElement('a');
+      anchor.href = href;
+      anchor.download = item.fileName || `${item.title}.mp4`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      if (shouldRevoke) {
+        setTimeout(() => URL.revokeObjectURL(href), 20_000);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Falha ao baixar o vídeo.');
+    } finally {
+      setDownloadingItemId(null);
+    }
+  };
+
+  const summaryParts = useMemo(() => {
+    const parts: string[] = [
+      `${summary.totalCount} ${summary.totalCount === 1 ? 'vídeo' : 'vídeos'}`,
+      `${summary.interpolatedCount} ${summary.interpolatedCount === 1 ? 'interpolado' : 'interpolados'}`,
+      `${summary.uploadedCount} ${summary.uploadedCount === 1 ? 'original' : 'originais'}`,
+    ];
+    if (summary.totalBytes > 0) {
+      parts.push(formatBytes(summary.totalBytes));
+    }
+    return parts.join(' · ');
+  }, [summary]);
+
+  return (
+    <div data-testid="library-page" className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-3.5 min-w-0">
+          <div
+            aria-hidden="true"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-indigo-400/35 bg-gradient-to-br from-violet-500/25 via-indigo-500/20 to-sky-500/20 text-indigo-300 shadow-[0_0_24px_-4px_rgba(99,102,241,0.55)]"
+          >
+            <LayoutGrid className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight leading-tight text-white">
+              Biblioteca de Vídeos
+            </h1>
+            <p className="mt-1 text-xs text-slate-400 tabular-nums">
+              {isLoggedIn
+                ? summaryParts
+                : 'Todos os seus vídeos enviados e versões interpoladas em um só lugar.'}
+            </p>
+          </div>
+        </div>
+
+        {isLoggedIn && (
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              data-testid="library-refresh-drive-btn"
+              disabled={driveLoading || !googleAccessToken}
+              onClick={() => void onRefreshDrive()}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90 px-3.5 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-indigo-300/40 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 text-indigo-300 ${driveLoading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {driveLoading ? 'Sincronizando Drive...' : 'Sincronizar Drive'}
+            </button>
+            <button
+              type="button"
+              data-testid="library-new-video-btn"
+              onClick={onOpenNewModal}
+              className="btn-indigo-glow inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              Novo Vídeo
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Notices */}
+      {isLoggedIn && driveScopeLimited && (
+        <div
+          role="status"
+          className="flex flex-col gap-3 rounded-2xl border border-amber-400/30 bg-amber-950/25 p-4 text-xs text-amber-100 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <p className="leading-relaxed text-amber-100/90">
+            Sua sessão Google atual lista apenas arquivos criados por este navegador. Libere a
+            leitura completa do Google Drive para exibir também todos os vídeos antigos da pasta{' '}
+            <strong className="text-white">FluxoFrame</strong>.
+          </p>
+          <button
+            type="button"
+            onClick={() => void onUpgradeDriveScope()}
+            className="inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-xl border border-amber-300/40 bg-amber-500/20 px-3.5 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 hover:text-white whitespace-nowrap"
+          >
+            Liberar leitura do Drive
+          </button>
+        </div>
+      )}
+
+      {(driveError || actionError) && (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-2xl border border-rose-500/35 bg-rose-950/35 p-4 text-xs text-rose-100"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+          <p className="flex-1 leading-relaxed">{actionError || driveError}</p>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Fechar aviso"
+            className="rounded-lg p-1 text-rose-300/80 hover:bg-white/[0.06] hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Body */}
+      {!authResolved ? (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="aspect-video rounded-2xl studio-surface animate-pulse" />
+          <div className="aspect-video rounded-2xl studio-surface animate-pulse" />
+          <div className="aspect-video rounded-2xl studio-surface animate-pulse hidden xl:block" />
+        </div>
+      ) : !isLoggedIn ? (
+        <div
+          data-testid="library-login-required"
+          className="studio-surface flex flex-col items-center justify-center rounded-2xl px-6 py-16 text-center"
+        >
+          <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-indigo-400/30 bg-indigo-500/15 text-indigo-300 shadow-[0_0_28px_-6px_rgba(99,102,241,0.55)]">
+            <Lock className="h-6 w-6" aria-hidden="true" />
+          </div>
+          <h2 className="mt-5 font-display text-lg font-semibold text-white">
+            Conecte sua conta Google para acessar a Biblioteca
+          </h2>
+          <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-400">
+            Aqui ficam reunidos todos os vídeos originais enviados e todas as versões interpoladas
+            salvas no seu histórico e na pasta FluxoFrame do Google Drive.
+          </p>
+          <button
+            type="button"
+            data-testid="library-google-login-btn"
+            disabled={colabBusy}
+            onClick={onGoogleConnect}
+            className="btn-indigo-glow mt-6 inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-xs font-semibold text-white transition-all disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+          >
+            {colabBusy ? 'Conectando...' : 'Conectar com Google'}
+          </button>
+        </div>
+      ) : (
+        <>
+          {/* Filter, Search & Sort Toolbar */}
+          <div className="studio-surface flex flex-col gap-3 rounded-2xl p-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div
+              role="tablist"
+              aria-label="Filtrar biblioteca por tipo de vídeo"
+              className="grid grid-cols-3 gap-1.5 sm:inline-flex"
+            >
+              {(
+                [
+                  { key: 'all', label: `Todos (${summary.totalCount})` },
+                  { key: 'interpolated', label: `Interpolados (${summary.interpolatedCount})` },
+                  { key: 'uploaded', label: `Originais (${summary.uploadedCount})` },
+                ] as const
+              ).map((tab) => {
+                const selected = filter === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    data-testid={`library-filter-${tab.key}`}
+                    onClick={() => setFilter(tab.key)}
+                    className={`min-h-[40px] rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap tabular-nums ${
+                      selected
+                        ? 'btn-indigo-glow text-white'
+                        : 'border border-indigo-300/[0.12] bg-[#0B1022]/80 text-slate-300 hover:border-indigo-300/30 hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
+              <div className="relative min-w-0 sm:w-64">
+                <Search className="pointer-events-none absolute left-3 top-3 h-3.5 w-3.5 text-slate-400" />
+                <label htmlFor="library-search-input" className="sr-only">
+                  Buscar vídeos na biblioteca
+                </label>
+                <input
+                  id="library-search-input"
+                  data-testid="library-search-input"
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Buscar por nome, FPS ou formato..."
+                  className="min-h-[40px] w-full rounded-xl border border-indigo-300/[0.14] bg-[#0B1022]/90 py-2 pl-8.5 pr-3 text-xs text-slate-100 placeholder:text-slate-500 transition-colors focus:border-indigo-400/70 focus:outline-none"
+                />
+              </div>
+
+              <label htmlFor="library-sort-select" className="sr-only">
+                Ordenar biblioteca
+              </label>
+              <select
+                id="library-sort-select"
+                data-testid="library-sort-select"
+                value={sort}
+                onChange={(e) => setSort(e.target.value as LibrarySortMode)}
+                className="min-h-[40px] rounded-xl border border-indigo-300/[0.14] bg-[#0B1022]/90 px-3 py-2 text-xs font-medium text-slate-200 transition-colors focus:border-indigo-400/70 focus:outline-none"
+              >
+                <option value="newest">Mais recentes</option>
+                <option value="fps_desc">Maior FPS</option>
+                <option value="name_asc">Nome (A–Z)</option>
+              </select>
+            </div>
+          </div>
+
+          {filteredItems.length === 0 ? (
+            <div className="studio-surface flex flex-col items-center justify-center rounded-2xl px-6 py-16 text-center">
+              <div className="flex h-13 w-13 items-center justify-center rounded-2xl border border-indigo-400/25 bg-indigo-500/12 text-indigo-300">
+                <Film className="h-6 w-6" aria-hidden="true" />
+              </div>
+              <h2 className="mt-4 font-display text-base font-semibold text-white">
+                {catalogItems.length === 0
+                  ? 'Sua biblioteca ainda está vazia'
+                  : 'Nenhum vídeo encontrado para este filtro'}
+              </h2>
+              <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
+                {catalogItems.length === 0
+                  ? 'Envie um vídeo no Estúdio ou sincronize sua pasta FluxoFrame do Google Drive para ver seus arquivos aqui.'
+                  : 'Altere o filtro acima ou limpe a busca para visualizar os outros vídeos.'}
+              </p>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                {catalogItems.length === 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={onOpenNewModal}
+                      className="btn-indigo-glow inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white"
+                    >
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      Enviar primeiro vídeo
+                    </button>
+                    {googleAccessToken && (
+                      <button
+                        type="button"
+                        disabled={driveLoading}
+                        onClick={() => void onRefreshDrive()}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90 px-4 py-2 text-xs font-semibold text-slate-200 hover:text-white"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${driveLoading ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        Sincronizar Drive
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilter('all');
+                      setQuery('');
+                    }}
+                    className="btn-indigo-glow inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white"
+                  >
+                    Limpar filtros
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div
+              data-testid="library-grid"
+              className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3"
+            >
+              {filteredItems.map((item) => {
+                const thumbUrl = thumbMap[item.id];
+                const isInterp = item.kind === 'interpolated';
+                const dateLabel = formatLibraryDate(item.updatedAt || item.createdAt, item.timestampMs);
+                const specParts = [
+                  item.fps ? `${item.fps} fps` : null,
+                  item.codecLabel,
+                  item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : null,
+                  dateLabel || null,
+                ].filter((p): p is string => Boolean(p));
+
+                const isOpening = openingItemId === item.id;
+                const isDownloading = downloadingItemId === item.id;
+
+                return (
+                  <article
+                    key={item.id}
+                    data-testid="library-card"
+                    data-kind={item.kind}
+                    className="studio-surface group flex flex-col overflow-hidden rounded-2xl transition-colors hover:border-indigo-400/35"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setPreviewItem(item)}
+                      aria-label={`Assistir ${item.title}`}
+                      className="relative aspect-video w-full overflow-hidden bg-[#060916] text-left focus-visible:outline-2 focus-visible:outline-indigo-400"
+                    >
+                      {thumbUrl ? (
+                        <img
+                          src={thumbUrl}
+                          alt={`Miniatura de ${item.title}`}
+                          referrerPolicy="no-referrer"
+                          onError={() => handleThumbImgError(item.id, thumbUrl)}
+                          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#0A1024] via-[#090F20] to-[#060915]">
+                          <Film className="h-7 w-7 text-indigo-300/40" aria-hidden="true" />
+                        </div>
+                      )}
+
+                      <div
+                        className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/10 to-transparent"
+                        aria-hidden="true"
+                      />
+
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity duration-200 group-hover:opacity-100"
+                      >
+                        <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/25 bg-black/70 text-white backdrop-blur-sm">
+                          <Play className="ml-0.5 h-4 w-4 fill-current" />
+                        </span>
+                      </span>
+
+                      {item.fps && (
+                        <span className="pointer-events-none absolute bottom-2.5 left-2.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-100 tabular-nums backdrop-blur-sm">
+                          {item.fps} fps
+                        </span>
+                      )}
+                    </button>
+
+                    <div className="flex flex-1 flex-col p-4">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span
+                          className={`font-semibold tracking-wide ${
+                            isInterp ? 'text-emerald-400' : 'text-sky-400'
+                          }`}
+                        >
+                          {isInterp ? 'Interpolado' : 'Original enviado'}
+                        </span>
+                        <span className="text-slate-500 truncate">
+                          {item.driveFileId ? 'Google Drive' : 'Servidor'}
+                        </span>
+                      </div>
+
+                      <h2
+                        title={item.fileName}
+                        className="mt-1 truncate font-display text-sm font-semibold text-white"
+                      >
+                        {item.title}
+                      </h2>
+
+                      <p
+                        title={item.fileName}
+                        className="mt-0.5 truncate font-mono text-[11px] text-slate-400"
+                      >
+                        {item.fileName}
+                      </p>
+
+                      <p className="mt-2 text-xs text-slate-300 tabular-nums truncate">
+                        {specParts.join(' · ')}
+                      </p>
+
+                      <div className="mt-auto pt-3.5">
+                        <div className="flex items-center gap-2 border-t border-indigo-300/[0.08] pt-3">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewItem(item)}
+                          className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90 px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-indigo-400/50 hover:text-white whitespace-nowrap"
+                        >
+                          <Play className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                          Assistir
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isOpening}
+                          onClick={() => void handleOpenItem(item)}
+                          className={`inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold text-white transition-all disabled:opacity-55 whitespace-nowrap ${
+                            isInterp ? 'btn-emerald-glow' : 'btn-indigo-glow'
+                          }`}
+                        >
+                          {isOpening ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : isInterp ? (
+                            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          {isInterp ? 'Estúdio' : 'Interpolar'}
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={isDownloading}
+                          onClick={() => void handleDownloadItem(item)}
+                          aria-label={`Baixar ${item.fileName}`}
+                          title={`Baixar ${item.fileName}`}
+                          className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl border border-indigo-300/[0.16] bg-[#0B1022]/90 text-slate-300 transition-colors hover:border-sky-400/55 hover:text-white disabled:opacity-55 shrink-0"
+                        >
+                          {isDownloading ? (
+                            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Download className="h-4 w-4" aria-hidden="true" />
+                          )}
+                        </button>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Preview Modal */}
+      {previewItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="library-preview-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4"
+          onClick={() => setPreviewItem(null)}
+        >
+          <div
+            className="studio-surface w-full max-w-4xl overflow-hidden rounded-2xl shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-4 border-b border-indigo-300/[0.1] px-5 py-3.5">
+              <div className="min-w-0">
+                <h2
+                  id="library-preview-title"
+                  className="truncate font-display text-base font-semibold text-white"
+                >
+                  {previewItem.title}
+                </h2>
+                <p className="mt-0.5 truncate text-xs text-slate-400 tabular-nums">
+                  {previewItem.kind === 'interpolated' ? 'Interpolado' : 'Original enviado'}
+                  {previewItem.fps ? ` · ${previewItem.fps} fps` : ''}
+                  {` · ${previewItem.codecLabel}`}
+                  {previewItem.sizeBytes > 0 ? ` · ${formatBytes(previewItem.sizeBytes)}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewItem(null)}
+                aria-label="Fechar reprodução"
+                className="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-xl text-slate-400 transition-colors hover:bg-white/[0.08] hover:text-white shrink-0"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="relative bg-black">
+              {previewLoading ? (
+                <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 text-xs text-slate-300">
+                  <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+                  <span>Carregando vídeo do Google Drive...</span>
+                </div>
+              ) : previewError ? (
+                <div className="flex aspect-video w-full flex-col items-center justify-center gap-3 px-6 text-center text-xs text-rose-200">
+                  <AlertCircle className="h-6 w-6 text-rose-400" />
+                  <p className="max-w-md leading-relaxed">{previewError}</p>
+                </div>
+              ) : previewMediaUrl ? (
+                previewItem.isGif ? (
+                  <img
+                    src={previewMediaUrl}
+                    alt={previewItem.title}
+                    className="aspect-video w-full bg-black object-contain"
+                  />
+                ) : (
+                  <video
+                    src={previewMediaUrl}
+                    controls
+                    autoPlay
+                    loop={previewLoop}
+                    playsInline
+                    className="aspect-video w-full bg-black object-contain"
+                  />
+                )
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.1] bg-[#0B1022]/95 px-5 py-3">
+              {!previewItem.isGif ? (
+                <button
+                  type="button"
+                  data-testid="library-preview-loop-toggle"
+                  aria-pressed={previewLoop}
+                  onClick={() => setPreviewLoop((v) => !v)}
+                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                    previewLoop
+                      ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
+                      : 'border-indigo-300/[0.14] bg-[#101833] text-slate-300 hover:border-indigo-300/35 hover:text-white'
+                  }`}
+                >
+                  <Repeat className={`h-3.5 w-3.5 ${previewLoop ? 'text-sky-300' : 'text-slate-400'}`} />
+                  {previewLoop ? 'Loop ativado' : 'Loop'}
+                </button>
+              ) : (
+                <span className="text-xs text-slate-400">GIF animado</span>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={downloadingItemId === previewItem.id}
+                  onClick={() => void handleDownloadItem(previewItem)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-sky-400/50 hover:text-white disabled:opacity-55 whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Baixar vídeo
+                </button>
+
+                <button
+                  type="button"
+                  disabled={openingItemId === previewItem.id}
+                  onClick={() => void handleOpenItem(previewItem)}
+                  className="btn-indigo-glow inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-55 whitespace-nowrap"
+                >
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  {previewItem.kind === 'interpolated' ? 'Abrir no Estúdio' : 'Interpolar no Estúdio'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

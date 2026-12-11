@@ -50,6 +50,7 @@ import {
 import {
   type DriveExistingFileMatch,
   type DriveInterpolatedFileMatch,
+  type DriveLibraryFileEntry,
   GoogleDriveError,
   checkGoogleDriveFileExists,
   checkGoogleDriveReadScope,
@@ -57,6 +58,7 @@ import {
   ensureFluxoFrameDriveFolder,
   extractStemAndFpsFromFileName,
   findExistingDriveAssetsForVideo,
+  listFluxoFrameDriveVideos,
   uploadVideoToDrive,
 } from './utils/googleDrive';
 import {
@@ -85,9 +87,18 @@ import { SimplePipelineView, type UploadSourceOptions } from './components/Simpl
 import { ColabConnectModal } from './components/ColabConnectModal';
 import { NewJobModal } from './components/NewJobModal';
 import { LegalPage } from './components/LegalPage';
+import { LibraryPage } from './components/LibraryPage';
+import {
+  type LibraryVideoItem,
+  buildLibraryCatalog,
+  inferOutputCodecFromFileName,
+} from './utils/libraryCatalog';
 
-function normalizeAppPath(rawPath: string): '/' | '/privacidade' | '/termos' {
+type AppRoutePath = '/' | '/biblioteca' | '/privacidade' | '/termos';
+
+function normalizeAppPath(rawPath: string): AppRoutePath {
   const clean = rawPath.replace(/\/+$/, '') || '/';
+  if (clean === '/biblioteca' || clean === '/library') return '/biblioteca';
   if (clean === '/privacidade' || clean === '/privacy') return '/privacidade';
   if (clean === '/termos' || clean === '/terms') return '/termos';
   return '/';
@@ -115,7 +126,7 @@ const DEFAULT_DRAFT_CONFIG: CreateJobPayload = {
 };
 
 export default function App() {
-  const [routePath, setRoutePath] = useState<'/' | '/privacidade' | '/termos'>(() =>
+  const [routePath, setRoutePath] = useState<AppRoutePath>(() =>
     normalizeAppPath(window.location.pathname)
   );
   const [jobs, setJobs] = useState<VideoJob[]>([]);
@@ -191,8 +202,13 @@ export default function App() {
   } | null>(null);
   const [draftConfig, setDraftConfig] = useState<CreateJobPayload>(DEFAULT_DRAFT_CONFIG);
   const [draftLogs, setDraftLogs] = useState<LogEntry[]>([]);
+  const [driveLibraryFiles, setDriveLibraryFiles] = useState<DriveLibraryFileEntry[]>([]);
+  const [driveLibraryLoading, setDriveLibraryLoading] = useState(false);
+  const [driveLibraryError, setDriveLibraryError] = useState<string | null>(null);
+  const [driveLibraryScopeLimited, setDriveLibraryScopeLimited] = useState(false);
+  const driveLibraryLastFetchedRef = useRef<number>(0);
 
-  const navigateTo = useCallback((nextPath: '/' | '/privacidade' | '/termos') => {
+  const navigateTo = useCallback((nextPath: AppRoutePath) => {
     if (window.location.pathname !== nextPath) {
       window.history.pushState({}, '', nextPath);
     }
@@ -475,6 +491,10 @@ export default function App() {
         setColabInspect(null);
         setColabGpuDetails(null);
         setInspectGpuError(null);
+        setDriveLibraryFiles([]);
+        setDriveLibraryError(null);
+        setDriveLibraryScopeLimited(false);
+        driveLibraryLastFetchedRef.current = 0;
         setAuthResolved(true);
       }
     );
@@ -1524,11 +1544,18 @@ export default function App() {
     }
     try {
       await ensureJobHydratedOnServer(jobId);
-      const res = await fetch(`/api/jobs/${jobId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify(patch),
-      });
+      const sendPatch = () =>
+        fetch(`/api/jobs/${jobId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', ...authHeaders() },
+          body: JSON.stringify(patch),
+        });
+      let res = await sendPatch();
+      if (res.status === 404) {
+        hydratedServerIdsRef.current.delete(jobId);
+        await ensureJobHydratedOnServer(jobId);
+        res = await sendPatch();
+      }
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errBody.error || 'Não foi possível atualizar as configurações do vídeo.');
@@ -1781,6 +1808,10 @@ export default function App() {
       setColabInspect(null);
       setColabGpuDetails(null);
       setInspectGpuError(null);
+      setDriveLibraryFiles([]);
+      setDriveLibraryError(null);
+      setDriveLibraryScopeLimited(false);
+      driveLibraryLastFetchedRef.current = 0;
       setGuestSession(null);
       setSessionRetryTick((t) => t + 1);
     } catch (err) {
@@ -1879,10 +1910,12 @@ export default function App() {
   };
 
   const handleQueueForWorker = async (jobId: string) => {
+    let addedSessionLock = false;
     try {
       if (!googleUserRef.current) {
         throw new Error('Entre com sua conta Google antes de iniciar a interpolação.');
       }
+      setDriveDuplicateWarning((prev) => (prev?.jobId === jobId ? null : prev));
       await ensureJobHydratedOnServer(jobId);
 
       const jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
@@ -1941,57 +1974,39 @@ export default function App() {
             });
             return;
           }
-
-          if (assets.alternateInterpolatedMatch) {
-            const alt = assets.alternateInterpolatedMatch;
-            setDriveDuplicateWarning({
-              jobId,
-              message: `Aviso: encontramos uma versão já interpolada "${alt.name}" (${alt.parsedFps} fps) no seu Google Drive. Carregue-a direto no site ou ajuste a taxa antes de interpolar novamente.`,
-              alternateDriveResult: alt,
-              alternateSourceDriveId: matchedSourceId,
-              alternateFolderId: matchedFolderId,
-            });
-            return;
-          }
-
-          const scopeStatus = await checkGoogleDriveReadScope(googleAccessToken);
-          if (scopeStatus === 'drive_file_only') {
-            setDriveDuplicateWarning({
-              jobId,
-              message:
-                'Sua sessão Google atual só consegue listar arquivos enviados por este navegador. Se já existe uma versão interpolada deste vídeo no Drive, atualize a permissão abaixo antes de interpolar.',
-              needsDriveScopeRefresh: true,
-            });
-            return;
-          }
         } catch (driveCheckErr) {
           if (driveCheckErr instanceof GoogleDriveError && driveCheckErr.status === 401) {
             void handleGoogleDisconnectRef.current?.();
             throw driveCheckErr;
           }
-          if (driveCheckErr instanceof GoogleDriveError && driveCheckErr.status === 403) {
-            setDriveDuplicateWarning({
-              jobId,
-              message:
-                'Sua conexão Google atual não tem permissão para listar os vídeos no seu Drive. Atualize a permissão abaixo para verificar se a versão interpolada já existe.',
-              needsDriveScopeRefresh: true,
-            });
-            return;
-          }
-          // Non-fatal pre-check error; fall through to Colab run
+          // Non-fatal pre-check error (including 403 / drive_file_only or alternate FPS); proceed to Colab
         }
+      }
+
+      // Mark locally started BEFORE issuing the request so incoming SSE updates cannot race into auto-reconcile.
+      sessionColabStartedIdsRef.current.add(jobId);
+      addedSessionLock = true;
+      if (jobSnapshot) {
+        autoDriveCheckRef.current.delete(buildAutoDriveReconcileKey(jobSnapshot));
       }
 
       if (googleAccessToken && !workerStatus.connected) {
         const customPublicUrl = extraColabUrls.find((u) => !isAiStudioUrl(u));
-        const res = await fetch('/api/colab/run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...colabHeaders() },
-          body: JSON.stringify({
-            jobId,
-            ...(customPublicUrl ? { publicUrl: customPublicUrl } : {}),
-          }),
-        });
+        const runColab = () =>
+          fetch('/api/colab/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...colabHeaders() },
+            body: JSON.stringify({
+              jobId,
+              ...(customPublicUrl ? { publicUrl: customPublicUrl } : {}),
+            }),
+          });
+        let res = await runColab();
+        if (res.status === 404) {
+          hydratedServerIdsRef.current.delete(jobId);
+          await ensureJobHydratedOnServer(jobId);
+          res = await runColab();
+        }
         if (!res.ok) {
           const errBody = (await res.json().catch(() => ({}))) as { error?: string };
           throw new Error(
@@ -1999,23 +2014,33 @@ export default function App() {
           );
         }
         const updated = (await res.json()) as VideoJob;
-        sessionColabStartedIdsRef.current.add(updated.id);
         autoDriveCheckRef.current.delete(buildAutoDriveReconcileKey(updated));
         applyUpdatedJobState(updated);
         return;
       }
 
-      const res = await fetch(`/api/jobs/${jobId}/queue`, {
-        method: 'POST',
-        headers: authHeaders(),
-      });
+      const queueColab = () =>
+        fetch(`/api/jobs/${jobId}/queue`, {
+          method: 'POST',
+          headers: authHeaders(),
+        });
+      let res = await queueColab();
+      if (res.status === 404) {
+        hydratedServerIdsRef.current.delete(jobId);
+        await ensureJobHydratedOnServer(jobId);
+        res = await queueColab();
+      }
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errBody.error || 'Não foi possível enviar a tarefa para o Colab.');
       }
       const updated = (await res.json()) as VideoJob;
+      autoDriveCheckRef.current.delete(buildAutoDriveReconcileKey(updated));
       applyUpdatedJobState(updated);
     } catch (err) {
+      if (addedSessionLock) {
+        sessionColabStartedIdsRef.current.delete(jobId);
+      }
       appendErrorToLogs(jobId, err, { context: 'Falha ao iniciar no Colab', syncCloud: false });
       throw err;
     }
@@ -2024,10 +2049,18 @@ export default function App() {
   const handleCancel = async (jobId: string) => {
     try {
       await ensureJobHydratedOnServer(jobId);
-      const res = await fetch(`/api/jobs/${jobId}/cancel`, {
+      let res = await fetch(`/api/jobs/${jobId}/cancel`, {
         method: 'POST',
         headers: authHeaders(),
       });
+      if (res.status === 404) {
+        hydratedServerIdsRef.current.delete(jobId);
+        await ensureJobHydratedOnServer(jobId);
+        res = await fetch(`/api/jobs/${jobId}/cancel`, {
+          method: 'POST',
+          headers: authHeaders(),
+        });
+      }
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(errBody.error || 'Não foi possível cancelar a interpolação.');
@@ -2043,10 +2076,18 @@ export default function App() {
   const handleReset = async (jobId: string) => {
     setDriveDuplicateWarning((prev) => (prev?.jobId === jobId ? null : prev));
     await ensureJobHydratedOnServer(jobId);
-    const res = await fetch(`/api/jobs/${jobId}/reset`, {
+    let res = await fetch(`/api/jobs/${jobId}/reset`, {
       method: 'POST',
       headers: authHeaders(),
     });
+    if (res.status === 404) {
+      hydratedServerIdsRef.current.delete(jobId);
+      await ensureJobHydratedOnServer(jobId);
+      res = await fetch(`/api/jobs/${jobId}/reset`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+    }
     if (res.ok) {
       const updated = (await res.json()) as VideoJob;
       applyUpdatedJobState(updated);
@@ -2100,7 +2141,7 @@ export default function App() {
           multiplier: targetJob.multiplier,
           sourceFps: targetJob.sourceFps,
           sourceFpsKnown: true,
-          allowInferBestMultiplier: true,
+          allowInferBestMultiplier: false,
           folderId,
         });
 
@@ -2114,20 +2155,6 @@ export default function App() {
         let matchedFolderId = matchedInterpolated?.folderId ?? targetJob.driveFolderId ?? folderId;
 
         if (!matchedInterpolated) {
-          const alt = assets.alternateInterpolatedMatch;
-          if (alt && (!requireNonEmpty || alt.sizeBytes > 0)) {
-            matchedInterpolated = alt;
-            matchedMultiplier =
-              inferMultiplierForTargetFps({
-                parsedFps: alt.parsedFps,
-                sourceFps: targetJob.sourceFps,
-                fallbackMultiplier: targetJob.multiplier,
-              }) ?? matchedMultiplier;
-            matchedFolderId = alt.folderId ?? matchedFolderId;
-          }
-        }
-
-        if (!matchedInterpolated) {
           const historyHit = await findExistingInterpolatedJobInHistory({
             fileName: targetJob.fileName,
             targetFps: targetJob.targetFps,
@@ -2135,7 +2162,7 @@ export default function App() {
             multiplier: targetJob.multiplier,
             sourceFps: targetJob.sourceFps,
             sourceFpsKnown: true,
-            allowInferBestMultiplier: true,
+            allowInferBestMultiplier: false,
             excludeJobId: targetJob.id,
             accessToken: tokenToUse,
           });
@@ -2145,6 +2172,17 @@ export default function App() {
             matchedSourceId = matchedSourceId ?? historyHit.sourceDriveFileId;
             matchedFolderId = historyHit.driveFolderId ?? matchedFolderId;
           }
+        }
+
+        const latestSnapshot = jobsRef.current.find((j) => j.id === targetJob.id);
+        if (
+          !latestSnapshot ||
+          latestSnapshot.hasUploadedResult ||
+          latestSnapshot.targetFps !== targetJob.targetFps ||
+          latestSnapshot.codec !== targetJob.codec ||
+          latestSnapshot.multiplier !== targetJob.multiplier
+        ) {
+          return false;
         }
 
         if (matchedInterpolated) {
@@ -2165,14 +2203,28 @@ export default function App() {
           return true;
         }
 
-        const driveScopeStatus = await checkGoogleDriveReadScope(tokenToUse);
-        if (driveScopeStatus === 'drive_file_only') {
+        const alt = assets.alternateInterpolatedMatch;
+        if (!opts?.silentIfNone && alt && (!requireNonEmpty || alt.sizeBytes > 0)) {
           setDriveDuplicateWarning({
             jobId: targetJob.id,
-            message:
-              'Sua conexão Google atual permite listar apenas arquivos enviados por este navegador. Se a versão interpolada já está no seu Drive, clique abaixo para liberar a leitura completa e verificar.',
-            needsDriveScopeRefresh: true,
+            message: `Ainda não encontramos a versão em ${targetJob.targetFps} fps no seu Google Drive, mas existe "${alt.name}" (${alt.parsedFps} fps). Você pode carregá-la ou aguardar o Colab concluir.`,
+            alternateDriveResult: alt,
+            alternateSourceDriveId: matchedSourceId,
+            alternateFolderId: alt.folderId ?? matchedFolderId,
           });
+          return false;
+        }
+
+        const driveScopeStatus = await checkGoogleDriveReadScope(tokenToUse);
+        if (driveScopeStatus === 'drive_file_only') {
+          if (!opts?.silentIfNone) {
+            setDriveDuplicateWarning({
+              jobId: targetJob.id,
+              message:
+                'Sua conexão Google atual permite listar apenas arquivos enviados por este navegador. Se a versão interpolada já está no seu Drive, clique abaixo para liberar a leitura completa e verificar.',
+              needsDriveScopeRefresh: true,
+            });
+          }
           return false;
         }
 
@@ -2279,6 +2331,173 @@ export default function App() {
     [openColabModal]
   );
 
+  const refreshDriveLibrary = useCallback(
+    async (force = false, tokenOverride?: string | null) => {
+      const tokenToUse = tokenOverride ?? googleAccessToken;
+      if (!tokenToUse || !googleUserRef.current) return;
+      if (!force && Date.now() - driveLibraryLastFetchedRef.current < 30_000) {
+        return;
+      }
+      setDriveLibraryLoading(true);
+      setDriveLibraryError(null);
+      try {
+        const res = await listFluxoFrameDriveVideos(tokenToUse);
+        setDriveLibraryFiles(res.files);
+        setDriveLibraryScopeLimited(res.scopeStatus === 'drive_file_only');
+        driveLibraryLastFetchedRef.current = Date.now();
+      } catch (err) {
+        if (err instanceof GoogleDriveError && err.status === 401) {
+          void handleGoogleDisconnectRef.current?.();
+          return;
+        }
+        if (err instanceof GoogleDriveError && err.status === 403) {
+          setDriveLibraryScopeLimited(true);
+          setDriveLibraryError(
+            'Sua conexão Google atual não tem permissão para listar os arquivos do Google Drive.'
+          );
+          return;
+        }
+        setDriveLibraryError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível listar os vídeos da pasta FluxoFrame no Google Drive.'
+        );
+      } finally {
+        setDriveLibraryLoading(false);
+      }
+    },
+    [googleAccessToken]
+  );
+
+  useEffect(() => {
+    if (restoringGoogleOAuth || !googleUser || !googleAccessToken) return;
+    if (routePath === '/biblioteca' || driveLibraryLastFetchedRef.current === 0) {
+      void refreshDriveLibrary(false, googleAccessToken);
+    }
+  }, [googleUser, googleAccessToken, restoringGoogleOAuth, routePath, refreshDriveLibrary]);
+
+  const libraryCount = useMemo(
+    () => (googleUser ? buildLibraryCatalog({ jobs, driveFiles: driveLibraryFiles }).length : 0),
+    [googleUser, jobs, driveLibraryFiles]
+  );
+
+  const handleOpenLibraryItemInStudio = useCallback(
+    async (item: LibraryVideoItem) => {
+      const existingJob = item.jobId
+        ? jobsRef.current.find((j) => j.id === item.jobId)
+        : undefined;
+      if (
+        existingJob &&
+        (item.kind === 'interpolated' || !existingJob.hasUploadedResult || !item.driveFileId)
+      ) {
+        setActiveJobId(existingJob.id);
+        navigateTo('/');
+        return;
+      }
+
+      if (!googleUserRef.current) {
+        throw new Error('Entre com sua conta Google antes de abrir este vídeo no Estúdio.');
+      }
+      if (!item.driveFileId) {
+        throw new Error('Não foi possível localizar o arquivo deste vídeo para abrir no Estúdio.');
+      }
+
+      const inferredCodec = inferOutputCodecFromFileName(item.fileName);
+      const sourceName =
+        item.kind === 'interpolated'
+          ? item.linkedSourceFileName || item.fileName
+          : item.fileName;
+      const inferredSourceFps =
+        item.sourceFps && item.sourceFps > 0
+          ? item.sourceFps
+          : item.kind === 'interpolated' && item.fps && item.fps > 45
+            ? Math.round((item.fps / 2) * 100) / 100
+            : 30;
+      const multiplier: 2 | 4 | 8 = item.multiplier ?? 2;
+
+      const createPayload: CreateJobPayload = {
+        ...DEFAULT_DRAFT_CONFIG,
+        title: item.title,
+        fileName: sourceName,
+        fileSizeBytes: item.linkedSourceSizeBytes ?? item.sizeBytes ?? 0,
+        sourceFps: inferredSourceFps,
+        multiplier,
+        codec: inferredCodec,
+      };
+
+      const res = await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(createPayload),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Não foi possível preparar a tarefa para este vídeo.');
+      }
+      const created = (await res.json()) as VideoJob;
+      recentlyCreatedIdsRef.current.set(created.id, Date.now());
+      sessionJobIdsRef.current.add(created.id);
+      hydratedServerIdsRef.current.add(created.id);
+
+      try {
+        if (item.kind === 'interpolated') {
+          const parsedOut = extractStemAndFpsFromFileName(item.fileName);
+          const updated = await applyExistingInterpolatedDriveResult({
+            jobId: created.id,
+            interpolatedMatch: {
+              id: item.driveFileId,
+              name: item.fileName,
+              sizeBytes: item.sizeBytes,
+              mimeType: item.mimeType,
+              folderId: item.driveFolderId,
+              parsedFps: parsedOut.fps ?? item.fps ?? 60,
+              ext: parsedOut.ext || getOutputExtensionForCodec(inferredCodec),
+            },
+            sourceDriveFileId: item.linkedSourceDriveFileId,
+            sourceFileName: sourceName,
+            sourceSizeBytes: item.linkedSourceSizeBytes ?? item.sizeBytes,
+            driveFolderId: item.driveFolderId,
+            multiplier,
+            title: item.title,
+            fallbackCodec: inferredCodec,
+          });
+          setActiveJobId(updated.id);
+        } else {
+          const regRes = await fetch(`/api/jobs/${created.id}/drive-source`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({
+              driveFileId: item.driveFileId,
+              driveFolderId: item.driveFolderId,
+              fileName: item.fileName,
+              fileSizeBytes: item.sizeBytes,
+              reusedExistingDrive: true,
+            }),
+          });
+          if (!regRes.ok) {
+            const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errBody.error || 'Não foi possível vincular o vídeo do Google Drive ao Estúdio.'
+            );
+          }
+          const updated = (await regRes.json()) as VideoJob;
+          applyUpdatedJobState(updated);
+          setActiveJobId(updated.id);
+        }
+        navigateTo('/');
+      } catch (err) {
+        recentlyCreatedIdsRef.current.delete(created.id);
+        sessionJobIdsRef.current.delete(created.id);
+        void fetch(`/api/jobs/${created.id}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        }).catch(() => {});
+        throw err;
+      }
+    },
+    [applyExistingInterpolatedDriveResult, applyUpdatedJobState, authHeaders, navigateTo]
+  );
+
   if (routePath === '/privacidade') {
     return <LegalPage mode="privacy" onNavigate={navigateTo} />;
   }
@@ -2287,11 +2506,15 @@ export default function App() {
     return <LegalPage mode="terms" onNavigate={navigateTo} />;
   }
 
+  const activeSidebarRoute: '/' | '/biblioteca' = routePath === '/biblioteca' ? '/biblioteca' : '/';
+
   return (
     <div className="flex h-screen overflow-hidden bg-[#050712] text-slate-100">
       <JobSidebar
         jobs={googleUser ? jobs.filter(isHistoryVisibleJob) : []}
         activeJobId={activeJobId}
+        activeRoute={activeSidebarRoute}
+        libraryCount={libraryCount}
         isLoggedIn={Boolean(googleUser)}
         authResolved={authResolved}
         googleAccessToken={googleAccessToken}
@@ -2299,9 +2522,17 @@ export default function App() {
         colabError={colabAuthError}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
-        onSelectJob={(jobId) => setActiveJobId(jobId)}
+        onNavigateStudio={() => navigateTo('/')}
+        onNavigateLibrary={() => navigateTo('/biblioteca')}
+        onSelectJob={(jobId) => {
+          setActiveJobId(jobId);
+          navigateTo('/');
+        }}
         onDeleteJob={handleDeleteJob}
-        onOpenNewModal={() => setNewModalOpen(true)}
+        onOpenNewModal={() => {
+          setNewModalOpen(true);
+          navigateTo('/');
+        }}
         onGoogleConnect={() => void handleGoogleConnect()}
         onCancelGoogleConnect={handleCancelGoogleConnect}
       />
@@ -2312,7 +2543,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              aria-label="Abrir histórico de vídeos"
+              aria-label="Abrir menu lateral"
               className="rounded-lg p-1.5 text-slate-300 transition-colors hover:bg-white/[0.08] hover:text-white lg:hidden shrink-0"
             >
               <Menu className="h-5 w-5" />
@@ -2321,7 +2552,10 @@ export default function App() {
             <nav aria-label="Localização" className="flex items-center gap-2.5 text-xs text-slate-400 min-w-0">
               <button
                 type="button"
-                onClick={() => setActiveJobId(null)}
+                onClick={() => {
+                  setActiveJobId(null);
+                  navigateTo('/');
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300/[0.16] bg-indigo-500/10 px-2.5 py-1.5 font-medium text-indigo-200 transition-colors hover:border-indigo-400/50 hover:bg-indigo-500/20 hover:text-white whitespace-nowrap shrink-0"
               >
                 <Home className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
@@ -2330,7 +2564,13 @@ export default function App() {
               <span className="hidden sm:inline text-slate-600" aria-hidden="true">/</span>
               <span className="hidden sm:inline-flex items-center gap-1.5 truncate font-medium text-slate-100">
                 <Sparkles className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
-                <span className="truncate">{isDraftJob ? 'Fluxo Frame' : displayedJob.title}</span>
+                <span className="truncate">
+                  {routePath === '/biblioteca'
+                    ? 'Biblioteca'
+                    : isDraftJob
+                      ? 'Fluxo Frame'
+                      : displayedJob.title}
+                </span>
               </span>
             </nav>
           </div>
@@ -2400,7 +2640,34 @@ export default function App() {
 
         <main className="relative z-10 flex-1 overflow-y-auto px-4 py-7 sm:px-8">
           <div className="mx-auto max-w-6xl">
-            {loading ? (
+            {routePath === '/biblioteca' ? (
+              <LibraryPage
+                jobs={jobs}
+                driveFiles={driveLibraryFiles}
+                driveLoading={driveLibraryLoading}
+                driveError={driveLibraryError}
+                driveScopeLimited={driveLibraryScopeLimited}
+                isLoggedIn={Boolean(googleUser)}
+                authResolved={authResolved}
+                googleAccessToken={googleAccessToken}
+                colabBusy={colabAuthBusy}
+                onRefreshDrive={async () => {
+                  await refreshDriveLibrary(true);
+                }}
+                onUpgradeDriveScope={async () => {
+                  const freshToken = await handleGoogleConnect(googleUser?.email, true);
+                  if (freshToken) {
+                    await refreshDriveLibrary(true, freshToken);
+                  }
+                }}
+                onGoogleConnect={() => void handleGoogleConnect()}
+                onOpenNewModal={() => {
+                  setNewModalOpen(true);
+                  navigateTo('/');
+                }}
+                onOpenInStudio={handleOpenLibraryItemInStudio}
+              />
+            ) : loading ? (
               <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
                 <div className="space-y-6 xl:col-span-7">
                   <div className="h-60 rounded-2xl studio-surface animate-pulse" />

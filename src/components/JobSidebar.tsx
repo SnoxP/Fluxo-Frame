@@ -5,9 +5,11 @@ import {
   Clock,
   Film,
   History,
+  LayoutGrid,
   Lock,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -31,6 +33,8 @@ import {
 interface JobSidebarProps {
   jobs: VideoJob[];
   activeJobId: string | null;
+  activeRoute: '/' | '/biblioteca';
+  libraryCount?: number;
   isLoggedIn: boolean;
   authResolved?: boolean;
   googleAccessToken?: string | null;
@@ -38,6 +42,8 @@ interface JobSidebarProps {
   colabError?: string | null;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  onNavigateStudio: () => void;
+  onNavigateLibrary: () => void;
   onSelectJob: (jobId: string) => void;
   onDeleteJob: (jobId: string) => Promise<void>;
   onOpenNewModal: () => void;
@@ -76,6 +82,8 @@ function readStoredGridMode(): HistoryGridMode {
 export const JobSidebar: React.FC<JobSidebarProps> = ({
   jobs,
   activeJobId,
+  activeRoute,
+  libraryCount = 0,
   isLoggedIn,
   authResolved = true,
   googleAccessToken = null,
@@ -83,6 +91,8 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
   colabError = null,
   mobileOpen,
   onCloseMobile,
+  onNavigateStudio,
+  onNavigateLibrary,
   onSelectJob,
   onDeleteJob,
   onOpenNewModal,
@@ -358,6 +368,11 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
       <div className="flex h-16 items-center justify-between border-b border-indigo-300/[0.08] px-5 shrink-0">
         <a
           href="/"
+          onClick={(e) => {
+            e.preventDefault();
+            onNavigateStudio();
+            onCloseMobile();
+          }}
           className="flex items-center gap-2.5 font-display text-[17px] font-bold tracking-tight text-white whitespace-nowrap shrink-0"
         >
           <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500 via-indigo-500 to-blue-500 text-white shadow-[0_0_18px_rgba(124,58,237,0.65)] ring-1 ring-white/20">
@@ -382,6 +397,63 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
           <X className="h-4 w-4" />
         </button>
       </div>
+
+      <nav aria-label="Navegação principal" className="grid grid-cols-1 gap-1 border-b border-indigo-300/[0.08] p-3 shrink-0">
+        <button
+          type="button"
+          data-testid="nav-studio-btn"
+          aria-current={activeRoute === '/' ? 'page' : undefined}
+          onClick={() => {
+            onNavigateStudio();
+            onCloseMobile();
+          }}
+          className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+            activeRoute === '/'
+              ? 'border border-indigo-400/45 bg-indigo-500/15 text-white shadow-[0_0_20px_-8px_rgba(99,102,241,0.55)]'
+              : 'border border-transparent text-slate-300 hover:bg-white/[0.05] hover:text-white'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2.5">
+            <Sparkles
+              className={`h-4 w-4 shrink-0 ${
+                activeRoute === '/' ? 'text-indigo-300' : 'text-slate-400'
+              }`}
+              aria-hidden="true"
+            />
+            <span>Estúdio</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="nav-library-btn"
+          aria-current={activeRoute === '/biblioteca' ? 'page' : undefined}
+          onClick={() => {
+            onNavigateLibrary();
+            onCloseMobile();
+          }}
+          className={`flex min-h-[40px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+            activeRoute === '/biblioteca'
+              ? 'border border-indigo-400/45 bg-indigo-500/15 text-white shadow-[0_0_20px_-8px_rgba(99,102,241,0.55)]'
+              : 'border border-transparent text-slate-300 hover:bg-white/[0.05] hover:text-white'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2.5">
+            <LayoutGrid
+              className={`h-4 w-4 shrink-0 ${
+                activeRoute === '/biblioteca' ? 'text-indigo-300' : 'text-slate-400'
+              }`}
+              aria-hidden="true"
+            />
+            <span>Biblioteca</span>
+          </span>
+          {isLoggedIn && libraryCount > 0 && (
+            <span className="font-mono text-[11px] font-medium text-indigo-300/85 tabular-nums">
+              {libraryCount}
+            </span>
+          )}
+        </button>
+      </nav>
 
       <div className="space-y-3 border-b border-indigo-300/[0.08] p-4 shrink-0">
         <div className="flex items-center justify-between gap-2">
