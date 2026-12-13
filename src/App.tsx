@@ -25,12 +25,14 @@ import {
   UPLOAD_CHUNK_BYTES,
   buildVideoTitleWithFps,
   calculateTargetSpecs,
+  formatTrimTag,
   getDefaultCodecForFileName,
   getOutputExtensionForCodec,
   getStatusLabel,
   isAiStudioUrl,
   isGenericOrAutoVideoTitle,
   normalizePickedVideoFileName,
+  normalizeTrimRange,
   normalizeWorkerBaseUrls,
 } from './utils/interpolation';
 import {
@@ -89,6 +91,19 @@ import { ColabConnectModal } from './components/ColabConnectModal';
 import { NewJobModal } from './components/NewJobModal';
 import { LegalPage } from './components/LegalPage';
 import { LibraryPage } from './components/LibraryPage';
+import {
+  type CompletionToastItem,
+  NotificationBellMenu,
+  NotificationToastStack,
+} from './components/NotificationCenter';
+import {
+  type NotificationPreferences,
+  formatCompletionSummary,
+  loadNotificationPreferences,
+  playCompletionChime,
+  saveNotificationPreferences,
+  showBrowserCompletionNotification,
+} from './utils/notifications';
 import {
   type LibraryVideoItem,
   buildLibraryCatalog,
@@ -184,6 +199,13 @@ export default function App() {
   const autoDriveCheckRef = useRef<Map<string, number>>(new Map());
   const autoDriveInFlightIdsRef = useRef<Set<string>>(new Set());
   const firestoreSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const knownCompletedJobIdsRef = useRef<Set<string>>(new Set());
+  const suppressCompletionNotifyIdsRef = useRef<Set<string>>(new Set());
+  const firestoreBaselineDoneRef = useRef(false);
+  const serverBaselineDoneRef = useRef(false);
+  const baseDocumentTitleRef = useRef<string>(
+    typeof document !== 'undefined' ? document.title || 'FluxoFrame' : 'FluxoFrame'
+  );
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -209,6 +231,10 @@ export default function App() {
   const [driveLibraryError, setDriveLibraryError] = useState<string | null>(null);
   const [driveLibraryScopeLimited, setDriveLibraryScopeLimited] = useState(false);
   const driveLibraryLastFetchedRef = useRef<number>(0);
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() => loadNotificationPreferences());
+  const notifPrefsRef = useRef(notifPrefs);
+  notifPrefsRef.current = notifPrefs;
+  const [completionToasts, setCompletionToasts] = useState<CompletionToastItem[]>([]);
 
   const navigateTo = useCallback((nextPath: AppRoutePath) => {
     if (window.location.pathname !== nextPath) {
@@ -224,6 +250,76 @@ export default function App() {
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const dismissCompletionToast = useCallback((toastId: string) => {
+    setCompletionToasts((prev) => prev.filter((t) => t.id !== toastId));
+  }, []);
+
+  const updateNotificationPrefs = useCallback((next: NotificationPreferences) => {
+    setNotifPrefs(next);
+    saveNotificationPreferences(next);
+  }, []);
+
+  const notifyJobCompleted = useCallback(
+    (
+      job: Pick<VideoJob, 'id' | 'title' | 'targetFps' | 'codec' | 'durationSec' | 'trimStartSec' | 'trimEndSec'>,
+      opts?: { isTest?: boolean }
+    ) => {
+      const prefs = notifPrefsRef.current;
+      if (!opts?.isTest && !prefs.enabled) return;
+
+      if (prefs.soundEnabled) {
+        playCompletionChime();
+      }
+
+      const toastId = `toast_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const summary = opts?.isTest
+        ? 'Som e alerta na tela prontos para quando seu vídeo terminar'
+        : formatCompletionSummary(job);
+
+      setCompletionToasts((prev) => [
+        ...prev.slice(-2),
+        {
+          id: toastId,
+          jobId: job.id,
+          title: opts?.isTest ? 'Notificações ativadas' : job.title,
+          summary,
+          isTest: opts?.isTest,
+        },
+      ]);
+
+      window.setTimeout(() => {
+        setCompletionToasts((prev) => prev.filter((t) => t.id !== toastId));
+      }, 10_000);
+
+      if (!opts?.isTest) {
+        if (typeof document !== 'undefined' && document.hidden) {
+          document.title = `✓ Pronto: ${job.title} — FluxoFrame`;
+        }
+        if (prefs.browserNotificationsEnabled) {
+          showBrowserCompletionNotification(job, () => {
+            setActiveJobId(job.id);
+            navigateTo('/');
+          });
+        }
+      }
+    },
+    [navigateTo]
+  );
+
+  useEffect(() => {
+    const restoreTitle = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        document.title = baseDocumentTitleRef.current;
+      }
+    };
+    window.addEventListener('focus', restoreTitle);
+    document.addEventListener('visibilitychange', restoreTitle);
+    return () => {
+      window.removeEventListener('focus', restoreTitle);
+      document.removeEventListener('visibilitychange', restoreTitle);
+    };
   }, []);
 
   const activeBearerToken = guestSession?.token ?? null;
@@ -486,6 +582,10 @@ export default function App() {
         sessionColabStartedIdsRef.current.clear();
         autoDriveCheckRef.current.clear();
         autoDriveInFlightIdsRef.current.clear();
+        knownCompletedJobIdsRef.current.clear();
+        suppressCompletionNotifyIdsRef.current.clear();
+        firestoreBaselineDoneRef.current = false;
+        serverBaselineDoneRef.current = false;
         for (const timer of firestoreSyncTimersRef.current.values()) {
           clearTimeout(timer);
         }
@@ -539,6 +639,14 @@ export default function App() {
           }
         }
         const now = Date.now();
+        if (!firestoreBaselineDoneRef.current) {
+          for (const cj of visibleCloudJobs) {
+            if (cj.status === 'completed' && !sessionColabStartedIdsRef.current.has(cj.id)) {
+              knownCompletedJobIdsRef.current.add(cj.id);
+            }
+          }
+          firestoreBaselineDoneRef.current = true;
+        }
         setJobs((prev) => {
           const merged = visibleCloudJobs.map((cloudJob) => {
             const local = prev.find((p) => p.id === cloudJob.id);
@@ -651,6 +759,14 @@ export default function App() {
       if (jobsRes) {
         if (!jobsRes.ok) throw new Error('Falha ao carregar histórico de vídeos.');
         const list = (await jobsRes.json()) as VideoJob[];
+        if (!serverBaselineDoneRef.current) {
+          for (const sj of list) {
+            if (sj.status === 'completed' && !sessionColabStartedIdsRef.current.has(sj.id)) {
+              knownCompletedJobIdsRef.current.add(sj.id);
+            }
+          }
+          serverBaselineDoneRef.current = true;
+        }
         mergeServerJobsIfLoggedIn(list);
       } else {
         setJobs([]);
@@ -691,6 +807,25 @@ export default function App() {
     () => jobs.some((j) => j.status === 'running' || j.queuedForWorker),
     [jobs]
   );
+
+  // Notify cleanly when any interpolation finishes (SSE, poll, simulation, or Drive recovery)
+  useEffect(() => {
+    if (!googleUser) return;
+    for (const job of jobs) {
+      if (job.status === 'completed') {
+        if (knownCompletedJobIdsRef.current.has(job.id)) continue;
+        knownCompletedJobIdsRef.current.add(job.id);
+        if (suppressCompletionNotifyIdsRef.current.has(job.id)) {
+          suppressCompletionNotifyIdsRef.current.delete(job.id);
+          continue;
+        }
+        notifyJobCompleted(job);
+      } else {
+        knownCompletedJobIdsRef.current.delete(job.id);
+        suppressCompletionNotifyIdsRef.current.delete(job.id);
+      }
+    }
+  }, [jobs, googleUser, notifyJobCompleted]);
 
   useEffect(() => {
     if (!authResolved || googleUser || guestSession) return;
@@ -865,6 +1000,8 @@ export default function App() {
       engine: draftConfig.engine,
       codec: draftConfig.codec,
       crf: draftConfig.crf,
+      trimStartSec: draftConfig.trimStartSec,
+      trimEndSec: draftConfig.trimEndSec,
     });
     const now = new Date().toISOString();
     return {
@@ -880,6 +1017,8 @@ export default function App() {
       width: draftConfig.width,
       height: draftConfig.height,
       durationSec: draftConfig.durationSec,
+      trimStartSec: draftConfig.trimStartSec,
+      trimEndSec: draftConfig.trimEndSec,
       sourceFps: draftConfig.sourceFps,
       multiplier: draftConfig.multiplier,
       targetFps: specs.targetFps,
@@ -1053,6 +1192,9 @@ export default function App() {
       codec: OutputCodec;
       multiplier: 2 | 4 | 8;
       seamlessLoop?: boolean;
+      durationSec?: number;
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
       sourceFps?: number;
       sourceFpsKnown?: boolean;
       allowInferBestMultiplier?: boolean;
@@ -1065,6 +1207,18 @@ export default function App() {
       inferredMultiplier?: 2 | 4 | 8;
     } | null> => {
       const wantLoop = Boolean(params.seamlessLoop);
+      const expectedTotalDur =
+        typeof params.durationSec === 'number' && params.durationSec > 0
+          ? params.durationSec
+          : typeof params.trimStartSec === 'number' || typeof params.trimEndSec === 'number'
+            ? 86400
+            : 0;
+      const expectedTrim =
+        expectedTotalDur > 0
+          ? normalizeTrimRange(expectedTotalDur, params.trimStartSec, params.trimEndSec)
+          : null;
+      const expectedTrimTag =
+        expectedTrim && expectedTrim.enabled ? formatTrimTag(expectedTrim).toLowerCase() : null;
       const cleanSource = params.fileName.trim();
       const sourceParsed = extractStemAndFpsFromFileName(cleanSource);
       const sourceStem = sourceParsed.stem.normalize('NFC').toLowerCase();
@@ -1082,6 +1236,11 @@ export default function App() {
           : null;
         const candidateSeamless = Boolean(j.seamlessLoop || jobResultParsed?.seamlessLoop);
         if (candidateSeamless !== wantLoop) return false;
+        const candTrimInfo = normalizeTrimRange(j.durationSec, j.trimStartSec, j.trimEndSec);
+        const candTrimTag =
+          jobResultParsed?.trimTag ??
+          (candTrimInfo.enabled ? formatTrimTag(candTrimInfo).toLowerCase() : null);
+        if ((candTrimTag ?? null) !== (expectedTrimTag ?? null)) return false;
         const candidateStem = (jobSourceParsed.stem || jobResultParsed?.stem || '')
           .normalize('NFC')
           .toLowerCase();
@@ -1194,6 +1353,11 @@ export default function App() {
     const effectiveCodec = options?.codec ?? jobSnapshot?.codec ?? getDefaultCodecForFileName(uploadFileName);
     const effectiveMultiplier = options?.multiplier ?? jobSnapshot?.multiplier ?? 2;
     const effectiveSeamlessLoop = options?.seamlessLoop ?? Boolean(jobSnapshot?.seamlessLoop);
+    const effectiveDurationSec = options?.durationSec ?? jobSnapshot?.durationSec;
+    const effectiveTrimStartSec =
+      options?.trimStartSec === null ? undefined : options?.trimStartSec ?? jobSnapshot?.trimStartSec;
+    const effectiveTrimEndSec =
+      options?.trimEndSec === null ? undefined : options?.trimEndSec ?? jobSnapshot?.trimEndSec;
     const effectiveSourceFps = options?.sourceFps ?? jobSnapshot?.sourceFps;
     const sourceFpsKnown = options?.sourceFpsKnown ?? true;
     const allowInferBestMultiplier = options?.allowInferBestMultiplier ?? false;
@@ -1210,6 +1374,9 @@ export default function App() {
           codec: effectiveCodec,
           multiplier: effectiveMultiplier,
           seamlessLoop: effectiveSeamlessLoop,
+          durationSec: effectiveDurationSec,
+          trimStartSec: effectiveTrimStartSec,
+          trimEndSec: effectiveTrimEndSec,
           sourceFps: effectiveSourceFps,
           sourceFpsKnown,
           allowInferBestMultiplier,
@@ -1228,6 +1395,9 @@ export default function App() {
             codec: effectiveCodec,
             multiplier: effectiveMultiplier,
             seamlessLoop: effectiveSeamlessLoop,
+            durationSec: effectiveDurationSec,
+            trimStartSec: effectiveTrimStartSec,
+            trimEndSec: effectiveTrimEndSec,
             sourceFps: effectiveSourceFps,
             sourceFpsKnown,
             allowInferBestMultiplier,
@@ -1244,6 +1414,7 @@ export default function App() {
 
         if (matchedInterpolated) {
           onProgress(100);
+          suppressCompletionNotifyIdsRef.current.add(jobId);
           const updated = await applyExistingInterpolatedDriveResult({
             jobId,
             interpolatedMatch: matchedInterpolated,
@@ -1465,6 +1636,9 @@ export default function App() {
           codec: created.codec,
           multiplier: created.multiplier,
           seamlessLoop: Boolean(created.seamlessLoop),
+          durationSec: created.durationSec,
+          trimStartSec: created.trimStartSec ?? null,
+          trimEndSec: created.trimEndSec ?? null,
           sourceFps: created.sourceFps,
           sourceFpsKnown: true,
           title: created.title,
@@ -1552,9 +1726,31 @@ export default function App() {
     }
   };
 
-  const handleSaveConfig = async (jobId: string, patch: Partial<CreateJobPayload>) => {
+  const handleSaveConfig = async (
+    jobId: string,
+    patch: Omit<Partial<CreateJobPayload>, 'trimStartSec' | 'trimEndSec'> & {
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
+      clearResult?: boolean;
+    }
+  ) => {
     if (jobId === DRAFT_JOB_ID) {
-      setDraftConfig((prev) => ({ ...prev, ...patch }));
+      setDraftConfig((prev) => ({
+        ...prev,
+        ...patch,
+        trimStartSec:
+          patch.trimStartSec === null
+            ? undefined
+            : patch.trimStartSec !== undefined
+              ? patch.trimStartSec
+              : prev.trimStartSec,
+        trimEndSec:
+          patch.trimEndSec === null
+            ? undefined
+            : patch.trimEndSec !== undefined
+              ? patch.trimEndSec
+              : prev.trimEndSec,
+      }));
       return;
     }
     try {
@@ -1823,6 +2019,10 @@ export default function App() {
       sessionColabStartedIdsRef.current.clear();
       autoDriveCheckRef.current.clear();
       autoDriveInFlightIdsRef.current.clear();
+      knownCompletedJobIdsRef.current.clear();
+      suppressCompletionNotifyIdsRef.current.clear();
+      firestoreBaselineDoneRef.current = false;
+      serverBaselineDoneRef.current = false;
       for (const timer of firestoreSyncTimersRef.current.values()) {
         clearTimeout(timer);
       }
@@ -1951,6 +2151,9 @@ export default function App() {
             codec: jobSnapshot.codec,
             multiplier: jobSnapshot.multiplier,
             seamlessLoop: Boolean(jobSnapshot.seamlessLoop),
+            durationSec: jobSnapshot.durationSec,
+            trimStartSec: jobSnapshot.trimStartSec,
+            trimEndSec: jobSnapshot.trimEndSec,
             sourceFps: jobSnapshot.sourceFps,
             sourceFpsKnown: true,
             allowInferBestMultiplier: false,
@@ -1968,6 +2171,9 @@ export default function App() {
               codec: jobSnapshot.codec,
               multiplier: jobSnapshot.multiplier,
               seamlessLoop: Boolean(jobSnapshot.seamlessLoop),
+              durationSec: jobSnapshot.durationSec,
+              trimStartSec: jobSnapshot.trimStartSec,
+              trimEndSec: jobSnapshot.trimEndSec,
               sourceFps: jobSnapshot.sourceFps,
               sourceFpsKnown: true,
               allowInferBestMultiplier: false,
@@ -1982,6 +2188,7 @@ export default function App() {
           }
 
           if (matchedInterpolated) {
+            suppressCompletionNotifyIdsRef.current.add(jobId);
             const updated = await applyExistingInterpolatedDriveResult({
               jobId,
               interpolatedMatch: matchedInterpolated,
@@ -2164,6 +2371,9 @@ export default function App() {
           codec: targetJob.codec,
           multiplier: targetJob.multiplier,
           seamlessLoop: Boolean(targetJob.seamlessLoop),
+          durationSec: targetJob.durationSec,
+          trimStartSec: targetJob.trimStartSec,
+          trimEndSec: targetJob.trimEndSec,
           sourceFps: targetJob.sourceFps,
           sourceFpsKnown: true,
           allowInferBestMultiplier: false,
@@ -2186,6 +2396,9 @@ export default function App() {
             codec: targetJob.codec,
             multiplier: targetJob.multiplier,
             seamlessLoop: Boolean(targetJob.seamlessLoop),
+            durationSec: targetJob.durationSec,
+            trimStartSec: targetJob.trimStartSec,
+            trimEndSec: targetJob.trimEndSec,
             sourceFps: targetJob.sourceFps,
             sourceFpsKnown: true,
             allowInferBestMultiplier: false,
@@ -2206,12 +2419,18 @@ export default function App() {
           latestSnapshot.hasUploadedResult ||
           latestSnapshot.targetFps !== targetJob.targetFps ||
           latestSnapshot.codec !== targetJob.codec ||
-          latestSnapshot.multiplier !== targetJob.multiplier
+          latestSnapshot.multiplier !== targetJob.multiplier ||
+          Boolean(latestSnapshot.seamlessLoop) !== Boolean(targetJob.seamlessLoop) ||
+          latestSnapshot.trimStartSec !== targetJob.trimStartSec ||
+          latestSnapshot.trimEndSec !== targetJob.trimEndSec
         ) {
           return false;
         }
 
         if (matchedInterpolated) {
+          if (targetJob.status !== 'running' && !sessionColabStartedIdsRef.current.has(targetJob.id)) {
+            suppressCompletionNotifyIdsRef.current.add(targetJob.id);
+          }
           await applyExistingInterpolatedDriveResult({
             jobId: targetJob.id,
             interpolatedMatch: matchedInterpolated,
@@ -2468,6 +2687,7 @@ export default function App() {
       try {
         if (item.kind === 'interpolated') {
           const parsedOut = parseInterpolatedOutputFileName(item.fileName);
+          suppressCompletionNotifyIdsRef.current.add(created.id);
           const updated = await applyExistingInterpolatedDriveResult({
             jobId: created.id,
             interpolatedMatch: {
@@ -2678,7 +2898,7 @@ export default function App() {
       />
 
       <div className="relative flex min-w-0 flex-1 flex-col studio-ambient-bg overflow-hidden">
-        <header className="relative z-10 flex h-16 items-center justify-between gap-8 border-b border-indigo-300/[0.1] bg-[#070A18]/95 px-4 sm:px-8 shrink-0">
+        <header className="relative z-30 flex h-16 items-center justify-between gap-8 border-b border-indigo-300/[0.1] bg-[#070A18]/95 px-4 sm:px-8 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -2749,6 +2969,17 @@ export default function App() {
                 </button>
               </div>
             )}
+
+            <NotificationBellMenu
+              preferences={notifPrefs}
+              onChangePreferences={updateNotificationPrefs}
+              onTestNotification={() =>
+                notifyJobCompleted(
+                  displayedJob,
+                  { isTest: true }
+                )
+              }
+            />
 
             <button
               type="button"
@@ -2929,6 +3160,7 @@ export default function App() {
                               sourceFps: displayedJob.sourceFps,
                               fallbackMultiplier: displayedJob.multiplier,
                             });
+                            suppressCompletionNotifyIdsRef.current.add(displayedJob.id);
                             await applyExistingInterpolatedDriveResult({
                               jobId: displayedJob.id,
                               interpolatedMatch: alt,
@@ -3123,6 +3355,15 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <NotificationToastStack
+        toasts={completionToasts}
+        onOpenJob={(jobId) => {
+          setActiveJobId(jobId);
+          navigateTo('/');
+        }}
+        onDismiss={dismissCompletionToast}
+      />
     </div>
   );
 }

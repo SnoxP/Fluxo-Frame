@@ -70,6 +70,8 @@ export interface VideoJob {
   crf: number;
   audioMode: AudioMode;
   chunkDurationSec: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
   seamlessLoop?: boolean;
   queuedForWorker?: boolean;
   status: JobStatus;
@@ -115,6 +117,8 @@ export interface CreateJobPayload {
   crf: number;
   audioMode: AudioMode;
   chunkDurationSec?: number;
+  trimStartSec?: number;
+  trimEndSec?: number;
   seamlessLoop?: boolean;
 }
 

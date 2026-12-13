@@ -26,6 +26,9 @@ const OPTIONAL_JOB_KEYS = [
   'resultSizeBytes',
   'sourceUrl',
   'resultUrl',
+  'chunkDurationSec',
+  'trimStartSec',
+  'trimEndSec',
   'queuedForWorker',
   'currentPart',
   'totalParts',
@@ -174,6 +177,27 @@ export function sanitizeJobForFirestore(
   if (typeof job.queuedForWorker === 'boolean') {
     docData.queuedForWorker = job.queuedForWorker;
   }
+  const rawTrimStart =
+    typeof job.trimStartSec === 'number' && Number.isFinite(job.trimStartSec)
+      ? Math.max(0, Math.min(86400, Number(job.trimStartSec.toFixed(2))))
+      : undefined;
+  const rawTrimEnd =
+    typeof job.trimEndSec === 'number' && Number.isFinite(job.trimEndSec)
+      ? Math.max(0, Math.min(86400, Number(job.trimEndSec.toFixed(2))))
+      : undefined;
+  if (rawTrimStart !== undefined && rawTrimEnd !== undefined) {
+    if (rawTrimEnd > rawTrimStart + 0.05) {
+      docData.trimStartSec = rawTrimStart;
+      docData.trimEndSec = rawTrimEnd;
+    }
+  } else {
+    if (rawTrimStart !== undefined && rawTrimStart > 0) {
+      docData.trimStartSec = rawTrimStart;
+    }
+    if (rawTrimEnd !== undefined && rawTrimEnd > 0.05) {
+      docData.trimEndSec = rawTrimEnd;
+    }
+  }
   if (typeof job.currentPart === 'number' && Number.isFinite(job.currentPart)) {
     docData.currentPart = Math.max(1, Math.round(job.currentPart));
   }
@@ -299,6 +323,8 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
     crf: typeof raw.crf === 'number' ? raw.crf : 16,
     audioMode: raw.audioMode === 'mute' ? 'mute' : 'copy',
     chunkDurationSec: typeof raw.chunkDurationSec === 'number' ? raw.chunkDurationSec : 0,
+    trimStartSec: typeof raw.trimStartSec === 'number' ? raw.trimStartSec : undefined,
+    trimEndSec: typeof raw.trimEndSec === 'number' ? raw.trimEndSec : undefined,
     seamlessLoop: Boolean(raw.seamlessLoop),
     queuedForWorker: typeof raw.queuedForWorker === 'boolean' ? raw.queuedForWorker : undefined,
     status,

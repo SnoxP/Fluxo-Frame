@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Bell,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -27,6 +28,12 @@ import type {
 } from '../types/interpolation';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { VideoMonitor } from './VideoMonitor';
+import { VideoTrimEditor } from './VideoTrimEditor';
+import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
+import {
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+} from '../utils/notifications';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
@@ -38,6 +45,7 @@ import {
   formatBytes,
   formatDuration,
   formatEta,
+  formatTrimTimestamp,
   getDefaultCodecForFileName,
   getStageLabel,
   inspectVideoFile,
@@ -45,6 +53,7 @@ import {
   isGenericOrAutoVideoTitle,
   isGifFileName,
   normalizePickedVideoFileName,
+  normalizeTrimRange,
 } from '../utils/interpolation';
 
 export interface UploadSourceOptions {
@@ -52,6 +61,9 @@ export interface UploadSourceOptions {
   codec?: OutputCodec;
   multiplier?: 2 | 4 | 8;
   seamlessLoop?: boolean;
+  durationSec?: number;
+  trimStartSec?: number | null;
+  trimEndSec?: number | null;
   sourceFps?: number;
   sourceFpsKnown?: boolean;
   allowInferBestMultiplier?: boolean;
@@ -96,7 +108,14 @@ interface SimplePipelineViewProps {
     onProgress: (pct: number) => void,
     options?: UploadSourceOptions
   ) => Promise<UploadSourceResultInfo | unknown>;
-  onSaveConfig: (jobId: string, patch: Partial<CreateJobPayload>) => Promise<void>;
+  onSaveConfig: (
+    jobId: string,
+    patch: Omit<Partial<CreateJobPayload>, 'trimStartSec' | 'trimEndSec'> & {
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
+      clearResult?: boolean;
+    }
+  ) => Promise<void>;
   onQueueForWorker: (jobId: string) => Promise<void>;
   onCancel: (jobId: string) => Promise<void>;
   onSimulate: (jobId: string) => Promise<void>;
@@ -179,6 +198,12 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
+  const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
+  const [drivePreviewBlobUrl, setDrivePreviewBlobUrl] = useState<string | null>(null);
+  const [drivePreviewLoading, setDrivePreviewLoading] = useState(false);
+  const [browserNotifPerm, setBrowserNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserNotificationPermission()
+  );
 
   useEffect(() => {
     setTitleDraft(job.title);
@@ -187,6 +212,26 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       setDriveReuseNotice(null);
     }
   }, [job.id, job.title]);
+
+  useEffect(() => {
+    setDrivePreviewBlobUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setDrivePreviewLoading(false);
+  }, [job.id, job.sourceDriveFileId]);
+
+  useEffect(() => {
+    return () => {
+      if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
+    };
+  }, [localPreviewUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (drivePreviewBlobUrl) URL.revokeObjectURL(drivePreviewBlobUrl);
+    };
+  }, [drivePreviewBlobUrl]);
 
   useEffect(() => {
     const isSameJob = prevJobIdRef.current === job.id;
@@ -207,12 +252,42 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     }
   }, [showLogs, job.logs.length]);
 
-  const chunkPlan = calculateChunkPlan(job.durationSec, job.chunkDurationSec, job.fileSizeBytes);
+  const trimInfo = normalizeTrimRange(job.durationSec, job.trimStartSec, job.trimEndSec);
+  const effectiveDurationSec = trimInfo.enabled ? trimInfo.effectiveDurationSec : job.durationSec;
+  const chunkPlan = calculateChunkPlan(effectiveDurationSec, job.chunkDurationSec, job.fileSizeBytes);
   const sourceIsGif = isGifFileName(job.fileName);
   const conversionInfo = describeFormatConversion(job.fileName, job.codec);
-  const estimatedInputFrames = Math.max(1, Math.round(job.sourceFps * job.durationSec));
+  const estimatedInputFrames = Math.max(1, Math.round(job.sourceFps * effectiveDurationSec));
 
-  const runSaveConfig = async (patch: Partial<CreateJobPayload>) => {
+  const serverSourcePreviewUrl = job.sourceUrl
+    ? `${job.sourceUrl}?token=${encodeURIComponent(job.token)}&v=${encodeURIComponent(`${job.fileName}:${job.fileSizeBytes || 0}`)}`
+    : null;
+  const effectiveTrimPreviewUrl = localPreviewUrl || serverSourcePreviewUrl || drivePreviewBlobUrl;
+
+  const handleLoadDrivePreview = async () => {
+    if (!googleAccessToken || !job.sourceDriveFileId || drivePreviewLoading) return;
+    setDrivePreviewLoading(true);
+    try {
+      const url = await fetchDriveFileBlobUrl(job.sourceDriveFileId, googleAccessToken);
+      setDrivePreviewBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao carregar prévia do Drive.';
+      onReportError?.(msg, job.id);
+    } finally {
+      setDrivePreviewLoading(false);
+    }
+  };
+
+  const runSaveConfig = async (
+    patch: Omit<Partial<CreateJobPayload>, 'trimStartSec' | 'trimEndSec'> & {
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
+      clearResult?: boolean;
+    }
+  ) => {
     setSavingConfig(true);
     try {
       await onSaveConfig(job.id, patch);
@@ -244,6 +319,11 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     }
 
     const safeFileName = normalizePickedVideoFileName(file.name, file.type);
+    const nextLocalUrl = URL.createObjectURL(file);
+    setLocalPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return nextLocalUrl;
+    });
     uploadingRef.current = true;
     setUploading(true);
     setUploadPct(0);
@@ -297,6 +377,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         codec: matchedCodec,
         multiplier: job.multiplier,
         seamlessLoop: Boolean(job.seamlessLoop),
+        durationSec: info.durationSec,
+        trimStartSec: null,
+        trimEndSec: null,
         sourceFps: effectiveSourceFps,
         sourceFpsKnown: info.sourceFps !== null,
         allowInferBestMultiplier: isDraft,
@@ -338,6 +421,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           width: info.width,
           height: info.height,
           durationSec: info.durationSec,
+          trimStartSec: null,
+          trimEndSec: null,
           codec: matchedCodec,
           ...(info.width >= 3840 || info.height >= 2160 ? { uhdMode: true } : {}),
           ...(info.sourceFps !== null ? { sourceFps: info.sourceFps } : {}),
@@ -383,6 +468,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       engine: job.engine,
       codec: job.codec,
       crf: job.crf,
+      trimStartSec: job.trimStartSec,
+      trimEndSec: job.trimEndSec,
     }).targetFps;
     const nextTitle = shouldSyncAutoTitle
       ? buildVideoTitleWithFps(job.fileName, nextTargetFps)
@@ -668,7 +755,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     'Arraste um vídeo MP4, MOV, WebM ou GIF aqui ou clique para selecionar do computador'
                   ) : (
                     <>
-                      {job.width}×{job.height} · {formatDuration(job.durationSec)}
+                      {job.width}×{job.height} ·{' '}
+                      {trimInfo.enabled
+                        ? `${formatDuration(effectiveDurationSec)} (corte ${formatTrimTimestamp(trimInfo.startSec)}–${formatTrimTimestamp(trimInfo.endSec)})`
+                        : formatDuration(job.durationSec)}
                       {job.fileSizeBytes > 0 ? ` · ${formatBytes(job.fileSizeBytes)}` : ''}
                       {' · '}
                       {job.sourceFps} → {job.targetFps} fps ({estimatedInputFrames.toLocaleString('pt-BR')} →{' '}
@@ -833,7 +923,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 Loop contínuo (interpolar fim → início)
               </span>
               <span className="block text-[11px] leading-snug text-slate-400">
-                Gera quadros extras ligando o último quadro ao primeiro para eliminar o corte seco ao repetir.
+                Ideal para vídeos muito curtos e GIFs: gera quadros extras ligando o último quadro ao primeiro para eliminar o corte seco ao repetir.
               </span>
             </div>
             <button
@@ -858,6 +948,35 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               />
             </button>
           </div>
+
+          {/* Non-destructive Segment Trim Editor */}
+          {!isDraft && job.hasUploadedSource && (
+            <div className="mt-4">
+              <VideoTrimEditor
+                durationSec={job.durationSec}
+                sourceFps={job.sourceFps}
+                targetFps={job.targetFps}
+                multiplier={job.multiplier}
+                trimStartSec={job.trimStartSec}
+                trimEndSec={job.trimEndSec}
+                previewUrl={effectiveTrimPreviewUrl}
+                isGif={sourceIsGif}
+                previewLoading={drivePreviewLoading}
+                canLoadDrivePreview={Boolean(!effectiveTrimPreviewUrl && googleAccessToken && job.sourceDriveFileId)}
+                onLoadDrivePreview={() => void handleLoadDrivePreview()}
+                disabled={job.status === 'running' || Boolean(job.queuedForWorker)}
+                saving={savingConfig}
+                hasExistingResult={job.hasUploadedResult}
+                onApplyTrim={async (startSec, endSec) => {
+                  await runSaveConfig({
+                    trimStartSec: startSec,
+                    trimEndSec: endSec,
+                    ...(job.hasUploadedResult ? { clearResult: true } : {}),
+                  });
+                }}
+              />
+            </div>
+          )}
 
           {/* 2. Output Format & Explicit Conversion Selector */}
           <div className="mt-5 border-t border-indigo-300/[0.08] pt-5">
@@ -1057,7 +1176,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     <option value={0}>Nenhum (sem dividir)</option>
                     <option value={15}>
                       {(() => {
-                        const parts = calculateChunkPlan(job.durationSec, 15).totalParts;
+                        const parts = calculateChunkPlan(effectiveDurationSec, 15).totalParts;
                         return `Partes de 15s (~${parts} ${parts === 1 ? 'parte' : 'partes'})`;
                       })()}
                     </option>
@@ -1138,6 +1257,22 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(job.status === 'running' || job.queuedForWorker) && browserNotifPerm === 'default' && (
+                <button
+                  type="button"
+                  data-testid="enable-browser-notif-btn"
+                  onClick={() => {
+                    void requestBrowserNotificationPermission().then((perm) => {
+                      setBrowserNotifPerm(perm);
+                    });
+                  }}
+                  title="Receber notificação do navegador mesmo em outra aba quando a interpolação terminar"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200 transition-all hover:border-sky-300/70 hover:bg-sky-500/20 hover:text-white whitespace-nowrap"
+                >
+                  <Bell className="h-3.5 w-3.5 text-sky-300" />
+                  Avisar ao concluir
+                </button>
+              )}
               {onRecheckDrive && googleAccessToken && job.hasUploadedSource && !job.hasUploadedResult && !isDraft && (
                 <button
                   type="button"
@@ -1389,6 +1524,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         codec={job.codec}
         crf={job.crf}
         seamlessLoop={Boolean(job.seamlessLoop)}
+        trimStartSec={job.trimStartSec}
+        trimEndSec={job.trimEndSec}
         chunkDurationSec={job.chunkDurationSec}
         status={job.status}
         queuedForWorker={Boolean(job.queuedForWorker)}

@@ -2,13 +2,14 @@ import type { OutputCodec, VideoJob } from '../types/interpolation';
 import type { DriveLibraryFileEntry } from './googleDrive';
 import { parseInterpolatedOutputFileName } from './googleDrive';
 import {
+  buildOutputFileNameWithFps,
   buildVideoTitleWithFps,
   cleanVideoTitleBase,
   getFileExtension,
-  getOutputExtensionForCodec,
   inferVideoMimeType,
   isGenericOrAutoVideoTitle,
   isGifFileName,
+  normalizeTrimRange,
 } from './interpolation';
 
 export type LibraryVideoKind = 'uploaded' | 'interpolated';
@@ -290,9 +291,14 @@ export function buildLibraryCatalog(params: {
       const driveId = job.resultDriveFileId?.trim();
       if (driveId) knownResultDriveIds.add(driveId);
       const df = driveId ? driveById.get(driveId) : undefined;
+      const trimInfo = normalizeTrimRange(job.durationSec, job.trimStartSec, job.trimEndSec);
       const fallbackResultName =
         job.resultFileName ||
-        `${cleanVideoTitleBase(job.fileName) || 'video'}${job.seamlessLoop ? '_loop' : ''}_${job.targetFps}fps.${getOutputExtensionForCodec(job.codec)}`;
+        buildOutputFileNameWithFps(job.fileName, job.targetFps, job.codec, Boolean(job.seamlessLoop), {
+          durationSec: job.durationSec,
+          trimStartSec: job.trimStartSec,
+          trimEndSec: job.trimEndSec,
+        });
       const fileName = df?.name || fallbackResultName;
       const parsedOut = parseInterpolatedOutputFileName(fileName);
       const effectiveFps = parsedOut.fps ?? (job.targetFps > 0 ? job.targetFps : null);
@@ -321,7 +327,11 @@ export function buildLibraryCatalog(params: {
         multiplier: job.multiplier,
         width: job.width > 0 ? job.width : undefined,
         height: job.height > 0 ? job.height : undefined,
-        durationSec: job.durationSec > 0 ? job.durationSec : undefined,
+        durationSec: trimInfo.enabled
+          ? trimInfo.effectiveDurationSec
+          : job.durationSec > 0
+            ? job.durationSec
+            : undefined,
         createdAt: job.completedAt || df?.createdTime || job.createdAt,
         updatedAt: df?.modifiedTime || job.completedAt || job.updatedAt,
         timestampMs: ts,

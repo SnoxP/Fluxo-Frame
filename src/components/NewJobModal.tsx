@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Film, Upload, X } from 'lucide-react';
 import type {
   AudioMode,
@@ -6,6 +6,7 @@ import type {
   InterpolationEngine,
   OutputCodec,
 } from '../types/interpolation';
+import { VideoTrimEditor } from './VideoTrimEditor';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
@@ -16,7 +17,9 @@ import {
   formatDuration,
   getDefaultCodecForFileName,
   inspectVideoFile,
+  isGifFileName,
   normalizePickedVideoFileName,
+  normalizeTrimRange,
 } from '../utils/interpolation';
 
 interface NewJobModalProps {
@@ -47,6 +50,26 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
 
   const [detectedFrames, setDetectedFrames] = useState<number | null>(null);
   const [fpsDetectedReal, setFpsDetectedReal] = useState(false);
+  const [trimStartSec, setTrimStartSec] = useState<number | null>(null);
+  const [trimEndSec, setTrimEndSec] = useState<number | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedFile) {
+      setPreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(selectedFile);
+    setPreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [selectedFile]);
+
+  const normalizedTrim = useMemo(
+    () => normalizeTrimRange(durationSec, trimStartSec, trimEndSec),
+    [durationSec, trimStartSec, trimEndSec]
+  );
 
   if (!open) return null;
 
@@ -59,6 +82,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
     engine,
     codec,
     crf: 16,
+    trimStartSec: normalizedTrim.enabled ? normalizedTrim.startSec : undefined,
+    trimEndSec: normalizedTrim.enabled ? normalizedTrim.endSec : undefined,
   });
 
   const syncAutoTitleForSpecs = (
@@ -103,6 +128,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
     setFileName(normalizedName);
     setFileSizeBytes(file.size);
     setCodec(nextCodec);
+    setTrimStartSec(null);
+    setTrimEndSec(null);
     syncAutoTitleForSpecs(normalizedName, sourceFps, multiplier, durationSec, width, height, nextCodec);
     setError(null);
 
@@ -156,6 +183,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
           crf: 16,
           audioMode,
           seamlessLoop,
+          trimStartSec: normalizedTrim.enabled ? normalizedTrim.startSec : undefined,
+          trimEndSec: normalizedTrim.enabled ? normalizedTrim.endSec : undefined,
           chunkDurationSec: 0,
         },
         selectedFile
@@ -164,6 +193,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
       lastAutoTitleRef.current = '';
       setTitle('');
       setSeamlessLoop(false);
+      setTrimStartSec(null);
+      setTrimEndSec(null);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao criar tarefa.');
@@ -331,7 +362,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
                     Loop contínuo (interpolar fim → início)
                   </span>
                   <span className="block text-[11px] text-slate-400 leading-snug">
-                    Gera quadros extras ligando o último quadro ao primeiro para eliminar o corte ao repetir.
+                    Ideal para vídeos muito curtos e GIFs: gera quadros extras ligando o último quadro ao primeiro para eliminar o corte seco ao repetir.
                   </span>
                 </div>
                 <button
@@ -355,6 +386,26 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
                 </button>
               </div>
             </div>
+
+            {selectedFile && (
+              <div className="sm:col-span-2">
+                <VideoTrimEditor
+                  durationSec={durationSec}
+                  sourceFps={sourceFps}
+                  targetFps={specs.targetFps}
+                  multiplier={multiplier}
+                  trimStartSec={trimStartSec}
+                  trimEndSec={trimEndSec}
+                  previewUrl={previewUrl}
+                  isGif={isGifFileName(fileName)}
+                  liveCommit={true}
+                  onApplyTrim={(start, end) => {
+                    setTrimStartSec(start);
+                    setTrimEndSec(end);
+                  }}
+                />
+              </div>
+            )}
 
             <div className="sm:col-span-2">
               <button

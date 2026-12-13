@@ -15,6 +15,7 @@ import {
   Pause,
   Play,
   Repeat,
+  Scissors,
   ShieldCheck,
 } from 'lucide-react';
 import type {
@@ -39,10 +40,12 @@ import {
   clampPlaybackSpeed,
   evaluateComparePlaybackSync,
   formatPlaybackSpeedLabel,
+  formatTrimTimestamp,
   getQualityAssuranceRecommendation,
   inferVideoMimeType,
   isGifFileName,
   isInterpolationInProgress,
+  normalizeTrimRange,
   resolveCompareEndAction,
 } from '../utils/interpolation';
 
@@ -62,6 +65,8 @@ export interface VideoMonitorProps {
   codec: OutputCodec;
   crf: number;
   seamlessLoop?: boolean;
+  trimStartSec?: number;
+  trimEndSec?: number;
   chunkDurationSec: number;
   status: JobStatus;
   queuedForWorker?: boolean;
@@ -1066,6 +1071,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   codec,
   crf,
   seamlessLoop = false,
+  trimStartSec,
+  trimEndSec,
   chunkDurationSec,
   status,
   queuedForWorker = false,
@@ -1121,9 +1128,21 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     return `${sourceUrl}?${authQuery}&v=${srcVer}`;
   }, [sourceUrl, authQuery, fileName, fileSizeBytes]);
 
+  const trimInfo = useMemo(
+    () => normalizeTrimRange(durationSec, trimStartSec, trimEndSec),
+    [durationSec, trimStartSec, trimEndSec]
+  );
   const resultMimeFallback = useMemo(
-    () => inferVideoMimeType(resultFileName || buildOutputFileNameWithFps(fileName, 60, codec, seamlessLoop)),
-    [resultFileName, fileName, codec, seamlessLoop]
+    () =>
+      inferVideoMimeType(
+        resultFileName ||
+          buildOutputFileNameWithFps(fileName, 60, codec, seamlessLoop, {
+            durationSec,
+            trimStartSec,
+            trimEndSec,
+          })
+      ),
+    [resultFileName, fileName, codec, seamlessLoop, durationSec, trimStartSec, trimEndSec]
   );
   const sourceMimeFallback = useMemo(() => inferVideoMimeType(fileName), [fileName]);
 
@@ -1267,7 +1286,12 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
         (hasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !effectiveHasUploadedResult))
   );
   const driveDownloadName =
-    resultFileName || buildOutputFileNameWithFps(fileName, targetFps, codec, seamlessLoop);
+    resultFileName ||
+    buildOutputFileNameWithFps(fileName, targetFps, codec, seamlessLoop, {
+      durationSec,
+      trimStartSec,
+      trimEndSec,
+    });
   const sourceIsGif = isGifFileName(fileName);
   const resultIsGif = codec === 'gif';
   const hasAvailableSource = Boolean(effectiveSourceUrl || (sourceDriveFileId && googleAccessToken));
@@ -1547,6 +1571,17 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             {seamlessLoop ? 'Ativado (fim → início)' : 'Desativado'}
           </dd>
         </div>
+        {trimInfo.enabled && (
+          <div className="flex items-center justify-between py-2" data-testid="monitor-trim-spec">
+            <dt className="inline-flex items-center gap-2 text-slate-400">
+              <Scissors className="h-3.5 w-3.5 text-sky-400/80" aria-hidden="true" />
+              Trecho cortado
+            </dt>
+            <dd className="font-mono font-medium text-sky-300 tabular-nums">
+              {formatTrimTimestamp(trimInfo.startSec)} → {formatTrimTimestamp(trimInfo.endSec)} ({trimInfo.effectiveDurationSec.toFixed(1)}s)
+            </dd>
+          </div>
+        )}
       </dl>
 
       {/* Quality Assurance Recommendation Indicator */}

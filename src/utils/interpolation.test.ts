@@ -24,6 +24,8 @@ import {
   formatDuration,
   formatEta,
   formatPlaybackSpeedLabel,
+  formatTrimTag,
+  formatTrimTimestamp,
   getCodecLabel,
   getDefaultCodecForFileName,
   getOutputExtensionForCodec,
@@ -36,6 +38,7 @@ import {
   isGifFileName,
   isInterpolationInProgress,
   normalizePickedVideoFileName,
+  normalizeTrimRange,
   normalizeWorkerBaseUrls,
   resolveCompareEndAction,
 } from './interpolation';
@@ -52,6 +55,8 @@ import {
   normalizeCanonicalLibraryStemKey,
   normalizeLibraryStemKey,
 } from './libraryCatalog';
+import { buildAutoDriveReconcileKey } from './driveReconcile';
+import { formatCompletionSummary } from './notifications';
 import {
   formatGoogleAuthErrorMessage,
   isGoogleAuthCancellationError,
@@ -1251,12 +1256,14 @@ test('seamless loop filenames, Drive matching, and library stem normalization is
     fps: 60,
     ext: 'mp4',
     seamlessLoop: true,
+    trimTag: null,
   });
   assert.deepEqual(parseInterpolatedOutputFileName('drone_serra_60fps.mp4'), {
     stem: 'drone_serra',
     fps: 60,
     ext: 'mp4',
     seamlessLoop: false,
+    trimTag: null,
   });
   assert.equal(normalizeLibraryStemKey('drone_serra_loop_60fps.mp4'), 'drone_serra');
   assert.equal(normalizeCanonicalLibraryStemKey('drone_serra_loop_60fps (1).mp4'), 'drone_serra');
@@ -1313,7 +1320,7 @@ test('Colab single & worker snippets support seamlessLoop and pass Python ast.pa
   assert.match(singlePy, /SEAMLESS_LOOP = True/);
   assert.match(singlePy, /create_seamless_loop_bridge_part/);
   assert.match(singlePy, /_loop_tag = "_loop" if SEAMLESS_LOOP else ""/);
-  assert.match(singlePy, /\{_stem\}\{_loop_tag\}_\{_fps_lbl\}fps/);
+  assert.match(singlePy, /\{_stem\}\{_trim_tag\}\{_loop_tag\}_\{_fps_lbl\}fps/);
 
   const workerPy = buildColabWorkerSnippet('https://fluxo.example.com');
   assert.match(workerPy, /create_seamless_loop_bridge_part_w/);
@@ -1339,6 +1346,156 @@ test('Colab single & worker snippets support seamlessLoop and pass Python ast.pa
   );
   assert.equal(pyWorkerCheck.status, 0, pyWorkerCheck.stderr);
 });
+
+test('trim helpers normalize ranges, scale frame specs, format cut filenames, and isolate Drive matches', () => {
+  const full = normalizeTrimRange(12, 0, 12);
+  assert.equal(full.enabled, false);
+  assert.equal(full.effectiveDurationSec, 12);
+
+  const cut = normalizeTrimRange(12, 2.5, 8.0);
+  assert.equal(cut.enabled, true);
+  assert.equal(cut.startSec, 2.5);
+  assert.equal(cut.endSec, 8);
+  assert.equal(cut.effectiveDurationSec, 5.5);
+  assert.equal(formatTrimTimestamp(2.5), '0:02.5');
+  assert.equal(formatTrimTag(cut), '2.5s-8s');
+
+  const specs = calculateTargetSpecs({
+    sourceFps: 30,
+    multiplier: 2,
+    durationSec: 12,
+    width: 1920,
+    height: 1080,
+    engine: 'rife-v4.25',
+    codec: 'h264',
+    crf: 16,
+    trimStartSec: 2.5,
+    trimEndSec: 8,
+  });
+  assert.equal(specs.inputFrames, 165);
+  assert.equal(specs.outputFrames, 330);
+
+  assert.equal(
+    buildOutputFileNameWithFps('drone_serra.mp4', 60, 'h264', false, {
+      durationSec: 12,
+      trimStartSec: 2.5,
+      trimEndSec: 8,
+    }),
+    'drone_serra_cut_2.5s-8s_60fps.mp4'
+  );
+  assert.equal(
+    buildOutputFileNameWithFps('drone_serra_cut_1s-3s_loop_60fps.mp4', 120, 'h264', true, {
+      durationSec: 12,
+      trimStartSec: 2.5,
+      trimEndSec: 8,
+    }),
+    'drone_serra_cut_2.5s-8s_loop_120fps.mp4'
+  );
+
+  assert.deepEqual(parseInterpolatedOutputFileName('drone_serra_cut_2.5s-8s_loop_60fps.mp4'), {
+    stem: 'drone_serra',
+    fps: 60,
+    ext: 'mp4',
+    seamlessLoop: true,
+    trimTag: '2.5s-8s',
+  });
+  assert.equal(normalizeLibraryStemKey('drone_serra_cut_2.5s-8s_loop_60fps.mp4'), 'drone_serra');
+
+  const driveFiles = [
+    { id: 'full_60', name: 'clip_60fps.mp4', size: '3000000' },
+    { id: 'cut_60', name: 'clip_cut_2.5s-8s_60fps.mp4', size: '1400000' },
+    { id: 'cut_loop_60', name: 'clip_cut_2.5s-8s_loop_60fps.mp4', size: '1500000' },
+  ];
+
+  const matchedCut = pickBestInterpolatedDriveMatch({
+    files: driveFiles,
+    sourceFileName: 'clip.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    seamlessLoop: false,
+    durationSec: 12,
+    trimStartSec: 2.5,
+    trimEndSec: 8,
+  });
+  assert.equal(matchedCut.bestMatch?.id, 'cut_60');
+  assert.equal(matchedCut.bestMatch?.trimTag, '2.5s-8s');
+
+  const matchedCutLoop = pickBestInterpolatedDriveMatch({
+    files: driveFiles,
+    sourceFileName: 'clip.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    seamlessLoop: true,
+    durationSec: 12,
+    trimStartSec: 2.5,
+    trimEndSec: 8,
+  });
+  assert.equal(matchedCutLoop.bestMatch?.id, 'cut_loop_60');
+
+  // Requesting a different trim range must never match full_60 or cut_60
+  const missedCut = pickBestInterpolatedDriveMatch({
+    files: driveFiles,
+    sourceFileName: 'clip.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    seamlessLoop: false,
+    durationSec: 12,
+    trimStartSec: 1,
+    trimEndSec: 5,
+  });
+  assert.equal(missedCut.bestMatch, null);
+  assert.equal(missedCut.alternateMatch, null);
+
+  assert.notEqual(
+    buildAutoDriveReconcileKey(sampleJob),
+    buildAutoDriveReconcileKey({ ...sampleJob, trimStartSec: 2.5, trimEndSec: 8 })
+  );
+  assert.match(
+    formatCompletionSummary({ ...sampleJob, trimStartSec: 2.5, trimEndSec: 8 }),
+    /120 fps · H264 · corte 0:02\.5–0:08\.0/
+  );
+});
+
+test('Colab single & worker snippets support trimStartSec/trimEndSec and pass Python ast.parse', () => {
+  const trimmedJob: VideoJob = {
+    ...sampleJob,
+    durationSec: 20,
+    trimStartSec: 2.5,
+    trimEndSec: 8.25,
+    seamlessLoop: true,
+    targetFps: 60,
+    multiplier: 2,
+  };
+  const singlePy = buildColabSnippet(trimmedJob, 'https://fluxo.example.com');
+  assert.match(singlePy, /TRIM_START_SEC = 2\.5/);
+  assert.match(singlePy, /TRIM_END_SEC = 8\.25/);
+  assert.match(singlePy, /if is_trimmed:/);
+  assert.match(singlePy, /fast_copy_ok =/);
+  assert.match(singlePy, /and not is_trimmed/);
+
+  const workerPy = buildColabWorkerSnippet('https://fluxo.example.com');
+  assert.match(workerPy, /job\.get\("trimStartSec"\)/);
+  assert.match(workerPy, /job\.get\("trimEndSec"\)/);
+  assert.match(workerPy, /_trim_tag = f"_cut_/);
+
+  const pyCheck = spawnSync(
+    'python3',
+    ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'],
+    { input: singlePy, encoding: 'utf8' }
+  );
+  assert.equal(pyCheck.status, 0, pyCheck.stderr);
+
+  const pyWorkerCheck = spawnSync(
+    'python3',
+    ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'],
+    { input: workerPy, encoding: 'utf8' }
+  );
+  assert.equal(pyWorkerCheck.status, 0, pyWorkerCheck.stderr);
+});
+
 
 
 

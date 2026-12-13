@@ -67,6 +67,9 @@ export function buildAutoDriveReconcileKey(job: VideoJob): string {
     String(job.targetFps),
     job.codec,
     String(job.multiplier),
+    String(Boolean(job.seamlessLoop)),
+    String(job.trimStartSec ?? ''),
+    String(job.trimEndSec ?? ''),
   ].join('|');
 }
 

@@ -1,9 +1,11 @@
 import type { OutputCodec } from '../types/interpolation';
 import {
   buildOutputFileNameWithFps,
+  formatTrimTag,
   getFileExtension,
   getOutputExtensionForCodec,
   inferVideoMimeType,
+  normalizeTrimRange,
 } from './interpolation';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -33,6 +35,7 @@ export interface DriveInterpolatedFileMatch extends DriveExistingFileMatch {
   parsedFps: number;
   ext: string;
   seamlessLoop?: boolean;
+  trimTag?: string | null;
 }
 
 export interface DriveRawFileEntry {
@@ -110,21 +113,34 @@ export function parseInterpolatedOutputFileName(fileName: string): {
   fps: number | null;
   ext: string;
   seamlessLoop: boolean;
+  trimTag: string | null;
 } {
   const parsed = extractStemAndFpsFromFileName(fileName);
   if (parsed.fps === null || parsed.fps <= 0) {
-    return { ...parsed, seamlessLoop: false };
+    return { ...parsed, seamlessLoop: false, trimTag: null };
   }
-  const loopMatch = parsed.stem.match(/^(.*?)(?:[_\-\s]+loop)$/i);
+  let workingStem = parsed.stem;
+  let seamlessLoop = false;
+  const loopMatch = workingStem.match(/^(.*?)(?:[_\-\s]+loop)$/i);
   if (loopMatch && loopMatch[1].trim()) {
-    return {
-      stem: loopMatch[1].trim(),
-      fps: parsed.fps,
-      ext: parsed.ext,
-      seamlessLoop: true,
-    };
+    workingStem = loopMatch[1].trim();
+    seamlessLoop = true;
   }
-  return { ...parsed, seamlessLoop: false };
+
+  let trimTag: string | null = null;
+  const trimMatch = workingStem.match(/^(.*?)(?:[_\-\s]+cut_(\d+(?:\.\d+)?s-\d+(?:\.\d+)?s))$/i);
+  if (trimMatch && trimMatch[1].trim()) {
+    workingStem = trimMatch[1].trim();
+    trimTag = trimMatch[2].toLowerCase();
+  }
+
+  return {
+    stem: workingStem,
+    fps: parsed.fps,
+    ext: parsed.ext,
+    seamlessLoop,
+    trimTag,
+  };
 }
 
 function toDriveMatch(f: DriveRawFileEntry): DriveExistingFileMatch {
@@ -170,6 +186,9 @@ export function pickBestInterpolatedDriveMatch(params: {
   codec: OutputCodec;
   multiplier: 2 | 4 | 8;
   seamlessLoop?: boolean;
+  durationSec?: number;
+  trimStartSec?: number | null;
+  trimEndSec?: number | null;
   sourceFps?: number;
   sourceFpsKnown?: boolean;
   allowInferBestMultiplier?: boolean;
@@ -185,6 +204,9 @@ export function pickBestInterpolatedDriveMatch(params: {
     codec,
     multiplier,
     seamlessLoop = false,
+    durationSec,
+    trimStartSec,
+    trimEndSec,
     sourceFps,
     sourceFpsKnown = true,
     allowInferBestMultiplier = false,
@@ -199,8 +221,33 @@ export function pickBestInterpolatedDriveMatch(params: {
     return { bestMatch: null, alternateMatch: null };
   }
 
+  const effectiveTotalDuration =
+    typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : typeof trimStartSec === 'number' || typeof trimEndSec === 'number'
+        ? 86400
+        : 0;
+  const expectedTrimInfo =
+    effectiveTotalDuration > 0
+      ? normalizeTrimRange(effectiveTotalDuration, trimStartSec, trimEndSec)
+      : null;
+  const expectedTrimTag =
+    expectedTrimInfo && expectedTrimInfo.enabled ? formatTrimTag(expectedTrimInfo).toLowerCase() : null;
+
   const expectedExt = getOutputExtensionForCodec(codec);
-  const expectedFileNameLower = buildOutputFileNameWithFps(cleanSourceName, targetFps, codec, wantLoop)
+  const expectedFileNameLower = buildOutputFileNameWithFps(
+    cleanSourceName,
+    targetFps,
+    codec,
+    wantLoop,
+    expectedTrimTag
+      ? {
+          durationSec: effectiveTotalDuration,
+          trimStartSec,
+          trimEndSec,
+        }
+      : undefined
+  )
     .normalize('NFC')
     .toLowerCase();
   const fpsTolerance = Math.max(1.5, targetFps * 0.04);
@@ -220,14 +267,14 @@ export function pickBestInterpolatedDriveMatch(params: {
       continue;
     }
     const loopParsed = parseInterpolatedOutputFileName(base.name);
-    const matchesDirectStem = rawParsed.stem.normalize('NFC').toLowerCase() === normalizedSourceStem;
-    const matchesLoopStem =
-      loopParsed.seamlessLoop && loopParsed.stem.normalize('NFC').toLowerCase() === normalizedSourceStem;
-    if (wantLoop) {
-      if (!matchesLoopStem) {
-        continue;
-      }
-    } else if (!matchesDirectStem) {
+    const matchesStem = loopParsed.stem.normalize('NFC').toLowerCase() === normalizedSourceStem;
+    if (!matchesStem) {
+      continue;
+    }
+    if (Boolean(loopParsed.seamlessLoop) !== wantLoop) {
+      continue;
+    }
+    if ((loopParsed.trimTag ?? null) !== (expectedTrimTag ?? null)) {
       continue;
     }
     candidates.push({
@@ -235,6 +282,7 @@ export function pickBestInterpolatedDriveMatch(params: {
       parsedFps: rawParsed.fps,
       ext: rawParsed.ext,
       seamlessLoop: loopParsed.seamlessLoop,
+      trimTag: loopParsed.trimTag,
     });
   }
 
@@ -551,6 +599,9 @@ export async function findExistingDriveAssetsForVideo(
     codec: OutputCodec;
     multiplier: 2 | 4 | 8;
     seamlessLoop?: boolean;
+    durationSec?: number;
+    trimStartSec?: number | null;
+    trimEndSec?: number | null;
     sourceFps?: number;
     sourceFpsKnown?: boolean;
     allowInferBestMultiplier?: boolean;
@@ -575,6 +626,9 @@ export async function findExistingDriveAssetsForVideo(
       codec: params.codec,
       multiplier: params.multiplier,
       seamlessLoop: params.seamlessLoop,
+      durationSec: params.durationSec,
+      trimStartSec: params.trimStartSec,
+      trimEndSec: params.trimEndSec,
       sourceFps: params.sourceFps,
       sourceFpsKnown: params.sourceFpsKnown,
       allowInferBestMultiplier: params.allowInferBestMultiplier,

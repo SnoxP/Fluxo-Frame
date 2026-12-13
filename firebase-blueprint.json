@@ -146,6 +146,12 @@
         "chunkDurationSec": {
           "type": "number"
         },
+        "trimStartSec": {
+          "type": "number"
+        },
+        "trimEndSec": {
+          "type": "number"
+        },
         "seamlessLoop": {
           "type": "boolean"
         },

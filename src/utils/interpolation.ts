@@ -15,6 +15,93 @@ export interface TargetSpecs {
   estimatedOutputBytes: number;
 }
 
+export interface TrimRangeInfo {
+  enabled: boolean;
+  startSec: number;
+  endSec: number;
+  effectiveDurationSec: number;
+  totalDurationSec: number;
+}
+
+export function normalizeTrimRange(
+  durationSec: number,
+  trimStartSec?: number | null,
+  trimEndSec?: number | null
+): TrimRangeInfo {
+  const total =
+    typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      ? Math.round(durationSec * 100) / 100
+      : 0;
+
+  if (total <= 0.15) {
+    return {
+      enabled: false,
+      startSec: 0,
+      endSec: total,
+      effectiveDurationSec: Math.max(0.5, total),
+      totalDurationSec: total,
+    };
+  }
+
+  const rawStart =
+    typeof trimStartSec === 'number' && Number.isFinite(trimStartSec)
+      ? Math.round(trimStartSec * 100) / 100
+      : 0;
+  const rawEnd =
+    typeof trimEndSec === 'number' && Number.isFinite(trimEndSec)
+      ? Math.round(trimEndSec * 100) / 100
+      : total;
+
+  const startSec = Math.max(0, Math.min(Math.round((total - 0.1) * 100) / 100, rawStart));
+  const endSec = Math.max(
+    Math.round((startSec + 0.1) * 100) / 100,
+    Math.min(total, rawEnd)
+  );
+  const enabled = startSec > 0.02 || endSec < total - 0.05;
+
+  if (!enabled) {
+    return {
+      enabled: false,
+      startSec: 0,
+      endSec: total,
+      effectiveDurationSec: total,
+      totalDurationSec: total,
+    };
+  }
+
+  return {
+    enabled: true,
+    startSec,
+    endSec,
+    effectiveDurationSec: Math.max(0.1, Math.round((endSec - startSec) * 100) / 100),
+    totalDurationSec: total,
+  };
+}
+
+export function formatTrimTimestamp(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00.0';
+  const totalTenths = Math.round(seconds * 10);
+  const tenths = totalTenths % 10;
+  const wholeSec = Math.floor(totalTenths / 10);
+  const hrs = Math.floor(wholeSec / 3600);
+  const mins = Math.floor((wholeSec % 3600) / 60);
+  const secs = wholeSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}.${tenths}`;
+  }
+  return `${mins}:${secs.toString().padStart(2, '0')}.${tenths}`;
+}
+
+function formatTrimTagNumber(sec: number): string {
+  const rounded = Math.round(sec * 100) / 100;
+  return Number.isInteger(rounded) ? String(rounded) : String(Number(rounded.toFixed(2)));
+}
+
+export function formatTrimTag(trim: Pick<TrimRangeInfo, 'enabled' | 'startSec' | 'endSec'>): string {
+  if (!trim.enabled) return '';
+  return `${formatTrimTagNumber(trim.startSec)}s-${formatTrimTagNumber(trim.endSec)}s`;
+}
+
 export function calculateTargetSpecs(params: {
   sourceFps: number;
   multiplier: 2 | 4 | 8;
@@ -24,9 +111,14 @@ export function calculateTargetSpecs(params: {
   engine: InterpolationEngine;
   codec: OutputCodec;
   crf: number;
+  trimStartSec?: number | null;
+  trimEndSec?: number | null;
 }): TargetSpecs {
   const safeFps = Math.max(1, params.sourceFps);
-  const safeDuration = Math.max(0.5, params.durationSec);
+  const trim = normalizeTrimRange(params.durationSec, params.trimStartSec, params.trimEndSec);
+  const safeDuration = trim.enabled
+    ? Math.max(0.1, trim.effectiveDurationSec)
+    : Math.max(0.5, params.durationSec);
   const targetFps = Math.round(safeFps * params.multiplier * 100) / 100;
   const inputFrames = Math.max(1, Math.round(safeFps * safeDuration));
   const outputFrames = Math.max(1, Math.round(targetFps * safeDuration));
@@ -291,15 +383,27 @@ export function buildOutputFileNameWithFps(
   fileName: string,
   targetFps: number,
   codec: OutputCodec,
-  seamlessLoop = false
+  seamlessLoop = false,
+  trim?: { durationSec?: number; trimStartSec?: number | null; trimEndSec?: number | null }
 ): string {
   const rawBase = fileName.replace(/\.[^.]+$/, '').replace(/["\r\n]/g, '').trim() || 'video';
   const stripped = rawBase.replace(/[_-\s]+\d+(?:[.,]\d+)?\s*fps$/i, '').trim();
   const baseNoFps = stripped || rawBase;
-  const safeBase = baseNoFps.replace(/[_\-\s]+loop$/i, '').trim() || baseNoFps;
+  const baseNoLoop = baseNoFps.replace(/[_\-\s]+loop$/i, '').trim() || baseNoFps;
+  const safeBase =
+    baseNoLoop.replace(/[_\-\s]+cut_\d+(?:\.\d+)?s-\d+(?:\.\d+)?s$/i, '').trim() || baseNoLoop;
   const ext = codec === 'gif' ? 'gif' : codec === 'mov' || codec === 'prores' ? 'mov' : 'mp4';
+  const trimInfo =
+    trim && typeof trim.durationSec === 'number' && trim.durationSec > 0
+      ? normalizeTrimRange(trim.durationSec, trim.trimStartSec, trim.trimEndSec)
+      : trim &&
+          (typeof trim.trimStartSec === 'number' || typeof trim.trimEndSec === 'number')
+        ? normalizeTrimRange(86400, trim.trimStartSec, trim.trimEndSec)
+        : null;
+  const trimTag = trimInfo && trimInfo.enabled ? formatTrimTag(trimInfo) : '';
+  const trimSuffix = trimTag ? `_cut_${trimTag}` : '';
   const loopSuffix = seamlessLoop ? '_loop' : '';
-  return `${safeBase}${loopSuffix}_${formatFpsLabelValue(targetFps)}fps.${ext}`;
+  return `${safeBase}${trimSuffix}${loopSuffix}_${formatFpsLabelValue(targetFps)}fps.${ext}`;
 }
 
 export function isGenericPlaceholderTitle(title: string): boolean {
@@ -1117,6 +1221,8 @@ SCENE_DETECTION = ${job.sceneDetection ? 'True' : 'False'}
 SCENE_THRESHOLD = ${Number.isFinite(job.sceneThreshold) ? job.sceneThreshold : 0.3}
 AUDIO_COPY = ${job.audioMode === 'copy' ? 'True' : 'False'}
 SEAMLESS_LOOP = ${job.seamlessLoop ? 'True' : 'False'}
+TRIM_START_SEC = ${typeof job.trimStartSec === 'number' && Number.isFinite(job.trimStartSec) ? Number(job.trimStartSec.toFixed(2)) : 'None'}
+TRIM_END_SEC = ${typeof job.trimEndSec === 'number' && Number.isFinite(job.trimEndSec) ? Number(job.trimEndSec.toFixed(2)) : 'None'}
 ORIG_EXT = os.path.splitext(ORIG_FILENAME)[1].lower()
 if not ORIG_EXT.startswith(".") or len(ORIG_EXT) > 8:
     ORIG_EXT = ".mp4"
@@ -1813,9 +1919,14 @@ def run_ffmpeg_with_progress(cmd, label, total_dur_sec=0.0, progress_cb=None):
         detail = " | ".join(tail_lines[-4:])[:280] if tail_lines else f"exit code {proc.returncode}"
         raise RuntimeError(f"FFmpeg falhou em {label}: {detail}")
 
-def build_audio_args(raw_in, a_codec, out_ext, use_audio, codec="h264"):
+def build_audio_args(raw_in, a_codec, out_ext, use_audio, codec="h264", trim_start=0.0, trim_dur=0.0, is_trimmed=False):
     if out_ext == "gif" or not use_audio or not a_codec:
         return ["-an"]
+    if is_trimmed:
+        ss_args = ["-ss", f"{max(0.0, float(trim_start)):.3f}"] if trim_start and float(trim_start) > 0 else []
+        t_args = ["-t", f"{max(0.1, float(trim_dur)):.3f}"] if trim_dur and float(trim_dur) > 0 else []
+        a_enc = ["-c:a", "pcm_s16le", "-ac", "2"] if (out_ext == "mov" and codec == "prores") else ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+        return ss_args + ["-i", raw_in] + t_args + ["-map", "0:v:0", "-map", "1:a:0"] + a_enc + ["-shortest"]
     if out_ext == "mp4" or codec != "prores":
         if a_codec in ("aac", "mp3", "ac3", "eac3") or (out_ext == "mov" and a_codec in ("pcm_s16le", "pcm_s24le")):
             return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
@@ -2282,7 +2393,17 @@ try:
     target_fps_str = f"{target_fps_calc:.6f}".rstrip("0").rstrip(".")
     scene_cut_ssim = round(max(0.05, min(0.18, 0.24 - float(SCENE_THRESHOLD) * 0.35)), 3) if SCENE_DETECTION else 0.0
     is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
-    norm_dur = meta["duration"] if meta["duration"] > 0 else float(${job.durationSec})
+    raw_dur = meta["duration"] if meta["duration"] > 0 else float(${job.durationSec})
+    eff_start = max(0.0, float(TRIM_START_SEC)) if TRIM_START_SEC is not None else 0.0
+    if raw_dur > 0.2:
+        eff_start = min(eff_start, max(0.0, raw_dur - 0.1))
+    eff_end = float(TRIM_END_SEC) if TRIM_END_SEC is not None else raw_dur
+    if raw_dur > 0 and eff_end > 0:
+        eff_end = min(raw_dur, eff_end)
+    if (TRIM_START_SEC is not None or TRIM_END_SEC is not None) and eff_end <= eff_start + 0.05:
+        eff_end = raw_dur if raw_dur > eff_start + 0.05 else eff_start + 0.5
+    is_trimmed = (eff_start > 0.02) or (raw_dur > 0 and eff_end > 0 and eff_end < raw_dur - 0.05)
+    norm_dur = max(0.1, round(eff_end - eff_start, 3)) if is_trimmed else raw_dur
     est_norm_frames = max(1, int(round(norm_dur * base_fps)))
     est_out_frames = max(1, est_norm_frames * (2 ** EXP_FACTOR))
 
@@ -2314,6 +2435,7 @@ try:
         and meta["width"] % 2 == 0 and meta["height"] % 2 == 0
         and is_cfr
         and not meta["has_rotation"]
+        and not is_trimmed
     )
 
     if fast_copy_ok:
@@ -2331,11 +2453,14 @@ try:
                 "-c:v", "copy", "-an", "-avoid_negative_ts", "make_zero", "parts_in/part_0000.mp4"
             ], "preparar MP4")
     else:
-        report("extracting_frames", 22, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando {ORIG_EXT.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
+        trim_msg = f" · trecho cortado {eff_start:.2f}s → {eff_end:.2f}s ({norm_dur:.2f}s)" if is_trimmed else ""
+        report("extracting_frames", 22, 0, est_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Normalizando {ORIG_EXT.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps{trim_msg}) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
         gop = max(2, int(round(base_fps * 2)))
         norm_tail = ["-f", "segment", "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if effective_chunk_sec > 0 else ["parts_in/part_0000.mp4"]
+        ss_prefix = ["-ss", f"{eff_start:.3f}"] if (is_trimmed and eff_start > 0) else []
+        t_suffix = ["-t", f"{norm_dur:.3f}"] if is_trimmed else []
         norm_base = [
-            "ffmpeg", "-y", "-i", RAW_INPUT, "-map", "0:v:0", "-an",
+            "ffmpeg", "-y", *ss_prefix, "-i", RAW_INPUT, *t_suffix, "-map", "0:v:0", "-an",
             "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
             "-vsync", "cfr", "-r", fps_str,
         ]
@@ -2622,7 +2747,7 @@ try:
     if can_stream_copy:
         enc_candidates = [("Direct Stream Copy", ["-c:v", "copy"])] + enc_candidates
 
-    audio_args = build_audio_args(RAW_INPUT, meta["audio_codec"], OUTPUT_EXT, AUDIO_COPY, OUTPUT_CODEC)
+    audio_args = build_audio_args(RAW_INPUT, meta["audio_codec"], OUTPUT_EXT, AUDIO_COPY, OUTPUT_CODEC, eff_start, norm_dur, is_trimmed)
     faststart_args = ["-movflags", "+faststart"] if OUTPUT_EXT in ("mp4", "mov") else []
     def _on_enc_progress(frac, f_cur, f_fps):
         pct_now = 86.0 + frac * 5.0
@@ -2664,12 +2789,14 @@ try:
     drive_res_bytes = None
     if SOURCE_DRIVE_FILE_ID:
         _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(ORIG_FILENAME)[0], flags=re.IGNORECASE).strip() or os.path.splitext(ORIG_FILENAME)[0]
-        if SEAMLESS_LOOP:
-            _stem = re.sub(r"[_\\-\\s]+loop$", "", _stem, flags=re.IGNORECASE).strip() or _stem
+        _stem = re.sub(r"[_\\-\\s]+loop$", "", _stem, flags=re.IGNORECASE).strip() or _stem
+        _stem = re.sub(r"[_\\-\\s]+cut_\\d+(?:\\.\\d+)?s-\\d+(?:\\.\\d+)?s$", "", _stem, flags=re.IGNORECASE).strip() or _stem
         _fps_val = round(detected_fps * (2 ** EXP_FACTOR), 2)
         _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
+        _fmt_s = lambda v: str(int(round(v, 2))) if float(round(v, 2)).is_integer() else str(round(v, 2))
+        _trim_tag = f"_cut_{_fmt_s(eff_start)}s-{_fmt_s(eff_end)}s" if is_trimmed else ""
         _loop_tag = "_loop" if SEAMLESS_LOOP else ""
-        drive_out_name = f"{_stem}{_loop_tag}_{_fps_lbl}fps.{OUTPUT_EXT}"
+        drive_out_name = f"{_stem}{_trim_tag}{_loop_tag}_{_fps_lbl}fps.{OUTPUT_EXT}"
         report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Salvando vídeo interpolado direto no seu Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
         def _on_drive_up(frac):
             report("uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)
@@ -3393,9 +3520,14 @@ def run_ffmpeg_with_progress(cmd, label, total_dur_sec=0.0, progress_cb=None):
         detail = " | ".join(tail_lines[-4:])[:280] if tail_lines else f"exit code {proc.returncode}"
         raise RuntimeError(f"FFmpeg falhou em {label}: {detail}")
 
-def build_audio_args(raw_in, a_codec, out_ext, use_audio, codec="h264"):
+def build_audio_args(raw_in, a_codec, out_ext, use_audio, codec="h264", trim_start=0.0, trim_dur=0.0, is_trimmed=False):
     if out_ext == "gif" or not use_audio or not a_codec:
         return ["-an"]
+    if is_trimmed:
+        ss_args = ["-ss", f"{max(0.0, float(trim_start)):.3f}"] if trim_start and float(trim_start) > 0 else []
+        t_args = ["-t", f"{max(0.1, float(trim_dur)):.3f}"] if trim_dur and float(trim_dur) > 0 else []
+        a_enc = ["-c:a", "pcm_s16le", "-ac", "2"] if (out_ext == "mov" and codec == "prores") else ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+        return ss_args + ["-i", raw_in] + t_args + ["-map", "0:v:0", "-map", "1:a:0"] + a_enc + ["-shortest"]
     if out_ext == "mp4" or codec != "prores":
         if a_codec in ("aac", "mp3", "ac3", "eac3") or (out_ext == "mov" and a_codec in ("pcm_s16le", "pcm_s24le")):
             return ["-i", raw_in, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
@@ -3881,6 +4013,8 @@ def process_job(job, api_base=API_BASE):
     scene_detection = job.get("sceneDetection", True) is not False
     scene_threshold = float(job.get("sceneThreshold", 0.3) or 0.3)
     seamless_loop = bool(job.get("seamlessLoop", False))
+    trim_start_raw = job.get("trimStartSec")
+    trim_end_raw = job.get("trimEndSec")
     fallback_fps = float(job.get("sourceFps") or 30)
     output_ext = "gif" if codec == "gif" else ("mov" if codec in ("prores", "mov") else "mp4")
     orig_ext = os.path.splitext(orig_name)[1].lower()
@@ -3955,7 +4089,17 @@ def process_job(job, api_base=API_BASE):
         target_fps_str = f"{target_fps_calc:.6f}".rstrip("0").rstrip(".")
         scene_cut_ssim = round(max(0.05, min(0.18, 0.24 - scene_threshold * 0.35)), 3) if scene_detection else 0.0
         is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
-        norm_dur = meta["duration"] if meta["duration"] > 0 else float(job.get("durationSec") or 0)
+        raw_dur = meta["duration"] if meta["duration"] > 0 else float(job.get("durationSec") or 0)
+        eff_start = max(0.0, float(trim_start_raw)) if isinstance(trim_start_raw, (int, float)) else 0.0
+        if raw_dur > 0.2:
+            eff_start = min(eff_start, max(0.0, raw_dur - 0.1))
+        eff_end = float(trim_end_raw) if isinstance(trim_end_raw, (int, float)) else raw_dur
+        if raw_dur > 0 and eff_end > 0:
+            eff_end = min(raw_dur, eff_end)
+        if (trim_start_raw is not None or trim_end_raw is not None) and eff_end <= eff_start + 0.05:
+            eff_end = raw_dur if raw_dur > eff_start + 0.05 else eff_start + 0.5
+        is_trimmed = (eff_start > 0.02) or (raw_dur > 0 and eff_end > 0 and eff_end < raw_dur - 0.05)
+        norm_dur = max(0.1, round(eff_end - eff_start, 3)) if is_trimmed else raw_dur
         est_norm_frames = max(1, int(round(norm_dur * base_fps))) if norm_dur > 0 else max(1, total_out_est // (2 ** exp))
         if norm_dur > 0:
             total_out_est = max(1, est_norm_frames * (2 ** exp))
@@ -3988,6 +4132,7 @@ def process_job(job, api_base=API_BASE):
             and meta["width"] % 2 == 0 and meta["height"] % 2 == 0
             and is_cfr
             and not meta["has_rotation"]
+            and not is_trimmed
         )
 
         if fast_copy_ok:
@@ -4005,11 +4150,14 @@ def process_job(job, api_base=API_BASE):
                     "-c:v", "copy", "-an", "-avoid_negative_ts", "make_zero", "parts_in/part_0000.mp4"
                 ], "preparar MP4")
         else:
-            report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, total_out_est, log=f"[{video_title} · {orig_name}] Normalizando {orig_ext.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
+            trim_msg = f" · trecho cortado {eff_start:.2f}s → {eff_end:.2f}s ({norm_dur:.2f}s)" if is_trimmed else ""
+            report(api_base, job_id, token, video_title, orig_name, "extracting_frames", 22, 0, total_out_est, log=f"[{video_title} · {orig_name}] Normalizando {orig_ext.upper()} ({meta['v_codec'] or '?'}/{meta['pix_fmt'] or '?'}, {meta['width']}x{meta['height']} @ {detected_fps} fps{trim_msg}) para H.264 CFR 8-bit...", source_fps=detected_fps, force_ui=True)
             gop = max(2, int(round(base_fps * 2)))
             norm_tail = ["-f", "segment", "-segment_time", str(effective_chunk_sec), "-reset_timestamps", "1", "parts_in/part_%04d.mp4"] if effective_chunk_sec > 0 else ["parts_in/part_0000.mp4"]
+            ss_prefix = ["-ss", f"{eff_start:.3f}"] if (is_trimmed and eff_start > 0) else []
+            t_suffix = ["-t", f"{norm_dur:.3f}"] if is_trimmed else []
             norm_base = [
-                "ffmpeg", "-y", "-i", raw_input, "-map", "0:v:0", "-an",
+                "ffmpeg", "-y", *ss_prefix, "-i", raw_input, *t_suffix, "-map", "0:v:0", "-an",
                 "-vf", "setsar=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
                 "-vsync", "cfr", "-r", fps_str,
             ]
@@ -4296,7 +4444,7 @@ def process_job(job, api_base=API_BASE):
         if can_stream_copy:
             enc_candidates = [("Direct Stream Copy", ["-c:v", "copy"])] + enc_candidates
 
-        audio_args = build_audio_args(raw_input, meta["audio_codec"], output_ext, audio_copy, codec)
+        audio_args = build_audio_args(raw_input, meta["audio_codec"], output_ext, audio_copy, codec, eff_start, norm_dur, is_trimmed)
         faststart_args = ["-movflags", "+faststart"] if output_ext in ("mp4", "mov") else []
         def _on_enc_progress(frac, f_cur, f_fps):
             pct_now = 86.0 + frac * 5.0
@@ -4335,12 +4483,14 @@ def process_job(job, api_base=API_BASE):
         file_size = os.path.getsize(output_video)
         if source_drive_id:
             _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(orig_name)[0], flags=re.IGNORECASE).strip() or os.path.splitext(orig_name)[0]
-            if seamless_loop:
-                _stem = re.sub(r"[_\\-\\s]+loop$", "", _stem, flags=re.IGNORECASE).strip() or _stem
+            _stem = re.sub(r"[_\\-\\s]+loop$", "", _stem, flags=re.IGNORECASE).strip() or _stem
+            _stem = re.sub(r"[_\\-\\s]+cut_\\d+(?:\\.\\d+)?s-\\d+(?:\\.\\d+)?s$", "", _stem, flags=re.IGNORECASE).strip() or _stem
             _fps_val = round(target_fps_calc, 2)
             _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
+            _fmt_s = lambda v: str(int(round(v, 2))) if float(round(v, 2)).is_integer() else str(round(v, 2))
+            _trim_tag = f"_cut_{_fmt_s(eff_start)}s-{_fmt_s(eff_end)}s" if is_trimmed else ""
             _loop_tag = "_loop" if seamless_loop else ""
-            drive_out_name = f"{_stem}{_loop_tag}_{_fps_lbl}fps.{output_ext}"
+            drive_out_name = f"{_stem}{_trim_tag}{_loop_tag}_{_fps_lbl}fps.{output_ext}"
             report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Salvando vídeo interpolado direto no Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
             def _on_worker_drive_up(frac):
                 report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)

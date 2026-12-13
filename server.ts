@@ -24,6 +24,7 @@ import {
   buildVideoTitleWithFps,
   calculateTargetSpecs,
   isAutoVideoTitleForFile,
+  normalizeTrimRange,
   normalizeWorkerBaseUrls,
 } from './src/utils/interpolation.ts';
 import {
@@ -739,6 +740,8 @@ async function startServer() {
         hasUploadedSource: true,
         hasUploadedResult: false,
         resultUrl: undefined,
+        trimStartSec: undefined,
+        trimEndSec: undefined,
         isDemo: false,
         queuedForWorker: false,
         status: 'waiting_colab',
@@ -819,6 +822,8 @@ async function startServer() {
         hasUploadedSource: true,
         hasUploadedResult: false,
         resultUrl: undefined,
+        trimStartSec: undefined,
+        trimEndSec: undefined,
         isDemo: false,
         queuedForWorker: false,
         status: 'waiting_colab',
@@ -1067,6 +1072,8 @@ async function startServer() {
       hasUploadedResult: false,
       sourceUrl: undefined,
       resultUrl: undefined,
+      trimStartSec: undefined,
+      trimEndSec: undefined,
       isDemo: false,
       queuedForWorker: false,
       status: 'waiting_colab',
@@ -1192,6 +1199,8 @@ async function startServer() {
       multiplier?: number;
       codec?: OutputCodec;
       seamlessLoop?: boolean;
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
       title?: string;
     };
 
@@ -1269,9 +1278,19 @@ async function startServer() {
         ? Math.round(body.detectedTargetFps * 100) / 100
         : job.targetFps;
 
+    const nextTrimInfo = normalizeTrimRange(
+      job.durationSec,
+      body.trimStartSec !== undefined ? body.trimStartSec : job.trimStartSec,
+      body.trimEndSec !== undefined ? body.trimEndSec : job.trimEndSec
+    );
+    const effectiveDur = nextTrimInfo.enabled
+      ? nextTrimInfo.effectiveDurationSec
+      : Math.max(0.5, job.durationSec);
     const nextTotalTargetFrames =
-      nextTargetFps !== job.targetFps
-        ? Math.max(1, Math.round(nextTargetFps * Math.max(0.5, job.durationSec)))
+      nextTargetFps !== job.targetFps ||
+      nextTrimInfo.startSec !== (job.trimStartSec ?? 0) ||
+      nextTrimInfo.endSec !== (job.trimEndSec ?? job.durationSec)
+        ? Math.max(1, Math.round(nextTargetFps * effectiveDur))
         : job.totalTargetFrames;
 
     const displayOutputName = resultFileName || nextFileName;
@@ -1287,6 +1306,8 @@ async function startServer() {
       totalTargetFrames: nextTotalTargetFrames,
       seamlessLoop:
         typeof body.seamlessLoop === 'boolean' ? body.seamlessLoop : Boolean(job.seamlessLoop),
+      trimStartSec: nextTrimInfo.enabled ? nextTrimInfo.startSec : undefined,
+      trimEndSec: nextTrimInfo.enabled ? nextTrimInfo.endSec : undefined,
       storageMode: 'google_drive',
       driveFolderId,
       sourceDriveFileId,
@@ -2680,6 +2701,11 @@ async function startServer() {
         ? raw.codec
         : 'h264';
     const crf = Math.max(0, Math.min(51, Number(raw.crf) || 16));
+    const hydrateTrim = normalizeTrimRange(
+      durationSec,
+      typeof raw.trimStartSec === 'number' ? raw.trimStartSec : undefined,
+      typeof raw.trimEndSec === 'number' ? raw.trimEndSec : undefined
+    );
     const specs = calculateTargetSpecs({
       sourceFps,
       multiplier,
@@ -2689,6 +2715,8 @@ async function startServer() {
       engine,
       codec,
       crf,
+      trimStartSec: hydrateTrim.enabled ? hydrateTrim.startSec : undefined,
+      trimEndSec: hydrateTrim.enabled ? hydrateTrim.endSec : undefined,
     });
 
     const hydrated: VideoJob = {
@@ -2712,6 +2740,8 @@ async function startServer() {
       width,
       height,
       durationSec,
+      trimStartSec: hydrateTrim.enabled ? hydrateTrim.startSec : undefined,
+      trimEndSec: hydrateTrim.enabled ? hydrateTrim.endSec : undefined,
       sourceFps,
       multiplier,
       targetFps: typeof raw.targetFps === 'number' && raw.targetFps > 0 ? raw.targetFps : specs.targetFps,
@@ -2783,6 +2813,11 @@ async function startServer() {
     const engine = body.engine || 'rife-v4.25';
     const codec = body.codec || 'h264';
     const crf = Math.max(0, Math.min(36, Number(body.crf) || 16));
+    const createTrim = normalizeTrimRange(
+      durationSec,
+      typeof body.trimStartSec === 'number' ? body.trimStartSec : undefined,
+      typeof body.trimEndSec === 'number' ? body.trimEndSec : undefined
+    );
 
     const specs = calculateTargetSpecs({
       sourceFps,
@@ -2793,6 +2828,8 @@ async function startServer() {
       engine,
       codec,
       crf,
+      trimStartSec: createTrim.enabled ? createTrim.startSec : undefined,
+      trimEndSec: createTrim.enabled ? createTrim.endSec : undefined,
     });
 
     const now = new Date().toISOString();
@@ -2814,6 +2851,8 @@ async function startServer() {
       width,
       height,
       durationSec,
+      trimStartSec: createTrim.enabled ? createTrim.startSec : undefined,
+      trimEndSec: createTrim.enabled ? createTrim.endSec : undefined,
       sourceFps,
       multiplier,
       targetFps: specs.targetFps,
@@ -2839,7 +2878,7 @@ async function startServer() {
       logs: [
         createLog(
           'info',
-          `[${title} · ${fileName}] Tarefa criada (${width}x${height} · ${sourceFps} fps → ${specs.targetFps} fps, ${multiplier}x${body.seamlessLoop ? ' · loop contínuo' : ''}).`,
+          `[${title} · ${fileName}] Tarefa criada (${width}x${height} · ${sourceFps} fps → ${specs.targetFps} fps, ${multiplier}x${createTrim.enabled ? ` · corte ${createTrim.startSec}s–${createTrim.endSec}s` : ''}${body.seamlessLoop ? ' · loop contínuo' : ''}).`,
           now
         ),
       ],
@@ -2870,6 +2909,8 @@ async function startServer() {
     const patch = req.body as Partial<CreateJobPayload> & {
       clearSource?: boolean;
       clearResult?: boolean;
+      trimStartSec?: number | null;
+      trimEndSec?: number | null;
     };
     const sourceFps = patch.sourceFps ? Math.max(1, Math.min(240, Number(patch.sourceFps))) : existing.sourceFps;
     const multiplier =
@@ -2885,6 +2926,20 @@ async function startServer() {
     const codec = patch.codec || existing.codec;
     const crf = typeof patch.crf === 'number' ? patch.crf : existing.crf;
 
+    const rawTrimStart =
+      patch.trimStartSec === null
+        ? undefined
+        : typeof patch.trimStartSec === 'number'
+          ? patch.trimStartSec
+          : existing.trimStartSec;
+    const rawTrimEnd =
+      patch.trimEndSec === null
+        ? undefined
+        : typeof patch.trimEndSec === 'number'
+          ? patch.trimEndSec
+          : existing.trimEndSec;
+    const patchTrim = normalizeTrimRange(durationSec, rawTrimStart, rawTrimEnd);
+
     const specs = calculateTargetSpecs({
       sourceFps,
       multiplier,
@@ -2894,6 +2949,8 @@ async function startServer() {
       engine,
       codec,
       crf,
+      trimStartSec: patchTrim.enabled ? patchTrim.startSec : undefined,
+      trimEndSec: patchTrim.enabled ? patchTrim.endSec : undefined,
     });
 
     const now = new Date().toISOString();
@@ -2909,6 +2966,8 @@ async function startServer() {
       multiplier,
       targetFps: specs.targetFps,
       durationSec,
+      trimStartSec: patchTrim.enabled ? patchTrim.startSec : undefined,
+      trimEndSec: patchTrim.enabled ? patchTrim.endSec : undefined,
       width,
       height,
       engine,
@@ -3055,7 +3114,12 @@ async function startServer() {
         job.fileName,
         job.targetFps,
         job.codec,
-        Boolean(job.seamlessLoop)
+        Boolean(job.seamlessLoop),
+        {
+          durationSec: job.durationSec,
+          trimStartSec: job.trimStartSec,
+          trimEndSec: job.trimEndSec,
+        }
       );
       res.setHeader(
         'Content-Disposition',
@@ -3234,8 +3298,10 @@ async function startServer() {
     }
 
     const totalFrames = Math.max(120, job.totalTargetFrames);
+    const simTrim = normalizeTrimRange(job.durationSec, job.trimStartSec, job.trimEndSec);
+    const effectiveDur = simTrim.enabled ? simTrim.effectiveDurationSec : job.durationSec;
     const totalParts =
-      job.chunkDurationSec > 0 ? Math.max(1, Math.ceil(job.durationSec / job.chunkDurationSec)) : 1;
+      job.chunkDurationSec > 0 ? Math.max(1, Math.ceil(effectiveDur / job.chunkDurationSec)) : 1;
     const prefix = `[${job.title} · ${job.fileName}]`;
     const steps: Array<{
       stage: PipelineStage;

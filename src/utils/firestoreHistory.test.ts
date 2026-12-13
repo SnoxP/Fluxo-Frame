@@ -139,3 +139,27 @@ test('formatErrorForColabLog extracts readable Firestore JSON errors and clamps 
   assert.equal(longMsg.endsWith('...'), true);
 });
 
+test('sanitizeJobForFirestore and buildFirestoreUpdatePatch persist valid trimStartSec/trimEndSec and clear them when unset', () => {
+  const trimmed: VideoJob = {
+    ...baseJob,
+    trimStartSec: 2.256,
+    trimEndSec: 8.5,
+  };
+  const sanitized = sanitizeJobForFirestore('uid_firebase_1', trimmed, {
+    createdAt: 'TS1',
+    updatedAt: 'TS2',
+  });
+  assert.equal(sanitized.trimStartSec, 2.26);
+  assert.equal(sanitized.trimEndSec, 8.5);
+
+  const restored = fromFirestoreJobDoc(sanitized, trimmed.id);
+  assert.equal(restored.trimStartSec, 2.26);
+  assert.equal(restored.trimEndSec, 8.5);
+
+  const sentinel = { __deleteField: true };
+  const patchCleared = buildFirestoreUpdatePatch('uid_firebase_1', baseJob, 'TS3', sentinel);
+  assert.deepEqual(patchCleared.trimStartSec, sentinel);
+  assert.deepEqual(patchCleared.trimEndSec, sentinel);
+});
+
+
