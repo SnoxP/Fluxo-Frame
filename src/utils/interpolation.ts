@@ -1837,6 +1837,7 @@ def probe_media(path):
         "height": h,
         "r_fps": r_fps,
         "avg_fps": avg_fps,
+        "time_base": str(v_stream.get("time_base") or ""),
         "has_rotation": has_rotation,
         "audio_codec": audio_codec,
         "duration": duration,
@@ -2112,11 +2113,11 @@ def create_seamless_loop_bridge_part(parts_list, fps_str_val, exp_val, target_fp
         if use_nvenc and target_codec != "hevc":
             codecs_to_try.append([
                 "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(target_crf), "-b:v", "0",
-                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
             ])
         codecs_to_try.append([
             "-c:v", "libx264", "-preset", "fast", "-crf", str(target_crf),
-            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
         ])
 
         encoded = False
@@ -2725,7 +2726,7 @@ try:
             cf.write(f"file '{os.path.abspath(ip)}'\\n")
 
     can_stream_copy = False
-    if OUTPUT_CODEC in ("h264", "mov"):
+    if OUTPUT_CODEC in ("h264", "mov") and not SEAMLESS_LOOP:
         try:
             ip_metas = [probe_media(ip) for ip in interp_parts]
             first_m = ip_metas[0]
@@ -2737,6 +2738,7 @@ try:
                     and m["pix_fmt"] == "yuv420p"
                     and m["width"] == first_m["width"]
                     and m["height"] == first_m["height"]
+                    and m["time_base"] == first_m["time_base"]
                     and (m["avg_fps"] or 0.0) >= target_fps_calc * 0.90
                     for m in ip_metas
                 )
@@ -3438,6 +3440,7 @@ def probe_media(path):
         "height": h,
         "r_fps": r_fps,
         "avg_fps": avg_fps,
+        "time_base": str(v_stream.get("time_base") or ""),
         "has_rotation": has_rotation,
         "audio_codec": audio_codec,
         "duration": duration,
@@ -3713,11 +3716,11 @@ def create_seamless_loop_bridge_part_w(parts_list, fps_str_val, exp_val, target_
         if use_nvenc and target_codec != "hevc":
             codecs_to_try.append([
                 "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(target_crf), "-b:v", "0",
-                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
             ])
         codecs_to_try.append([
             "-c:v", "libx264", "-preset", "fast", "-crf", str(target_crf),
-            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
         ])
 
         encoded = False
@@ -4422,7 +4425,7 @@ def process_job(job, api_base=API_BASE):
                 cf.write(f"file '{os.path.abspath(ip)}'\\n")
 
         can_stream_copy = False
-        if codec in ("h264", "mov"):
+        if codec in ("h264", "mov") and not seamless_loop:
             try:
                 ip_metas = [probe_media(ip) for ip in interp_parts]
                 first_m = ip_metas[0]
@@ -4434,6 +4437,7 @@ def process_job(job, api_base=API_BASE):
                         and m["pix_fmt"] == "yuv420p"
                         and m["width"] == first_m["width"]
                         and m["height"] == first_m["height"]
+                        and m["time_base"] == first_m["time_base"]
                         and (m["avg_fps"] or 0.0) >= target_fps_calc * 0.90
                         for m in ip_metas
                     )

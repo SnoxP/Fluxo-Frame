@@ -351,7 +351,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
     let cancelled = false;
     let blobUrlToRevoke: string | null = null;
-    setPreviewLoop(false);
+    setPreviewLoop(Boolean(previewItem.seamlessLoop));
     setPreviewSpeed(1);
     setPreviewError(null);
 
@@ -1017,6 +1017,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                       const rate = clampPlaybackSpeed(previewSpeed);
                       e.currentTarget.defaultPlaybackRate = rate;
                       e.currentTarget.playbackRate = rate;
+                    }}
+                    onEnded={(e) => {
+                      if (!previewLoop) return;
+                      const vid = e.currentTarget;
+                      vid.currentTime = 0;
+                      void vid.play().catch(() => {});
                     }}
                     className="aspect-video w-full bg-black object-contain"
                   />

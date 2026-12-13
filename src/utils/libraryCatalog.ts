@@ -35,6 +35,7 @@ export interface LibraryVideoItem {
   width?: number;
   height?: number;
   durationSec?: number;
+  seamlessLoop?: boolean;
   createdAt: string;
   updatedAt: string;
   timestampMs: number;
@@ -220,6 +221,7 @@ export function buildLibraryCatalog(params: {
       width: primary.width ?? secondary.width,
       height: primary.height ?? secondary.height,
       durationSec: primary.durationSec ?? secondary.durationSec,
+      seamlessLoop: Boolean(primary.seamlessLoop || secondary.seamlessLoop),
       jobId: primary.jobId ?? secondary.jobId,
       jobToken: primary.jobToken ?? secondary.jobToken,
       jobStatus: primary.jobStatus ?? secondary.jobStatus,
@@ -332,6 +334,7 @@ export function buildLibraryCatalog(params: {
           : job.durationSec > 0
             ? job.durationSec
             : undefined,
+        seamlessLoop: Boolean(job.seamlessLoop || parsedOut.seamlessLoop),
         createdAt: job.completedAt || df?.createdTime || job.createdAt,
         updatedAt: df?.modifiedTime || job.completedAt || job.updatedAt,
         timestampMs: ts,
@@ -384,6 +387,7 @@ export function buildLibraryCatalog(params: {
       codecLabel: formatCodecBadgeLabel(undefined, df.name, df.mimeType),
       isGif: isGifFileName(df.name) || df.mimeType === 'image/gif',
       fps: parsed.fps,
+      seamlessLoop: Boolean(parsed.seamlessLoop),
       createdAt: df.createdTime || df.modifiedTime || new Date(ts || Date.now()).toISOString(),
       updatedAt: df.modifiedTime || df.createdTime || new Date(ts || Date.now()).toISOString(),
       timestampMs: ts,

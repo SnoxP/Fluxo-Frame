@@ -113,6 +113,7 @@ interface SingleMediaPlayerProps {
   mediaUrl: string;
   title: string;
   isGif: boolean;
+  seamlessLoop?: boolean;
   fpsLabel?: string;
   fpsTone?: 'source' | 'result';
 }
@@ -160,6 +161,7 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   mediaUrl,
   title,
   isGif,
+  seamlessLoop = false,
   fpsLabel,
   fpsTone = 'result',
 }) => {
@@ -168,13 +170,16 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const capturingRef = useRef(false);
   const rafTimerRef = useRef<number | null>(null);
 
-  const [loopEnabled, setLoopEnabled] = useState(false);
+  const [loopEnabled, setLoopEnabled] = useState(() => Boolean(seamlessLoop));
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
 
   const captureKey = `${jobId}:${mediaUrl}`;
 
   useEffect(() => {
-    setLoopEnabled(false);
+    setLoopEnabled(Boolean(seamlessLoop));
+  }, [jobId, seamlessLoop]);
+
+  useEffect(() => {
     setPlaybackSpeed(1);
   }, [jobId]);
 
@@ -321,8 +326,22 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
             e.currentTarget.defaultPlaybackRate = rate;
             e.currentTarget.playbackRate = rate;
           }}
+          onEnded={(e) => {
+            if (!loopEnabled) return;
+            const vid = e.currentTarget;
+            vid.currentTime = 0;
+            void vid.play().catch(() => {});
+          }}
           onSeeked={() => attemptPausedFrameCapture(false)}
-          onPause={() => attemptPausedFrameCapture(false)}
+          onPause={(e) => {
+            const vid = e.currentTarget;
+            if (loopEnabled && vid.ended) {
+              vid.currentTime = 0;
+              void vid.play().catch(() => {});
+              return;
+            }
+            attemptPausedFrameCapture(false);
+          }}
           className="aspect-video w-full bg-black object-contain"
         />
         {fpsLabel && (
@@ -416,6 +435,7 @@ const CompareVideoLayers = memo<CompareVideoLayersProps>(({
       disablePictureInPicture
       onCanPlay={onCanPlay}
       onLoadedMetadata={onCanPlay}
+      onSeeked={onCanPlay}
       onWaiting={onWaiting}
       onPlaying={onPlaying}
       onEnded={onMasterEnded}
@@ -434,6 +454,7 @@ const CompareVideoLayers = memo<CompareVideoLayersProps>(({
         disablePictureInPicture
         onCanPlay={onCanPlay}
         onLoadedMetadata={onCanPlay}
+        onSeeked={onCanPlay}
         onWaiting={onWaiting}
         onPlaying={onPlaying}
         className="h-full w-full object-contain"
@@ -1427,6 +1448,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               mediaUrl={effectiveResultUrl}
               title={title}
               isGif={resultIsGif}
+              seamlessLoop={seamlessLoop}
               fpsLabel={resultIsGif ? `GIF Interpolado · ${Math.min(50, targetFps)} fps` : undefined}
               fpsTone="result"
             />
@@ -1437,6 +1459,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             mediaUrl={effectiveResultUrl}
             title={title}
             isGif={resultIsGif}
+            seamlessLoop={seamlessLoop}
             fpsLabel={resultIsGif ? `GIF Interpolado · ${Math.min(50, targetFps)} fps` : undefined}
             fpsTone="result"
           />

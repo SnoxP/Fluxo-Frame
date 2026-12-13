@@ -1319,12 +1319,16 @@ test('Colab single & worker snippets support seamlessLoop and pass Python ast.pa
   const singlePy = buildColabSnippet(loopJob, 'https://fluxo.example.com');
   assert.match(singlePy, /SEAMLESS_LOOP = True/);
   assert.match(singlePy, /create_seamless_loop_bridge_part/);
+  assert.match(singlePy, /if OUTPUT_CODEC in \("h264", "mov"\) and not SEAMLESS_LOOP:/);
+  assert.match(singlePy, /m\["time_base"\] == first_m\["time_base"\]/);
   assert.match(singlePy, /_loop_tag = "_loop" if SEAMLESS_LOOP else ""/);
   assert.match(singlePy, /\{_stem\}\{_trim_tag\}\{_loop_tag\}_\{_fps_lbl\}fps/);
 
   const workerPy = buildColabWorkerSnippet('https://fluxo.example.com');
   assert.match(workerPy, /create_seamless_loop_bridge_part_w/);
   assert.match(workerPy, /seamless_loop = bool\(job\.get\("seamlessLoop", False\)\)/);
+  assert.match(workerPy, /if codec in \("h264", "mov"\) and not seamless_loop:/);
+  assert.match(workerPy, /m\["time_base"\] == first_m\["time_base"\]/);
 
   const pyCheck = spawnSync(
     'python3',
