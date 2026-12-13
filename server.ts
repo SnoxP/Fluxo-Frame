@@ -481,6 +481,7 @@ function loadJobs(): VideoJob[] {
             ...j,
             ownerId: String(j.ownerId),
             chunkDurationSec: typeof j.chunkDurationSec === 'number' ? j.chunkDurationSec : 0,
+            seamlessLoop: Boolean(j.seamlessLoop),
           }));
         if (persistentOnly.length !== parsed.length) {
           saveJobs(persistentOnly);
@@ -1190,6 +1191,7 @@ async function startServer() {
       detectedTargetFps?: number;
       multiplier?: number;
       codec?: OutputCodec;
+      seamlessLoop?: boolean;
       title?: string;
     };
 
@@ -1283,6 +1285,8 @@ async function startServer() {
       multiplier: nextMultiplier,
       targetFps: nextTargetFps,
       totalTargetFrames: nextTotalTargetFrames,
+      seamlessLoop:
+        typeof body.seamlessLoop === 'boolean' ? body.seamlessLoop : Boolean(job.seamlessLoop),
       storageMode: 'google_drive',
       driveFolderId,
       sourceDriveFileId,
@@ -2718,6 +2722,7 @@ async function startServer() {
       codec,
       crf,
       audioMode: raw.audioMode === 'mute' ? 'mute' : 'copy',
+      seamlessLoop: Boolean(raw.seamlessLoop),
       chunkDurationSec: typeof raw.chunkDurationSec === 'number' ? Math.max(0, raw.chunkDurationSec) : 0,
       queuedForWorker: false,
       status:
@@ -2819,6 +2824,7 @@ async function startServer() {
       codec,
       crf,
       audioMode: body.audioMode === 'mute' ? 'mute' : 'copy',
+      seamlessLoop: Boolean(body.seamlessLoop),
       chunkDurationSec: typeof body.chunkDurationSec === 'number' ? Math.max(0, body.chunkDurationSec) : 0,
       status: 'waiting_colab',
       stage: 'idle',
@@ -2833,7 +2839,7 @@ async function startServer() {
       logs: [
         createLog(
           'info',
-          `[${title} · ${fileName}] Tarefa criada (${width}x${height} · ${sourceFps} fps → ${specs.targetFps} fps, ${multiplier}x).`,
+          `[${title} · ${fileName}] Tarefa criada (${width}x${height} · ${sourceFps} fps → ${specs.targetFps} fps, ${multiplier}x${body.seamlessLoop ? ' · loop contínuo' : ''}).`,
           now
         ),
       ],
@@ -2914,6 +2920,8 @@ async function startServer() {
       codec,
       crf,
       audioMode: patch.audioMode || existing.audioMode,
+      seamlessLoop:
+        patch.seamlessLoop !== undefined ? Boolean(patch.seamlessLoop) : Boolean(existing.seamlessLoop),
       chunkDurationSec:
         typeof patch.chunkDurationSec === 'number'
           ? Math.max(0, patch.chunkDurationSec)
@@ -3043,7 +3051,12 @@ async function startServer() {
     }
     res.setHeader('Cache-Control', 'private, max-age=3600');
     if (req.query.download === '1') {
-      const outName = buildOutputFileNameWithFps(job.fileName, job.targetFps, job.codec);
+      const outName = buildOutputFileNameWithFps(
+        job.fileName,
+        job.targetFps,
+        job.codec,
+        Boolean(job.seamlessLoop)
+      );
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="${outName}"`

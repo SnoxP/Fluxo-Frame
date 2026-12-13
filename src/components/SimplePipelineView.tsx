@@ -51,6 +51,7 @@ export interface UploadSourceOptions {
   targetFps?: number;
   codec?: OutputCodec;
   multiplier?: 2 | 4 | 8;
+  seamlessLoop?: boolean;
   sourceFps?: number;
   sourceFpsKnown?: boolean;
   allowInferBestMultiplier?: boolean;
@@ -295,6 +296,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         targetFps: effectiveSpecs.targetFps,
         codec: matchedCodec,
         multiplier: job.multiplier,
+        seamlessLoop: Boolean(job.seamlessLoop),
         sourceFps: effectiveSourceFps,
         sourceFpsKnown: info.sourceFps !== null,
         allowInferBestMultiplier: isDraft,
@@ -320,6 +322,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             codec: matchedCodec,
             crf: job.crf,
             audioMode: job.audioMode,
+            seamlessLoop: Boolean(job.seamlessLoop),
             chunkDurationSec: job.chunkDurationSec,
           },
           file,
@@ -823,6 +826,39 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             )}
           </div>
 
+          {/* Seamless Loop Interpolation Toggle */}
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-indigo-300/[0.12] bg-[#070B1A]/90 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <span className="block text-xs font-medium text-slate-200">
+                Loop contínuo (interpolar fim → início)
+              </span>
+              <span className="block text-[11px] leading-snug text-slate-400">
+                Gera quadros extras ligando o último quadro ao primeiro para eliminar o corte seco ao repetir.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              data-testid="seamless-loop-toggle"
+              aria-checked={Boolean(job.seamlessLoop)}
+              aria-label="Loop contínuo (interpolar fim para início)"
+              disabled={job.status === 'running' || savingConfig}
+              onClick={() => void runSaveConfig({ seamlessLoop: !job.seamlessLoop })}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
+                job.seamlessLoop
+                  ? 'border-sky-400/70 bg-sky-500/80'
+                  : 'border-indigo-300/20 bg-[#0D1326]'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                  job.seamlessLoop ? 'translate-x-5' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+
           {/* 2. Output Format & Explicit Conversion Selector */}
           <div className="mt-5 border-t border-indigo-300/[0.08] pt-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -963,7 +999,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               <span>Ajustes avançados</span>
               <span className="hidden sm:inline font-normal text-slate-400">
                 ({ENGINE_LABELS[job.engine]} · {CODEC_LABELS[job.codec]} ·{' '}
-                {job.chunkDurationSec > 0 ? `partes de ${job.chunkDurationSec}s` : 'sem dividir'})
+                {job.chunkDurationSec > 0 ? `partes de ${job.chunkDurationSec}s` : 'sem dividir'}
+                {job.seamlessLoop ? ' · loop contínuo' : ''})
               </span>
               {showAdvanced ? <ChevronUp className="h-3.5 w-3.5 text-slate-400" /> : <ChevronDown className="h-3.5 w-3.5 text-slate-400" />}
             </button>
@@ -1351,6 +1388,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         engine={job.engine}
         codec={job.codec}
         crf={job.crf}
+        seamlessLoop={Boolean(job.seamlessLoop)}
         chunkDurationSec={job.chunkDurationSec}
         status={job.status}
         queuedForWorker={Boolean(job.queuedForWorker)}

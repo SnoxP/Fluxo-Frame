@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileVideo,
   Film,
+  Gauge,
   Layers,
   Maximize2,
   Minimize2,
@@ -33,8 +34,11 @@ import {
   shouldAttemptPlayerThumbCapture,
 } from '../utils/videoThumbnails';
 import {
+  PLAYBACK_SPEED_OPTIONS,
   buildOutputFileNameWithFps,
+  clampPlaybackSpeed,
   evaluateComparePlaybackSync,
+  formatPlaybackSpeedLabel,
   getQualityAssuranceRecommendation,
   inferVideoMimeType,
   isGifFileName,
@@ -57,6 +61,7 @@ export interface VideoMonitorProps {
   engine: InterpolationEngine;
   codec: OutputCodec;
   crf: number;
+  seamlessLoop?: boolean;
   chunkDurationSec: number;
   status: JobStatus;
   queuedForWorker?: boolean;
@@ -159,12 +164,22 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const rafTimerRef = useRef<number | null>(null);
 
   const [loopEnabled, setLoopEnabled] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
 
   const captureKey = `${jobId}:${mediaUrl}`;
 
   useEffect(() => {
     setLoopEnabled(false);
+    setPlaybackSpeed(1);
   }, [jobId]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || isGif) return;
+    const rate = clampPlaybackSpeed(playbackSpeed);
+    video.defaultPlaybackRate = rate;
+    video.playbackRate = rate;
+  }, [playbackSpeed, captureKey, isGif]);
 
   useEffect(() => {
     capturingRef.current = false;
@@ -290,7 +305,17 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
           playsInline
           preload="auto"
           disablePictureInPicture
-          onLoadedData={() => attemptPausedFrameCapture(true)}
+          onLoadedData={(e) => {
+            const rate = clampPlaybackSpeed(playbackSpeed);
+            e.currentTarget.defaultPlaybackRate = rate;
+            e.currentTarget.playbackRate = rate;
+            attemptPausedFrameCapture(true);
+          }}
+          onPlay={(e) => {
+            const rate = clampPlaybackSpeed(playbackSpeed);
+            e.currentTarget.defaultPlaybackRate = rate;
+            e.currentTarget.playbackRate = rate;
+          }}
           onSeeked={() => attemptPausedFrameCapture(false)}
           onPause={() => attemptPausedFrameCapture(false)}
           className="aspect-video w-full bg-black object-contain"
@@ -301,24 +326,45 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
           </span>
         )}
       </div>
-      <div className="flex items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2">
-        <button
-          type="button"
-          data-testid="single-video-loop-toggle"
-          aria-pressed={loopEnabled}
-          title={loopEnabled ? 'Desativar loop do vídeo' : 'Ativar loop do vídeo'}
-          onClick={() => setLoopEnabled((v) => !v)}
-          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
-            loopEnabled
-              ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
-              : 'border-white/[0.08] bg-[#141B29] text-slate-400 hover:border-white/[0.2] hover:text-white'
-          }`}
-        >
-          <Repeat className={`h-3 w-3 ${loopEnabled ? 'text-sky-300' : 'text-slate-400'}`} />
-          Loop
-        </button>
-        <span className="text-[11px] text-slate-400">
-          {loopEnabled ? 'Repetição contínua ativada' : 'Reprodução única'}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="single-video-loop-toggle"
+            aria-pressed={loopEnabled}
+            title={loopEnabled ? 'Desativar loop do vídeo' : 'Ativar loop do vídeo'}
+            onClick={() => setLoopEnabled((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+              loopEnabled
+                ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
+                : 'border-white/[0.08] bg-[#141B29] text-slate-400 hover:border-white/[0.2] hover:text-white'
+            }`}
+          >
+            <Repeat className={`h-3 w-3 ${loopEnabled ? 'text-sky-300' : 'text-slate-400'}`} />
+            Loop
+          </button>
+
+          <label className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#141B29] px-2 py-1 text-[11px] text-slate-300">
+            <Gauge className="h-3 w-3 text-sky-400 shrink-0" aria-hidden="true" />
+            <span className="sr-only">Velocidade de reprodução</span>
+            <select
+              data-testid="single-video-speed-select"
+              aria-label="Velocidade de reprodução"
+              value={playbackSpeed}
+              onChange={(e) => setPlaybackSpeed(clampPlaybackSpeed(Number(e.target.value)))}
+              className="bg-transparent font-mono text-[11px] font-semibold text-white tabular-nums focus:outline-none cursor-pointer"
+            >
+              {PLAYBACK_SPEED_OPTIONS.map((spd) => (
+                <option key={spd} value={spd} className="bg-[#0D131F] text-white">
+                  {formatPlaybackSpeedLabel(spd)}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <span className="text-[11px] text-slate-400 tabular-nums">
+          {loopEnabled ? 'Repetição contínua' : 'Reprodução única'} · {formatPlaybackSpeedLabel(playbackSpeed)}
         </span>
       </div>
     </div>
@@ -442,11 +488,29 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   const [isBuffering, setIsBuffering] = useState(false);
   const [syncDriftMs, setSyncDriftMs] = useState(0);
   const [loopEnabled, setLoopEnabled] = useState(true);
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const loopEnabledRef = useRef(true);
+  const playbackSpeedRef = useRef(1);
 
   loopEnabledRef.current = loopEnabled;
+  playbackSpeedRef.current = clampPlaybackSpeed(playbackSpeed);
   playingRef.current = playing;
   const isCompareFullscreen = isNativeFullscreen || isOverlayFullscreen;
+
+  const applySpeedToCompareVideos = useCallback((speed: number) => {
+    const rate = clampPlaybackSpeed(speed);
+    playbackSpeedRef.current = rate;
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    if (v1) {
+      v1.defaultPlaybackRate = rate;
+      v1.playbackRate = rate;
+    }
+    if (v2) {
+      v2.defaultPlaybackRate = rate;
+      v2.playbackRate = rate;
+    }
+  }, []);
 
   const clearWaitingTimer = useCallback(() => {
     if (waitingTimerRef.current) {
@@ -524,14 +588,17 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (!v1 || !v2) return;
+    const rate = playbackSpeedRef.current;
 
     if (!shouldPlay) {
       clearWaitingTimer();
       setIsBuffering(false);
       v1.pause();
       v2.pause();
-      v1.playbackRate = 1;
-      v2.playbackRate = 1;
+      v1.defaultPlaybackRate = rate;
+      v2.defaultPlaybackRate = rate;
+      v1.playbackRate = rate;
+      v2.playbackRate = rate;
       if (Number.isFinite(v2.currentTime)) {
         if (Math.abs(v1.currentTime - v2.currentTime) > 0.04) {
           v1.currentTime = v2.currentTime;
@@ -551,8 +618,10 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
 
     clearWaitingTimer();
     setIsBuffering(false);
-    v1.playbackRate = 1;
-    v2.playbackRate = 1;
+    v1.defaultPlaybackRate = rate;
+    v2.defaultPlaybackRate = rate;
+    v1.playbackRate = rate;
+    v2.playbackRate = rate;
     if (Math.abs(v1.currentTime - v2.currentTime) > 0.25 && !v1.seeking && !v2.seeking) {
       lastSyncSeekAtRef.current = performance.now();
       v1.currentTime = v2.currentTime;
@@ -568,10 +637,16 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   }, [clearWaitingTimer]);
 
   useEffect(() => {
+    applySpeedToCompareVideos(playbackSpeed);
+  }, [playbackSpeed, applySpeedToCompareVideos]);
+
+  useEffect(() => {
     setCompareTime(0);
     setSyncDriftMs(0);
     setIsBuffering(false);
     setPlaying(false);
+    setPlaybackSpeed(1);
+    playbackSpeedRef.current = 1;
     playingRef.current = false;
     lastSyncSeekAtRef.current = 0;
     const v1 = origVideoRef.current;
@@ -579,6 +654,8 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     if (v1 && v2) {
       v1.pause();
       v2.pause();
+      v1.defaultPlaybackRate = 1;
+      v2.defaultPlaybackRate = 1;
       v1.playbackRate = 1;
       v2.playbackRate = 1;
       v1.currentTime = 0;
@@ -590,13 +667,16 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (!v1 || !v2) return;
+    const rate = playbackSpeedRef.current;
     clearWaitingTimer();
     setIsBuffering(false);
     lastSyncSeekAtRef.current = performance.now();
     playingRef.current = true;
     setPlaying(true);
-    v1.playbackRate = 1;
-    v2.playbackRate = 1;
+    v1.defaultPlaybackRate = rate;
+    v2.defaultPlaybackRate = rate;
+    v1.playbackRate = rate;
+    v2.playbackRate = rate;
     v1.currentTime = 0;
     v2.currentTime = 0;
     setCompareTime(0);
@@ -630,6 +710,11 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       }
       if (v2.paused || v1.paused) return;
 
+      const baseRate = playbackSpeedRef.current;
+      if (Math.abs(v2.playbackRate - baseRate) > 0.001) {
+        v2.playbackRate = baseRate;
+      }
+
       const nowMs = performance.now();
       const sync = evaluateComparePlaybackSync({
         masterTime: v2.currentTime,
@@ -640,13 +725,14 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
         slaveReadyState: v1.readyState,
         nowMs,
         lastSeekAtMs: lastSyncSeekAtRef.current,
+        basePlaybackRate: baseRate,
       });
 
       if (sync.action === 'seek' && sync.targetTime !== undefined) {
         lastSyncSeekAtRef.current = nowMs;
-        v1.playbackRate = 1;
+        v1.playbackRate = sync.playbackRate;
         v1.currentTime = sync.targetTime;
-      } else if (v1.playbackRate !== sync.playbackRate) {
+      } else if (Math.abs(v1.playbackRate - sync.playbackRate) > 0.001) {
         v1.playbackRate = sync.playbackRate;
       }
 
@@ -751,18 +837,19 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     }
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
+    const rate = playbackSpeedRef.current;
     clearWaitingTimer();
     playingRef.current = false;
     setPlaying(false);
     setIsBuffering(false);
     if (v1) {
       v1.pause();
-      v1.playbackRate = 1;
+      v1.playbackRate = rate;
       v1.currentTime = 0;
     }
     if (v2) {
       v2.pause();
-      v2.playbackRate = 1;
+      v2.playbackRate = rate;
       v2.currentTime = 0;
     }
     setCompareTime(0);
@@ -772,12 +859,16 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   const handleScrub = useCallback((nextTime: number) => {
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
+    const rate = playbackSpeedRef.current;
     lastSyncSeekAtRef.current = performance.now();
     setCompareTime(nextTime);
     setSyncDriftMs(0);
-    if (v2) v2.currentTime = nextTime;
+    if (v2) {
+      v2.playbackRate = rate;
+      v2.currentTime = nextTime;
+    }
     if (v1) {
-      v1.playbackRate = 1;
+      v1.playbackRate = rate;
       v1.currentTime = nextTime;
     }
   }, []);
@@ -858,7 +949,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
 
       {/* Play/Pause, Split & Fullscreen Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2.5 shrink-0">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => {
@@ -894,6 +985,27 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
             <Repeat className={`h-3 w-3 ${loopEnabled ? 'text-sky-300' : 'text-slate-400'}`} />
             Loop
           </button>
+          <label className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#141B29] px-2 py-1 text-[11px] text-slate-300">
+            <Gauge className="h-3 w-3 text-sky-400 shrink-0" aria-hidden="true" />
+            <span className="sr-only">Velocidade da comparação</span>
+            <select
+              data-testid="compare-speed-select"
+              aria-label="Velocidade da comparação"
+              value={playbackSpeed}
+              onChange={(e) => {
+                const nextRate = clampPlaybackSpeed(Number(e.target.value));
+                setPlaybackSpeed(nextRate);
+                applySpeedToCompareVideos(nextRate);
+              }}
+              className="bg-transparent font-mono text-[11px] font-semibold text-white tabular-nums focus:outline-none cursor-pointer"
+            >
+              {PLAYBACK_SPEED_OPTIONS.map((spd) => (
+                <option key={spd} value={spd} className="bg-[#0D131F] text-white">
+                  {formatPlaybackSpeedLabel(spd)}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         <div className="flex items-center gap-2 flex-1 min-w-[140px] max-w-xs">
@@ -953,6 +1065,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   engine,
   codec,
   crf,
+  seamlessLoop = false,
   chunkDurationSec,
   status,
   queuedForWorker = false,
@@ -1009,8 +1122,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   }, [sourceUrl, authQuery, fileName, fileSizeBytes]);
 
   const resultMimeFallback = useMemo(
-    () => inferVideoMimeType(resultFileName || buildOutputFileNameWithFps(fileName, 60, codec)),
-    [resultFileName, fileName, codec]
+    () => inferVideoMimeType(resultFileName || buildOutputFileNameWithFps(fileName, 60, codec, seamlessLoop)),
+    [resultFileName, fileName, codec, seamlessLoop]
   );
   const sourceMimeFallback = useMemo(() => inferVideoMimeType(fileName), [fileName]);
 
@@ -1154,7 +1267,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
         (hasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !effectiveHasUploadedResult))
   );
   const driveDownloadName =
-    resultFileName || buildOutputFileNameWithFps(fileName, targetFps, codec);
+    resultFileName || buildOutputFileNameWithFps(fileName, targetFps, codec, seamlessLoop);
   const sourceIsGif = isGifFileName(fileName);
   const resultIsGif = codec === 'gif';
   const hasAvailableSource = Boolean(effectiveSourceUrl || (sourceDriveFileId && googleAccessToken));
@@ -1423,6 +1536,15 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
           </dt>
           <dd className="font-mono text-slate-200 tabular-nums">
             {chunkDurationSec > 0 ? `Partes de ${chunkDurationSec}s` : 'Sem dividir'}
+          </dd>
+        </div>
+        <div className="flex items-center justify-between py-2">
+          <dt className="inline-flex items-center gap-2 text-slate-400">
+            <Repeat className="h-3.5 w-3.5 text-sky-400/80" aria-hidden="true" />
+            Loop contínuo
+          </dt>
+          <dd className={`font-medium ${seamlessLoop ? 'text-sky-300' : 'text-slate-400'}`}>
+            {seamlessLoop ? 'Ativado (fim → início)' : 'Desativado'}
           </dd>
         </div>
       </dl>

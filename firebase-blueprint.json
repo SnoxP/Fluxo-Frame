@@ -146,6 +146,9 @@
         "chunkDurationSec": {
           "type": "number"
         },
+        "seamlessLoop": {
+          "type": "boolean"
+        },
         "queuedForWorker": {
           "type": "boolean"
         },

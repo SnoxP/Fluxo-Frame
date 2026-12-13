@@ -290,13 +290,16 @@ export function buildVideoTitleWithFps(
 export function buildOutputFileNameWithFps(
   fileName: string,
   targetFps: number,
-  codec: OutputCodec
+  codec: OutputCodec,
+  seamlessLoop = false
 ): string {
   const rawBase = fileName.replace(/\.[^.]+$/, '').replace(/["\r\n]/g, '').trim() || 'video';
   const stripped = rawBase.replace(/[_-\s]+\d+(?:[.,]\d+)?\s*fps$/i, '').trim();
-  const safeBase = stripped || rawBase;
+  const baseNoFps = stripped || rawBase;
+  const safeBase = baseNoFps.replace(/[_\-\s]+loop$/i, '').trim() || baseNoFps;
   const ext = codec === 'gif' ? 'gif' : codec === 'mov' || codec === 'prores' ? 'mov' : 'mp4';
-  return `${safeBase}_${formatFpsLabelValue(targetFps)}fps.${ext}`;
+  const loopSuffix = seamlessLoop ? '_loop' : '';
+  return `${safeBase}${loopSuffix}_${formatFpsLabelValue(targetFps)}fps.${ext}`;
 }
 
 export function isGenericPlaceholderTitle(title: string): boolean {
@@ -507,6 +510,21 @@ export function computeVideoSyncAction(masterTime: number, slaveTime: number): V
   return { action: 'none', playbackRate: 1 };
 }
 
+export const PLAYBACK_SPEED_OPTIONS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
+
+export function clampPlaybackSpeed(speed: number): number {
+  if (!Number.isFinite(speed) || speed <= 0) {
+    return 1;
+  }
+  return Math.max(0.25, Math.min(4, Math.round(speed * 100) / 100));
+}
+
+export function formatPlaybackSpeedLabel(speed: number): string {
+  const clamped = clampPlaybackSpeed(speed);
+  const rounded = Number(clamped.toFixed(2));
+  return `${rounded}x`;
+}
+
 export interface ComparePlaybackSyncInput {
   masterTime: number;
   slaveTime: number;
@@ -519,12 +537,13 @@ export interface ComparePlaybackSyncInput {
   seekCooldownMs?: number;
   hardDriftSec?: number;
   nudgeDriftSec?: number;
+  basePlaybackRate?: number;
 }
 
 /**
  * Calmer dual-video compare sync guard: prevents overlapping seeks while
  * either decoder is seeking, enforces a seek cooldown, and leaves playbackRate
- * locked at 1.0 within 90ms so high-FPS hardware playback stays stutter-free.
+ * locked at basePlaybackRate within drift tolerance so high-FPS hardware playback stays stutter-free.
  */
 export function evaluateComparePlaybackSync({
   masterTime,
@@ -538,23 +557,29 @@ export function evaluateComparePlaybackSync({
   seekCooldownMs = 1500,
   hardDriftSec = 0.35,
   nudgeDriftSec = 0.09,
+  basePlaybackRate = 1,
 }: ComparePlaybackSyncInput): VideoSyncAction {
+  const baseRate = clampPlaybackSpeed(basePlaybackRate);
   if (!Number.isFinite(masterTime) || !Number.isFinite(slaveTime)) {
-    return { action: 'none', playbackRate: 1 };
+    return { action: 'none', playbackRate: baseRate };
   }
   if (masterSeeking || slaveSeeking || masterReadyState < 2 || slaveReadyState < 2) {
-    return { action: 'none', playbackRate: 1 };
+    return { action: 'none', playbackRate: baseRate };
   }
   const diff = slaveTime - masterTime;
   const absDiff = Math.abs(diff);
+  const effectiveHardDrift = hardDriftSec * Math.max(1, baseRate * 0.5);
+  const effectiveNudgeDrift =
+    nudgeDriftSec * (baseRate > 1 ? Math.min(2, 1 + (baseRate - 1) * 0.25) : 1);
 
-  if (absDiff > hardDriftSec && nowMs - lastSeekAtMs >= seekCooldownMs) {
-    return { action: 'seek', targetTime: masterTime, playbackRate: 1 };
+  if (absDiff > effectiveHardDrift && nowMs - lastSeekAtMs >= seekCooldownMs) {
+    return { action: 'seek', targetTime: masterTime, playbackRate: baseRate };
   }
-  if (absDiff > nudgeDriftSec) {
-    return { action: 'nudge', playbackRate: diff > 0 ? 0.96 : 1.04 };
+  if (absDiff > effectiveNudgeDrift) {
+    const nudgeFactor = diff > 0 ? 0.96 : 1.04;
+    return { action: 'nudge', playbackRate: Number((baseRate * nudgeFactor).toFixed(4)) };
   }
-  return { action: 'none', playbackRate: 1 };
+  return { action: 'none', playbackRate: baseRate };
 }
 
 export function resolveCompareEndAction(params: {
@@ -1091,6 +1116,7 @@ UHD_FLAG = ""
 SCENE_DETECTION = ${job.sceneDetection ? 'True' : 'False'}
 SCENE_THRESHOLD = ${Number.isFinite(job.sceneThreshold) ? job.sceneThreshold : 0.3}
 AUDIO_COPY = ${job.audioMode === 'copy' ? 'True' : 'False'}
+SEAMLESS_LOOP = ${job.seamlessLoop ? 'True' : 'False'}
 ORIG_EXT = os.path.splitext(ORIG_FILENAME)[1].lower()
 if not ORIG_EXT.startswith(".") or len(ORIG_EXT) > 8:
     ORIG_EXT = ".mp4"
@@ -1818,6 +1844,201 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
+def create_seamless_loop_bridge_part(parts_list, fps_str_val, exp_val, target_fps_val, model_dir_abs, fp16_opt, uhd_opt, target_codec, target_crf, use_nvenc, out_w, out_h, log_cb=None):
+    import cv2
+    import numpy as np
+
+    if not parts_list:
+        return 0
+
+    def _read_first_frame(path):
+        cap = cv2.VideoCapture(path)
+        try:
+            ok, frame = cap.read()
+            return frame if ok and frame is not None else None
+        finally:
+            cap.release()
+
+    def _read_last_frame(path):
+        cap = cv2.VideoCapture(path)
+        last_f = None
+        try:
+            total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if total_f > 12:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total_f - 12))
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                last_f = frame
+            if last_f is None and total_f > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                while True:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+                    last_f = frame
+            return last_f
+        finally:
+            cap.release()
+
+    first_frame = _read_first_frame(parts_list[0])
+    last_frame = _read_last_frame(parts_list[-1])
+    if first_frame is None or last_frame is None:
+        if log_cb:
+            log_cb("Aviso loop contínuo: não foi possível ler extremos do vídeo — seguindo sem quadros extras.", "warn")
+        return 0
+    if first_frame.shape != last_frame.shape:
+        last_frame = cv2.resize(last_frame, (first_frame.shape[1], first_frame.shape[0]), interpolation=cv2.INTER_AREA)
+
+    mean_diff = float(np.mean(np.abs(last_frame.astype(np.int16) - first_frame.astype(np.int16))))
+    if mean_diff < 0.35:
+        if log_cb:
+            log_cb("Loop contínuo: quadro final e inicial já coincidem perfeitamente — nenhum quadro extra necessário.", "info")
+        return 0
+
+    if mean_diff <= 8.0:
+        bridge_exp = max(int(exp_val), 2)
+    elif mean_diff <= 28.0:
+        bridge_exp = min(5, max(int(exp_val) + 1, 3))
+    else:
+        bridge_exp = min(5, max(int(exp_val) + 2, 4))
+    expected_mid = (2 ** bridge_exp) - 1
+    if log_cb:
+        log_cb(f"Loop contínuo: gerando {expected_mid} quadro(s) de transição por IA (fim -> início, Δ={mean_diff:.1f})...", "info")
+
+    bridge_in_png0 = "loop_bridge_0.png"
+    bridge_in_png1 = "loop_bridge_1.png"
+    bridge_in_mp4 = "loop_bridge_in.mp4"
+    bridge_rife_mp4 = "loop_bridge_rife.mp4"
+    bridge_part_out = "parts_out/interp_zzzz_loop.mp4"
+    try:
+        cv2.imwrite(bridge_in_png0, last_frame)
+        cv2.imwrite(bridge_in_png1, first_frame)
+        run_ffmpeg([
+            "ffmpeg", "-y", "-framerate", str(fps_str_val),
+            "-i", "loop_bridge_%d.png",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "4",
+            "-pix_fmt", "yuv420p", bridge_in_mp4
+        ], "preparar par de quadros do loop contínuo")
+
+        abs_in = os.path.abspath(bridge_in_mp4)
+        abs_out = os.path.abspath(bridge_rife_mp4)
+        cur_fp16 = fp16_opt
+        cur_uhd = uhd_opt
+        rife_ok = False
+        last_err = ""
+        for _ in range(3):
+            if os.path.exists(abs_out):
+                os.remove(abs_out)
+            cmd = [
+                sys.executable, "_fluxo_rife_runner.py",
+                f"--exp={bridge_exp}",
+                f"--fps={max(1, int(round(target_fps_val)))}",
+                f"--model={model_dir_abs}",
+                f"--video={abs_in}",
+                f"--output={abs_out}",
+            ]
+            if cur_fp16:
+                cmd.append(cur_fp16)
+            if cur_uhd:
+                cmd.append(cur_uhd)
+            sub_env = os.environ.copy()
+            sub_env["FLUXO_SCENE_CUT_SSIM"] = "0"
+            sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
+            res = subprocess.run(cmd, cwd="Practical-RIFE", env=sub_env, capture_output=True, text=True)
+            if res.returncode == 0 and os.path.exists(abs_out) and os.path.getsize(abs_out) > 0:
+                rife_ok = True
+                break
+            last_err = (res.stderr or res.stdout or "")[-220:]
+            if not cur_uhd and ("out of memory" in last_err.lower() or "cuda" in last_err.lower()):
+                cur_uhd = detect_uhd_flag()
+                continue
+            if cur_fp16:
+                cur_fp16 = ""
+                continue
+            break
+
+        if not rife_ok:
+            if log_cb:
+                log_cb(f"Aviso loop contínuo: IA não concluiu ponte ({last_err.strip() or 'erro'}) — seguindo sem quadros extras.", "warn")
+            return 0
+
+        cap = cv2.VideoCapture(abs_out)
+        gen_frames = []
+        try:
+            while True:
+                ok, frm = cap.read()
+                if not ok or frm is None:
+                    break
+                gen_frames.append(frm)
+        finally:
+            cap.release()
+
+        if len(gen_frames) >= 1 + expected_mid:
+            mid_frames = gen_frames[1 : 1 + expected_mid]
+        elif len(gen_frames) > 2:
+            mid_frames = gen_frames[1:-1]
+        else:
+            mid_frames = []
+
+        if not mid_frames:
+            return 0
+
+        bh, bw = mid_frames[0].shape[:2]
+        if int(out_w) > 0 and int(out_h) > 0 and (bw != int(out_w) or bh != int(out_h)):
+            mid_frames = [cv2.resize(f, (int(out_w), int(out_h)), interpolation=cv2.INTER_AREA) for f in mid_frames]
+            bw, bh = int(out_w), int(out_h)
+
+        fps_arg = f"{float(target_fps_val):.6f}"
+        gop_arg = str(max(24, min(120, int(round(float(target_fps_val))))))
+        base_ff = [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{bw}x{bh}", "-r", fps_arg, "-i", "pipe:0", "-an",
+        ]
+        codecs_to_try = []
+        if use_nvenc and target_codec != "hevc":
+            codecs_to_try.append([
+                "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(target_crf), "-b:v", "0",
+                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+            ])
+        codecs_to_try.append([
+            "-c:v", "libx264", "-preset", "fast", "-crf", str(target_crf),
+            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+        ])
+
+        encoded = False
+        for c_args in codecs_to_try:
+            proc = subprocess.Popen(base_ff + c_args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                for frm in mid_frames:
+                    proc.stdin.write(frm.tobytes())
+                proc.stdin.close()
+                proc.communicate(timeout=60)
+                if proc.returncode == 0 and os.path.exists(bridge_part_out) and os.path.getsize(bridge_part_out) > 0:
+                    encoded = True
+                    break
+            except Exception:
+                proc.kill()
+                proc.wait()
+        if not encoded:
+            if os.path.exists(bridge_part_out):
+                os.remove(bridge_part_out)
+            if log_cb:
+                log_cb("Aviso loop contínuo: falha ao codificar transição — seguindo sem quadros extras.", "warn")
+            return 0
+        if log_cb:
+            log_cb(f"Loop contínuo concluído: +{len(mid_frames)} quadro(s) conectando o fim ao início.", "info")
+        return len(mid_frames)
+    finally:
+        for tmp_p in (bridge_in_png0, bridge_in_png1, bridge_in_mp4, bridge_rife_mp4):
+            try:
+                if os.path.exists(tmp_p):
+                    os.remove(tmp_p)
+            except Exception:
+                pass
+
 def render_colab_ui(stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
     global _last_ui_draw
     now = time.time()
@@ -2357,6 +2578,16 @@ try:
         for fut in futures:
             fut.result()
 
+    if SEAMLESS_LOOP:
+        def _loop_log(msg, lvl="info"):
+            report("interpolating", 85.5, total_out_frames, total_out_frames, 0.0, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] {msg}", level=lvl, cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        extra_loop_frames = create_seamless_loop_bridge_part(
+            parts, fps_str, EXP_FACTOR, target_fps_calc, abs_model_dir, fp16_flag, UHD_FLAG,
+            OUTPUT_CODEC, TARGET_CRF, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log
+        )
+        if extra_loop_frames > 0:
+            total_out_frames += extra_loop_frames
+
     final_interp_fps = total_out_frames / max(0.1, time.time() - start_ts)
     report("interpolating", 86, total_out_frames, total_out_frames, final_interp_fps, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Interpolação GPU 100% concluída ({total_out_frames:,} quadros).", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
 
@@ -2433,9 +2664,12 @@ try:
     drive_res_bytes = None
     if SOURCE_DRIVE_FILE_ID:
         _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(ORIG_FILENAME)[0], flags=re.IGNORECASE).strip() or os.path.splitext(ORIG_FILENAME)[0]
+        if SEAMLESS_LOOP:
+            _stem = re.sub(r"[_\\-\\s]+loop$", "", _stem, flags=re.IGNORECASE).strip() or _stem
         _fps_val = round(detected_fps * (2 ** EXP_FACTOR), 2)
         _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
-        drive_out_name = f"{_stem}_{_fps_lbl}fps.{OUTPUT_EXT}"
+        _loop_tag = "_loop" if SEAMLESS_LOOP else ""
+        drive_out_name = f"{_stem}{_loop_tag}_{_fps_lbl}fps.{OUTPUT_EXT}"
         report("uploading_result", 92, total_out_frames, total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Salvando vídeo interpolado direto no seu Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
         def _on_drive_up(frac):
             report("uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)
@@ -3190,6 +3424,201 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
+def create_seamless_loop_bridge_part_w(parts_list, fps_str_val, exp_val, target_fps_val, model_dir_abs, fp16_opt, uhd_opt, target_codec, target_crf, use_nvenc, out_w, out_h, log_cb=None):
+    import cv2
+    import numpy as np
+
+    if not parts_list:
+        return 0
+
+    def _read_first_frame(path):
+        cap = cv2.VideoCapture(path)
+        try:
+            ok, frame = cap.read()
+            return frame if ok and frame is not None else None
+        finally:
+            cap.release()
+
+    def _read_last_frame(path):
+        cap = cv2.VideoCapture(path)
+        last_f = None
+        try:
+            total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if total_f > 12:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total_f - 12))
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                last_f = frame
+            if last_f is None and total_f > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                while True:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        break
+                    last_f = frame
+            return last_f
+        finally:
+            cap.release()
+
+    first_frame = _read_first_frame(parts_list[0])
+    last_frame = _read_last_frame(parts_list[-1])
+    if first_frame is None or last_frame is None:
+        if log_cb:
+            log_cb("Aviso loop contínuo: não foi possível ler extremos do vídeo — seguindo sem quadros extras.", "warn")
+        return 0
+    if first_frame.shape != last_frame.shape:
+        last_frame = cv2.resize(last_frame, (first_frame.shape[1], first_frame.shape[0]), interpolation=cv2.INTER_AREA)
+
+    mean_diff = float(np.mean(np.abs(last_frame.astype(np.int16) - first_frame.astype(np.int16))))
+    if mean_diff < 0.35:
+        if log_cb:
+            log_cb("Loop contínuo: quadro final e inicial já coincidem perfeitamente — nenhum quadro extra necessário.", "info")
+        return 0
+
+    if mean_diff <= 8.0:
+        bridge_exp = max(int(exp_val), 2)
+    elif mean_diff <= 28.0:
+        bridge_exp = min(5, max(int(exp_val) + 1, 3))
+    else:
+        bridge_exp = min(5, max(int(exp_val) + 2, 4))
+    expected_mid = (2 ** bridge_exp) - 1
+    if log_cb:
+        log_cb(f"Loop contínuo: gerando {expected_mid} quadro(s) de transição por IA (fim -> início, Δ={mean_diff:.1f})...", "info")
+
+    bridge_in_png0 = "loop_bridge_0.png"
+    bridge_in_png1 = "loop_bridge_1.png"
+    bridge_in_mp4 = "loop_bridge_in.mp4"
+    bridge_rife_mp4 = "loop_bridge_rife.mp4"
+    bridge_part_out = "parts_out/interp_zzzz_loop.mp4"
+    try:
+        cv2.imwrite(bridge_in_png0, last_frame)
+        cv2.imwrite(bridge_in_png1, first_frame)
+        run_ffmpeg([
+            "ffmpeg", "-y", "-framerate", str(fps_str_val),
+            "-i", "loop_bridge_%d.png",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "4",
+            "-pix_fmt", "yuv420p", bridge_in_mp4
+        ], "preparar par de quadros do loop contínuo")
+
+        abs_in = os.path.abspath(bridge_in_mp4)
+        abs_out = os.path.abspath(bridge_rife_mp4)
+        cur_fp16 = fp16_opt
+        cur_uhd = uhd_opt
+        rife_ok = False
+        last_err = ""
+        for _ in range(3):
+            if os.path.exists(abs_out):
+                os.remove(abs_out)
+            cmd = [
+                sys.executable, "_fluxo_rife_runner.py",
+                f"--exp={bridge_exp}",
+                f"--fps={max(1, int(round(target_fps_val)))}",
+                f"--model={model_dir_abs}",
+                f"--video={abs_in}",
+                f"--output={abs_out}",
+            ]
+            if cur_fp16:
+                cmd.append(cur_fp16)
+            if cur_uhd:
+                cmd.append(cur_uhd)
+            sub_env = os.environ.copy()
+            sub_env["FLUXO_SCENE_CUT_SSIM"] = "0"
+            sub_env["FLUXO_DISABLE_PIPE_WRITER"] = "1"
+            res = subprocess.run(cmd, cwd="Practical-RIFE", env=sub_env, capture_output=True, text=True)
+            if res.returncode == 0 and os.path.exists(abs_out) and os.path.getsize(abs_out) > 0:
+                rife_ok = True
+                break
+            last_err = (res.stderr or res.stdout or "")[-220:]
+            if not cur_uhd and ("out of memory" in last_err.lower() or "cuda" in last_err.lower()):
+                cur_uhd = detect_uhd_flag()
+                continue
+            if cur_fp16:
+                cur_fp16 = ""
+                continue
+            break
+
+        if not rife_ok:
+            if log_cb:
+                log_cb(f"Aviso loop contínuo: IA não concluiu ponte ({last_err.strip() or 'erro'}) — seguindo sem quadros extras.", "warn")
+            return 0
+
+        cap = cv2.VideoCapture(abs_out)
+        gen_frames = []
+        try:
+            while True:
+                ok, frm = cap.read()
+                if not ok or frm is None:
+                    break
+                gen_frames.append(frm)
+        finally:
+            cap.release()
+
+        if len(gen_frames) >= 1 + expected_mid:
+            mid_frames = gen_frames[1 : 1 + expected_mid]
+        elif len(gen_frames) > 2:
+            mid_frames = gen_frames[1:-1]
+        else:
+            mid_frames = []
+
+        if not mid_frames:
+            return 0
+
+        bh, bw = mid_frames[0].shape[:2]
+        if int(out_w) > 0 and int(out_h) > 0 and (bw != int(out_w) or bh != int(out_h)):
+            mid_frames = [cv2.resize(f, (int(out_w), int(out_h)), interpolation=cv2.INTER_AREA) for f in mid_frames]
+            bw, bh = int(out_w), int(out_h)
+
+        fps_arg = f"{float(target_fps_val):.6f}"
+        gop_arg = str(max(24, min(120, int(round(float(target_fps_val))))))
+        base_ff = [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{bw}x{bh}", "-r", fps_arg, "-i", "pipe:0", "-an",
+        ]
+        codecs_to_try = []
+        if use_nvenc and target_codec != "hevc":
+            codecs_to_try.append([
+                "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(target_crf), "-b:v", "0",
+                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+            ])
+        codecs_to_try.append([
+            "-c:v", "libx264", "-preset", "fast", "-crf", str(target_crf),
+            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", bridge_part_out
+        ])
+
+        encoded = False
+        for c_args in codecs_to_try:
+            proc = subprocess.Popen(base_ff + c_args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                for frm in mid_frames:
+                    proc.stdin.write(frm.tobytes())
+                proc.stdin.close()
+                proc.communicate(timeout=60)
+                if proc.returncode == 0 and os.path.exists(bridge_part_out) and os.path.getsize(bridge_part_out) > 0:
+                    encoded = True
+                    break
+            except Exception:
+                proc.kill()
+                proc.wait()
+        if not encoded:
+            if os.path.exists(bridge_part_out):
+                os.remove(bridge_part_out)
+            if log_cb:
+                log_cb("Aviso loop contínuo: falha ao codificar transição — seguindo sem quadros extras.", "warn")
+            return 0
+        if log_cb:
+            log_cb(f"Loop contínuo concluído: +{len(mid_frames)} quadro(s) conectando o fim ao início.", "info")
+        return len(mid_frames)
+    finally:
+        for tmp_p in (bridge_in_png0, bridge_in_png1, bridge_in_mp4, bridge_rife_mp4):
+            try:
+                if os.path.exists(tmp_p):
+                    os.remove(tmp_p)
+            except Exception:
+                pass
+
 def render_colab_ui(video_title, orig_name, stage_label, pct, cur_frame, tot_frames, fps_now, eta, gpu_name, vram_used, vram_total, cur_part=None, tot_parts=None, force=False):
     global _last_ui_draw
     now = time.time()
@@ -3451,6 +3880,7 @@ def process_job(job, api_base=API_BASE):
     uhd_flag = detect_uhd_flag() if job.get("uhdMode") else ""
     scene_detection = job.get("sceneDetection", True) is not False
     scene_threshold = float(job.get("sceneThreshold", 0.3) or 0.3)
+    seamless_loop = bool(job.get("seamlessLoop", False))
     fallback_fps = float(job.get("sourceFps") or 30)
     output_ext = "gif" if codec == "gif" else ("mov" if codec in ("prores", "mov") else "mp4")
     orig_ext = os.path.splitext(orig_name)[1].lower()
@@ -3822,6 +4252,16 @@ def process_job(job, api_base=API_BASE):
             for fut in futures:
                 fut.result()
 
+        if seamless_loop:
+            def _loop_log_w(msg, lvl="info"):
+                report(api_base, job_id, token, video_title, orig_name, "interpolating", 85.5, total_out_frames, total_out_frames, 0.0, 0, log=f"[{video_title} · {orig_name}] {msg}", level=lvl, cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+            extra_loop_frames = create_seamless_loop_bridge_part_w(
+                parts, fps_str, exp, target_fps_calc, abs_model_dir, fp16_flag, uhd_flag,
+                codec, crf, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log_w
+            )
+            if extra_loop_frames > 0:
+                total_out_frames += extra_loop_frames
+
         final_interp_fps = total_out_frames / max(0.1, time.time() - start_ts)
         report(api_base, job_id, token, video_title, orig_name, "interpolating", 86, total_out_frames, total_out_frames, final_interp_fps, 0, log=f"[{video_title} · {orig_name}] Interpolação GPU 100% concluída ({total_out_frames:,} quadros).", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
 
@@ -3895,9 +4335,12 @@ def process_job(job, api_base=API_BASE):
         file_size = os.path.getsize(output_video)
         if source_drive_id:
             _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(orig_name)[0], flags=re.IGNORECASE).strip() or os.path.splitext(orig_name)[0]
+            if seamless_loop:
+                _stem = re.sub(r"[_\\-\\s]+loop$", "", _stem, flags=re.IGNORECASE).strip() or _stem
             _fps_val = round(target_fps_calc, 2)
             _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
-            drive_out_name = f"{_stem}_{_fps_lbl}fps.{output_ext}"
+            _loop_tag = "_loop" if seamless_loop else ""
+            drive_out_name = f"{_stem}{_loop_tag}_{_fps_lbl}fps.{output_ext}"
             report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92, total_out_frames, total_out_frames, log=f"[{video_title} · {orig_name}] Salvando vídeo interpolado direto no Google Drive (0 MB no servidor)...", cur_part=total_parts, tot_parts=total_parts, force_ui=True)
             def _on_worker_drive_up(frac):
                 report(api_base, job_id, token, video_title, orig_name, "uploading_result", 92 + frac * 7, total_out_frames, total_out_frames, cur_part=total_parts, tot_parts=total_parts)

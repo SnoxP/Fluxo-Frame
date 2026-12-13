@@ -32,6 +32,7 @@ export interface DriveExistingFileMatch {
 export interface DriveInterpolatedFileMatch extends DriveExistingFileMatch {
   parsedFps: number;
   ext: string;
+  seamlessLoop?: boolean;
 }
 
 export interface DriveRawFileEntry {
@@ -104,6 +105,28 @@ export function extractStemAndFpsFromFileName(fileName: string): {
   return { stem: rawNoExt, fps: null, ext };
 }
 
+export function parseInterpolatedOutputFileName(fileName: string): {
+  stem: string;
+  fps: number | null;
+  ext: string;
+  seamlessLoop: boolean;
+} {
+  const parsed = extractStemAndFpsFromFileName(fileName);
+  if (parsed.fps === null || parsed.fps <= 0) {
+    return { ...parsed, seamlessLoop: false };
+  }
+  const loopMatch = parsed.stem.match(/^(.*?)(?:[_\-\s]+loop)$/i);
+  if (loopMatch && loopMatch[1].trim()) {
+    return {
+      stem: loopMatch[1].trim(),
+      fps: parsed.fps,
+      ext: parsed.ext,
+      seamlessLoop: true,
+    };
+  }
+  return { ...parsed, seamlessLoop: false };
+}
+
 function toDriveMatch(f: DriveRawFileEntry): DriveExistingFileMatch {
   const rawSize = typeof f.size === 'number' ? f.size : Number(f.size || 0);
   const name = (f.name || '').trim();
@@ -146,6 +169,7 @@ export function pickBestInterpolatedDriveMatch(params: {
   targetFps: number;
   codec: OutputCodec;
   multiplier: 2 | 4 | 8;
+  seamlessLoop?: boolean;
   sourceFps?: number;
   sourceFpsKnown?: boolean;
   allowInferBestMultiplier?: boolean;
@@ -160,10 +184,12 @@ export function pickBestInterpolatedDriveMatch(params: {
     targetFps,
     codec,
     multiplier,
+    seamlessLoop = false,
     sourceFps,
     sourceFpsKnown = true,
     allowInferBestMultiplier = false,
   } = params;
+  const wantLoop = Boolean(seamlessLoop);
   const cleanSourceName = sourceFileName.trim();
   const normalizedSourceName = cleanSourceName.normalize('NFC').toLowerCase();
   const sourceParsed = extractStemAndFpsFromFileName(cleanSourceName);
@@ -174,7 +200,7 @@ export function pickBestInterpolatedDriveMatch(params: {
   }
 
   const expectedExt = getOutputExtensionForCodec(codec);
-  const expectedFileNameLower = buildOutputFileNameWithFps(cleanSourceName, targetFps, codec)
+  const expectedFileNameLower = buildOutputFileNameWithFps(cleanSourceName, targetFps, codec, wantLoop)
     .normalize('NFC')
     .toLowerCase();
   const fpsTolerance = Math.max(1.5, targetFps * 0.04);
@@ -189,17 +215,26 @@ export function pickBestInterpolatedDriveMatch(params: {
     if (normalizedName === normalizedSourceName) {
       continue;
     }
-    const parsed = extractStemAndFpsFromFileName(base.name);
-    if (parsed.fps === null || parsed.fps <= 0) {
+    const rawParsed = extractStemAndFpsFromFileName(base.name);
+    if (rawParsed.fps === null || rawParsed.fps <= 0) {
       continue;
     }
-    if (parsed.stem.normalize('NFC').toLowerCase() !== normalizedSourceStem) {
+    const loopParsed = parseInterpolatedOutputFileName(base.name);
+    const matchesDirectStem = rawParsed.stem.normalize('NFC').toLowerCase() === normalizedSourceStem;
+    const matchesLoopStem =
+      loopParsed.seamlessLoop && loopParsed.stem.normalize('NFC').toLowerCase() === normalizedSourceStem;
+    if (wantLoop) {
+      if (!matchesLoopStem) {
+        continue;
+      }
+    } else if (!matchesDirectStem) {
       continue;
     }
     candidates.push({
       ...base,
-      parsedFps: parsed.fps,
-      ext: parsed.ext,
+      parsedFps: rawParsed.fps,
+      ext: rawParsed.ext,
+      seamlessLoop: loopParsed.seamlessLoop,
     });
   }
 
@@ -515,6 +550,7 @@ export async function findExistingDriveAssetsForVideo(
     targetFps: number;
     codec: OutputCodec;
     multiplier: 2 | 4 | 8;
+    seamlessLoop?: boolean;
     sourceFps?: number;
     sourceFpsKnown?: boolean;
     allowInferBestMultiplier?: boolean;
@@ -538,6 +574,7 @@ export async function findExistingDriveAssetsForVideo(
       targetFps: params.targetFps,
       codec: params.codec,
       multiplier: params.multiplier,
+      seamlessLoop: params.seamlessLoop,
       sourceFps: params.sourceFps,
       sourceFpsKnown: params.sourceFpsKnown,
       allowInferBestMultiplier: params.allowInferBestMultiplier,

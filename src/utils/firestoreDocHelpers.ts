@@ -129,6 +129,7 @@ export function sanitizeJobForFirestore(
       typeof job.chunkDurationSec === 'number' && Number.isFinite(job.chunkDurationSec)
         ? Math.max(0, Math.min(3600, job.chunkDurationSec))
         : 0,
+    seamlessLoop: Boolean(job.seamlessLoop),
     status,
     stage,
     progressPercent:
@@ -298,6 +299,7 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
     crf: typeof raw.crf === 'number' ? raw.crf : 16,
     audioMode: raw.audioMode === 'mute' ? 'mute' : 'copy',
     chunkDurationSec: typeof raw.chunkDurationSec === 'number' ? raw.chunkDurationSec : 0,
+    seamlessLoop: Boolean(raw.seamlessLoop),
     queuedForWorker: typeof raw.queuedForWorker === 'boolean' ? raw.queuedForWorker : undefined,
     status,
     stage,

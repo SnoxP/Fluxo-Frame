@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Download,
   Film,
+  Gauge,
   LayoutGrid,
   Loader2,
   Lock,
@@ -17,7 +18,12 @@ import {
   X,
 } from 'lucide-react';
 import type { VideoJob } from '../types/interpolation';
-import { formatBytes } from '../utils/interpolation';
+import {
+  PLAYBACK_SPEED_OPTIONS,
+  clampPlaybackSpeed,
+  formatBytes,
+  formatPlaybackSpeedLabel,
+} from '../utils/interpolation';
 import { type DriveLibraryFileEntry, fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
   type LibraryFilterMode,
@@ -114,11 +120,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [deleteItemError, setDeleteItemError] = useState<string | null>(null);
 
   // Preview modal state
+  const previewVideoRef = useRef<HTMLVideoElement>(null);
   const [previewItem, setPreviewItem] = useState<LibraryVideoItem | null>(null);
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewLoop, setPreviewLoop] = useState(false);
+  const [previewSpeed, setPreviewSpeed] = useState(1);
 
   // Thumbnails
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
@@ -344,6 +352,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     let cancelled = false;
     let blobUrlToRevoke: string | null = null;
     setPreviewLoop(false);
+    setPreviewSpeed(1);
     setPreviewError(null);
 
     if (previewItem.driveFileId) {
@@ -394,6 +403,14 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       }
     };
   }, [previewItem, googleAccessToken]);
+
+  useEffect(() => {
+    const video = previewVideoRef.current;
+    if (!video) return;
+    const rate = clampPlaybackSpeed(previewSpeed);
+    video.defaultPlaybackRate = rate;
+    video.playbackRate = rate;
+  }, [previewSpeed, previewMediaUrl]);
 
   useEffect(() => {
     if (!previewItem || pendingDeleteItem) return;
@@ -985,11 +1002,22 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   />
                 ) : (
                   <video
+                    ref={previewVideoRef}
                     src={previewMediaUrl}
                     controls
                     autoPlay
                     loop={previewLoop}
                     playsInline
+                    onLoadedMetadata={(e) => {
+                      const rate = clampPlaybackSpeed(previewSpeed);
+                      e.currentTarget.defaultPlaybackRate = rate;
+                      e.currentTarget.playbackRate = rate;
+                    }}
+                    onPlay={(e) => {
+                      const rate = clampPlaybackSpeed(previewSpeed);
+                      e.currentTarget.defaultPlaybackRate = rate;
+                      e.currentTarget.playbackRate = rate;
+                    }}
                     className="aspect-video w-full bg-black object-contain"
                   />
                 )
@@ -998,20 +1026,40 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.1] bg-[#0B1022]/95 px-5 py-3">
               {!previewItem.isGif ? (
-                <button
-                  type="button"
-                  data-testid="library-preview-loop-toggle"
-                  aria-pressed={previewLoop}
-                  onClick={() => setPreviewLoop((v) => !v)}
-                  className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-                    previewLoop
-                      ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
-                      : 'border-indigo-300/[0.14] bg-[#101833] text-slate-300 hover:border-indigo-300/35 hover:text-white'
-                  }`}
-                >
-                  <Repeat className={`h-3.5 w-3.5 ${previewLoop ? 'text-sky-300' : 'text-slate-400'}`} />
-                  {previewLoop ? 'Loop ativado' : 'Loop'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="library-preview-loop-toggle"
+                    aria-pressed={previewLoop}
+                    onClick={() => setPreviewLoop((v) => !v)}
+                    className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                      previewLoop
+                        ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
+                        : 'border-indigo-300/[0.14] bg-[#101833] text-slate-300 hover:border-indigo-300/35 hover:text-white'
+                    }`}
+                  >
+                    <Repeat className={`h-3.5 w-3.5 ${previewLoop ? 'text-sky-300' : 'text-slate-400'}`} />
+                    {previewLoop ? 'Loop ativado' : 'Loop'}
+                  </button>
+
+                  <label className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-indigo-300/[0.14] bg-[#101833] px-3 py-2 text-xs font-medium text-slate-200">
+                    <Gauge className="h-3.5 w-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+                    <span className="sr-only">Velocidade de reprodução</span>
+                    <select
+                      data-testid="library-preview-speed-select"
+                      aria-label="Velocidade de reprodução"
+                      value={previewSpeed}
+                      onChange={(e) => setPreviewSpeed(clampPlaybackSpeed(Number(e.target.value)))}
+                      className="bg-transparent font-mono text-xs font-semibold text-white tabular-nums focus:outline-none cursor-pointer"
+                    >
+                      {PLAYBACK_SPEED_OPTIONS.map((spd) => (
+                        <option key={spd} value={spd} className="bg-[#0B1022] text-white">
+                          {formatPlaybackSpeedLabel(spd)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
               ) : (
                 <span className="text-xs text-slate-400">GIF animado</span>
               )}

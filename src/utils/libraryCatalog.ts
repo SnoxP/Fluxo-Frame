@@ -1,6 +1,6 @@
 import type { OutputCodec, VideoJob } from '../types/interpolation';
 import type { DriveLibraryFileEntry } from './googleDrive';
-import { extractStemAndFpsFromFileName } from './googleDrive';
+import { parseInterpolatedOutputFileName } from './googleDrive';
 import {
   buildVideoTitleWithFps,
   cleanVideoTitleBase,
@@ -66,7 +66,7 @@ function parseIsoMs(iso: string | undefined): number {
 }
 
 export function normalizeLibraryStemKey(fileName: string): string {
-  const parsed = extractStemAndFpsFromFileName(fileName || '');
+  const parsed = parseInterpolatedOutputFileName(fileName || '');
   const base = parsed.stem || fileName.replace(/\.[^.]+$/, '');
   return base.trim().normalize('NFC').toLowerCase();
 }
@@ -292,9 +292,9 @@ export function buildLibraryCatalog(params: {
       const df = driveId ? driveById.get(driveId) : undefined;
       const fallbackResultName =
         job.resultFileName ||
-        `${cleanVideoTitleBase(job.fileName) || 'video'}_${job.targetFps}fps.${getOutputExtensionForCodec(job.codec)}`;
+        `${cleanVideoTitleBase(job.fileName) || 'video'}${job.seamlessLoop ? '_loop' : ''}_${job.targetFps}fps.${getOutputExtensionForCodec(job.codec)}`;
       const fileName = df?.name || fallbackResultName;
-      const parsedOut = extractStemAndFpsFromFileName(fileName);
+      const parsedOut = parseInterpolatedOutputFileName(fileName);
       const effectiveFps = parsedOut.fps ?? (job.targetFps > 0 ? job.targetFps : null);
       const sizeBytes = df && df.sizeBytes > 0 ? df.sizeBytes : job.resultSizeBytes || 0;
       const mimeType = df?.mimeType || inferVideoMimeType(fileName);
@@ -349,7 +349,7 @@ export function buildLibraryCatalog(params: {
     const dedupeKey = `drive:${driveId}`;
     if (byKey.has(dedupeKey)) continue;
 
-    const parsed = extractStemAndFpsFromFileName(df.name);
+    const parsed = parseInterpolatedOutputFileName(df.name);
     const isExplicitSource = knownSourceDriveIds.has(driveId);
     const isExplicitResult = knownResultDriveIds.has(driveId);
     const isInterpolated = isExplicitResult || (!isExplicitSource && parsed.fps !== null && parsed.fps > 0);

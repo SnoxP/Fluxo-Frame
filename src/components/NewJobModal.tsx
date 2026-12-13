@@ -40,6 +40,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
   const [engine, setEngine] = useState<InterpolationEngine>('rife-v4.25');
   const [codec, setCodec] = useState<OutputCodec>('h264');
   const [audioMode, setAudioMode] = useState<AudioMode>('copy');
+  const [seamlessLoop, setSeamlessLoop] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -154,6 +155,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
           codec,
           crf: 16,
           audioMode,
+          seamlessLoop,
           chunkDurationSec: 0,
         },
         selectedFile
@@ -161,6 +163,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
       setSelectedFile(null);
       lastAutoTitleRef.current = '';
       setTitle('');
+      setSeamlessLoop(false);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao criar tarefa.');
@@ -319,6 +322,38 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
               <p className="mt-1 text-[11px] leading-snug text-slate-400">
                 {CODEC_DESCRIPTIONS[codec]}
               </p>
+            </div>
+
+            <div className="sm:col-span-2">
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-indigo-300/[0.12] bg-[#080B11] px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <span className="block text-xs font-medium text-slate-200">
+                    Loop contínuo (interpolar fim → início)
+                  </span>
+                  <span className="block text-[11px] text-slate-400 leading-snug">
+                    Gera quadros extras ligando o último quadro ao primeiro para eliminar o corte ao repetir.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={seamlessLoop}
+                  aria-label="Loop contínuo"
+                  onClick={() => setSeamlessLoop((v) => !v)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+                    seamlessLoop
+                      ? 'border-sky-400/70 bg-sky-500/80'
+                      : 'border-indigo-300/20 bg-[#0D1326]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                      seamlessLoop ? 'translate-x-5' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
 
             <div className="sm:col-span-2">

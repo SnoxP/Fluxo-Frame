@@ -59,6 +59,7 @@ import {
   extractStemAndFpsFromFileName,
   findExistingDriveAssetsForVideo,
   listFluxoFrameDriveVideos,
+  parseInterpolatedOutputFileName,
   uploadVideoToDrive,
 } from './utils/googleDrive';
 import {
@@ -122,6 +123,7 @@ const DEFAULT_DRAFT_CONFIG: CreateJobPayload = {
   codec: 'h264',
   crf: 16,
   audioMode: 'copy',
+  seamlessLoop: false,
   chunkDurationSec: 0,
 };
 
@@ -888,6 +890,7 @@ export default function App() {
       codec: draftConfig.codec,
       crf: draftConfig.crf,
       audioMode: draftConfig.audioMode,
+      seamlessLoop: Boolean(draftConfig.seamlessLoop),
       chunkDurationSec: draftConfig.chunkDurationSec ?? 0,
       status: 'waiting_colab',
       stage: 'idle',
@@ -1009,6 +1012,9 @@ export default function App() {
         ...(interpolatedMatch.parsedFps > 0 ? { detectedTargetFps: interpolatedMatch.parsedFps } : {}),
         ...(multiplier ? { multiplier } : {}),
         codec: resolvedCodec,
+        ...(typeof interpolatedMatch.seamlessLoop === 'boolean'
+          ? { seamlessLoop: interpolatedMatch.seamlessLoop }
+          : {}),
         ...(syncedTitle ? { title: syncedTitle } : {}),
       });
 
@@ -1046,6 +1052,7 @@ export default function App() {
       targetFps: number;
       codec: OutputCodec;
       multiplier: 2 | 4 | 8;
+      seamlessLoop?: boolean;
       sourceFps?: number;
       sourceFpsKnown?: boolean;
       allowInferBestMultiplier?: boolean;
@@ -1057,6 +1064,7 @@ export default function App() {
       driveFolderId?: string;
       inferredMultiplier?: 2 | 4 | 8;
     } | null> => {
+      const wantLoop = Boolean(params.seamlessLoop);
       const cleanSource = params.fileName.trim();
       const sourceParsed = extractStemAndFpsFromFileName(cleanSource);
       const sourceStem = sourceParsed.stem.normalize('NFC').toLowerCase();
@@ -1070,8 +1078,10 @@ export default function App() {
         if (!j.hasUploadedResult || !j.resultDriveFileId) return false;
         const jobSourceParsed = extractStemAndFpsFromFileName(j.fileName);
         const jobResultParsed = j.resultFileName
-          ? extractStemAndFpsFromFileName(j.resultFileName)
+          ? parseInterpolatedOutputFileName(j.resultFileName)
           : null;
+        const candidateSeamless = Boolean(j.seamlessLoop || jobResultParsed?.seamlessLoop);
+        if (candidateSeamless !== wantLoop) return false;
         const candidateStem = (jobSourceParsed.stem || jobResultParsed?.stem || '')
           .normalize('NFC')
           .toLowerCase();
@@ -1135,8 +1145,8 @@ export default function App() {
         const fileName =
           verifiedFile?.name ||
           entry.job.resultFileName ||
-          `${sourceParsed.stem}_${entry.effectiveFps}fps.${expectedExt}`;
-        const parsedOut = extractStemAndFpsFromFileName(fileName);
+          `${sourceParsed.stem}${wantLoop ? '_loop' : ''}_${entry.effectiveFps}fps.${expectedExt}`;
+        const parsedOut = parseInterpolatedOutputFileName(fileName);
         return {
           interpolatedMatch: {
             id: fid,
@@ -1146,6 +1156,7 @@ export default function App() {
             folderId: verifiedFile?.folderId ?? entry.job.driveFolderId,
             parsedFps: parsedOut.fps ?? entry.effectiveFps,
             ext: parsedOut.ext || expectedExt,
+            seamlessLoop: parsedOut.seamlessLoop || Boolean(entry.job.seamlessLoop),
           },
           sourceDriveFileId: entry.job.sourceDriveFileId,
           driveFolderId: verifiedFile?.folderId ?? entry.job.driveFolderId,
@@ -1182,6 +1193,7 @@ export default function App() {
     const effectiveTargetFps = options?.targetFps ?? jobSnapshot?.targetFps ?? 60;
     const effectiveCodec = options?.codec ?? jobSnapshot?.codec ?? getDefaultCodecForFileName(uploadFileName);
     const effectiveMultiplier = options?.multiplier ?? jobSnapshot?.multiplier ?? 2;
+    const effectiveSeamlessLoop = options?.seamlessLoop ?? Boolean(jobSnapshot?.seamlessLoop);
     const effectiveSourceFps = options?.sourceFps ?? jobSnapshot?.sourceFps;
     const sourceFpsKnown = options?.sourceFpsKnown ?? true;
     const allowInferBestMultiplier = options?.allowInferBestMultiplier ?? false;
@@ -1197,6 +1209,7 @@ export default function App() {
           targetFps: effectiveTargetFps,
           codec: effectiveCodec,
           multiplier: effectiveMultiplier,
+          seamlessLoop: effectiveSeamlessLoop,
           sourceFps: effectiveSourceFps,
           sourceFpsKnown,
           allowInferBestMultiplier,
@@ -1214,6 +1227,7 @@ export default function App() {
             targetFps: effectiveTargetFps,
             codec: effectiveCodec,
             multiplier: effectiveMultiplier,
+            seamlessLoop: effectiveSeamlessLoop,
             sourceFps: effectiveSourceFps,
             sourceFpsKnown,
             allowInferBestMultiplier,
@@ -1450,6 +1464,7 @@ export default function App() {
           targetFps: created.targetFps,
           codec: created.codec,
           multiplier: created.multiplier,
+          seamlessLoop: Boolean(created.seamlessLoop),
           sourceFps: created.sourceFps,
           sourceFpsKnown: true,
           title: created.title,
@@ -1935,6 +1950,7 @@ export default function App() {
             targetFps: jobSnapshot.targetFps,
             codec: jobSnapshot.codec,
             multiplier: jobSnapshot.multiplier,
+            seamlessLoop: Boolean(jobSnapshot.seamlessLoop),
             sourceFps: jobSnapshot.sourceFps,
             sourceFpsKnown: true,
             allowInferBestMultiplier: false,
@@ -1951,6 +1967,7 @@ export default function App() {
               targetFps: jobSnapshot.targetFps,
               codec: jobSnapshot.codec,
               multiplier: jobSnapshot.multiplier,
+              seamlessLoop: Boolean(jobSnapshot.seamlessLoop),
               sourceFps: jobSnapshot.sourceFps,
               sourceFpsKnown: true,
               allowInferBestMultiplier: false,
@@ -2146,6 +2163,7 @@ export default function App() {
           targetFps: targetJob.targetFps,
           codec: targetJob.codec,
           multiplier: targetJob.multiplier,
+          seamlessLoop: Boolean(targetJob.seamlessLoop),
           sourceFps: targetJob.sourceFps,
           sourceFpsKnown: true,
           allowInferBestMultiplier: false,
@@ -2167,6 +2185,7 @@ export default function App() {
             targetFps: targetJob.targetFps,
             codec: targetJob.codec,
             multiplier: targetJob.multiplier,
+            seamlessLoop: Boolean(targetJob.seamlessLoop),
             sourceFps: targetJob.sourceFps,
             sourceFpsKnown: true,
             allowInferBestMultiplier: false,
@@ -2448,7 +2467,7 @@ export default function App() {
 
       try {
         if (item.kind === 'interpolated') {
-          const parsedOut = extractStemAndFpsFromFileName(item.fileName);
+          const parsedOut = parseInterpolatedOutputFileName(item.fileName);
           const updated = await applyExistingInterpolatedDriveResult({
             jobId: created.id,
             interpolatedMatch: {
@@ -2459,6 +2478,7 @@ export default function App() {
               folderId: item.driveFolderId,
               parsedFps: parsedOut.fps ?? item.fps ?? 60,
               ext: parsedOut.ext || getOutputExtensionForCodec(inferredCodec),
+              seamlessLoop: parsedOut.seamlessLoop,
             },
             sourceDriveFileId: item.linkedSourceDriveFileId,
             sourceFileName: sourceName,

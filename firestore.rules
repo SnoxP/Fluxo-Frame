@@ -105,6 +105,7 @@ service cloud.firestore {
           'crf',
           'audioMode',
           'chunkDurationSec',
+          'seamlessLoop',
           'queuedForWorker',
           'status',
           'stage',
@@ -154,6 +155,7 @@ service cloud.firestore {
         && data.crf is int && data.crf >= 0 && data.crf <= 51
         && data.audioMode in ['copy', 'mute']
         && data.chunkDurationSec is number && data.chunkDurationSec >= 0 && data.chunkDurationSec <= 3600
+        && (!('seamlessLoop' in data) || data.seamlessLoop is bool)
         && (!('queuedForWorker' in data) || data.queuedForWorker is bool)
         && data.status in ['waiting_colab', 'running', 'completed', 'error']
         && data.stage in [
@@ -216,6 +218,7 @@ service cloud.firestore {
           'crf',
           'audioMode',
           'chunkDurationSec',
+          'seamlessLoop',
           'queuedForWorker',
           'status',
           'stage',
@@ -277,6 +280,7 @@ service cloud.firestore {
           'crf',
           'audioMode',
           'chunkDurationSec',
+          'seamlessLoop',
           'queuedForWorker',
           'status',
           'stage',
@@ -334,6 +338,7 @@ service cloud.firestore {
           'crf',
           'audioMode',
           'chunkDurationSec',
+          'seamlessLoop',
           'queuedForWorker',
           'status',
           'stage',

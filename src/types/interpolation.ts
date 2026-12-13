@@ -70,6 +70,7 @@ export interface VideoJob {
   crf: number;
   audioMode: AudioMode;
   chunkDurationSec: number;
+  seamlessLoop?: boolean;
   queuedForWorker?: boolean;
   status: JobStatus;
   stage: PipelineStage;
@@ -114,6 +115,7 @@ export interface CreateJobPayload {
   crf: number;
   audioMode: AudioMode;
   chunkDurationSec?: number;
+  seamlessLoop?: boolean;
 }
 
 export interface ProgressWebhookPayload {

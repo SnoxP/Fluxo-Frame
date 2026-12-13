@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
+  PLAYBACK_SPEED_OPTIONS,
   buildColabNotebook,
   buildColabSnippet,
   buildColabWorkerNotebook,
@@ -13,6 +14,7 @@ import {
   calculateChunkPlan,
   calculateInterpolationSteps,
   calculateTargetSpecs,
+  clampPlaybackSpeed,
   cleanVideoTitleBase,
   computeVideoSyncAction,
   describeFormatConversion,
@@ -21,6 +23,7 @@ import {
   formatBytes,
   formatDuration,
   formatEta,
+  formatPlaybackSpeedLabel,
   getCodecLabel,
   getDefaultCodecForFileName,
   getOutputExtensionForCodec,
@@ -41,9 +44,14 @@ import {
   buildDriveStemLookupQuery,
   escapeDriveQueryString,
   extractStemAndFpsFromFileName,
+  parseInterpolatedOutputFileName,
   pickBestDriveDuplicateMatch,
   pickBestInterpolatedDriveMatch,
 } from './googleDrive';
+import {
+  normalizeCanonicalLibraryStemKey,
+  normalizeLibraryStemKey,
+} from './libraryCatalog';
 import {
   formatGoogleAuthErrorMessage,
   isGoogleAuthCancellationError,
@@ -1174,5 +1182,163 @@ test('isGoogleAuthCancellationError and formatGoogleAuthErrorMessage classify us
     'Login com o Google cancelado.'
   );
 });
+
+test('playback speed helpers clamp to 0.25x-4x and evaluateComparePlaybackSync scales drift thresholds', () => {
+  assert.equal(PLAYBACK_SPEED_OPTIONS[0], 0.25);
+  assert.equal(PLAYBACK_SPEED_OPTIONS[PLAYBACK_SPEED_OPTIONS.length - 1], 4);
+  assert.equal(clampPlaybackSpeed(0.1), 0.25);
+  assert.equal(clampPlaybackSpeed(8), 4);
+  assert.equal(clampPlaybackSpeed(Number.NaN), 1);
+  assert.equal(clampPlaybackSpeed(1.5), 1.5);
+  assert.equal(formatPlaybackSpeedLabel(0.25), '0.25x');
+  assert.equal(formatPlaybackSpeedLabel(1), '1x');
+  assert.equal(formatPlaybackSpeedLabel(4), '4x');
+
+  // At 0.25x within drift tolerance, playbackRate stays locked at 0.25
+  const slowInSync = evaluateComparePlaybackSync({
+    masterTime: 2.0,
+    slaveTime: 2.04,
+    nowMs: 5000,
+    lastSeekAtMs: 0,
+    basePlaybackRate: 0.25,
+  });
+  assert.deepEqual(slowInSync, { action: 'none', playbackRate: 0.25 });
+
+  // At 2x with slight drift, nudges proportionally around 2x
+  const fastNudge = evaluateComparePlaybackSync({
+    masterTime: 2.0,
+    slaveTime: 2.2,
+    nowMs: 5000,
+    lastSeekAtMs: 0,
+    basePlaybackRate: 2,
+  });
+  assert.equal(fastNudge.action, 'nudge');
+  assert.equal(fastNudge.playbackRate, 1.92);
+
+  // At 4x, effectiveHardDrift scales up (0.35 * 2 = 0.7s) so 0.55s drift nudges rather than thrashing seeks
+  const superFastNudge = evaluateComparePlaybackSync({
+    masterTime: 5.0,
+    slaveTime: 5.55,
+    nowMs: 5000,
+    lastSeekAtMs: 0,
+    basePlaybackRate: 4,
+  });
+  assert.equal(superFastNudge.action, 'nudge');
+  assert.equal(superFastNudge.playbackRate, 3.84);
+
+  // Above 0.7s at 4x triggers seek back to masterTime at basePlaybackRate=4
+  const superFastSeek = evaluateComparePlaybackSync({
+    masterTime: 5.0,
+    slaveTime: 5.85,
+    nowMs: 5000,
+    lastSeekAtMs: 0,
+    basePlaybackRate: 4,
+  });
+  assert.deepEqual(superFastSeek, { action: 'seek', targetTime: 5.0, playbackRate: 4 });
+});
+
+test('seamless loop filenames, Drive matching, and library stem normalization isolate loop outputs', () => {
+  assert.equal(buildOutputFileNameWithFps('drone_serra.mp4', 60, 'h264', false), 'drone_serra_60fps.mp4');
+  assert.equal(buildOutputFileNameWithFps('drone_serra.mp4', 60, 'h264', true), 'drone_serra_loop_60fps.mp4');
+  assert.equal(buildOutputFileNameWithFps('drone_serra_60fps.mp4', 120, 'h264', true), 'drone_serra_loop_120fps.mp4');
+  assert.equal(
+    buildOutputFileNameWithFps('drone_serra_loop_60fps.mp4', 120, 'h264', false),
+    'drone_serra_120fps.mp4'
+  );
+
+  assert.deepEqual(parseInterpolatedOutputFileName('drone_serra_loop_60fps.mp4'), {
+    stem: 'drone_serra',
+    fps: 60,
+    ext: 'mp4',
+    seamlessLoop: true,
+  });
+  assert.deepEqual(parseInterpolatedOutputFileName('drone_serra_60fps.mp4'), {
+    stem: 'drone_serra',
+    fps: 60,
+    ext: 'mp4',
+    seamlessLoop: false,
+  });
+  assert.equal(normalizeLibraryStemKey('drone_serra_loop_60fps.mp4'), 'drone_serra');
+  assert.equal(normalizeCanonicalLibraryStemKey('drone_serra_loop_60fps (1).mp4'), 'drone_serra');
+
+  // Non-loop request ignores _loop_60fps.mp4, while seamlessLoop=true matches _loop_60fps.mp4 exclusively
+  const files = [
+    { id: 'src', name: 'clip.mp4', size: '1000000' },
+    { id: 'std_60', name: 'clip_60fps.mp4', size: '2000000' },
+    { id: 'loop_60', name: 'clip_loop_60fps.mp4', size: '2100000' },
+  ];
+  const stdPick = pickBestInterpolatedDriveMatch({
+    files,
+    sourceFileName: 'clip.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    seamlessLoop: false,
+  });
+  assert.equal(stdPick.bestMatch?.id, 'std_60');
+  assert.equal(stdPick.bestMatch?.seamlessLoop, false);
+
+  const loopPick = pickBestInterpolatedDriveMatch({
+    files,
+    sourceFileName: 'clip.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    seamlessLoop: true,
+  });
+  assert.equal(loopPick.bestMatch?.id, 'loop_60');
+  assert.equal(loopPick.bestMatch?.seamlessLoop, true);
+
+  // When seamlessLoop=true and only non-loop exists, do not treat std_60 as exact loop match
+  const onlyStd = pickBestInterpolatedDriveMatch({
+    files: [files[0], files[1]],
+    sourceFileName: 'clip.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    seamlessLoop: true,
+  });
+  assert.equal(onlyStd.bestMatch, null);
+  assert.equal(onlyStd.alternateMatch, null);
+});
+
+test('Colab single & worker snippets support seamlessLoop and pass Python ast.parse', () => {
+  const loopJob: VideoJob = {
+    ...sampleJob,
+    seamlessLoop: true,
+    targetFps: 60,
+    multiplier: 2,
+  };
+  const singlePy = buildColabSnippet(loopJob, 'https://fluxo.example.com');
+  assert.match(singlePy, /SEAMLESS_LOOP = True/);
+  assert.match(singlePy, /create_seamless_loop_bridge_part/);
+  assert.match(singlePy, /_loop_tag = "_loop" if SEAMLESS_LOOP else ""/);
+  assert.match(singlePy, /\{_stem\}\{_loop_tag\}_\{_fps_lbl\}fps/);
+
+  const workerPy = buildColabWorkerSnippet('https://fluxo.example.com');
+  assert.match(workerPy, /create_seamless_loop_bridge_part_w/);
+  assert.match(workerPy, /seamless_loop = bool\(job\.get\("seamlessLoop", False\)\)/);
+
+  const pyCheck = spawnSync(
+    'python3',
+    [
+      '-c',
+      'import ast, sys; ast.parse(sys.stdin.read())',
+    ],
+    { input: singlePy, encoding: 'utf8' }
+  );
+  assert.equal(pyCheck.status, 0, pyCheck.stderr);
+
+  const pyWorkerCheck = spawnSync(
+    'python3',
+    [
+      '-c',
+      'import ast, sys; ast.parse(sys.stdin.read())',
+    ],
+    { input: workerPy, encoding: 'utf8' }
+  );
+  assert.equal(pyWorkerCheck.status, 0, pyWorkerCheck.stderr);
+});
+
 
 
