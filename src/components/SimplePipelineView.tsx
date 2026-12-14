@@ -22,7 +22,9 @@ import type {
   CreateJobPayload,
   GoogleUserInfo,
   InterpolationEngine,
+  JobStatus,
   OutputCodec,
+  PipelineStage,
   VideoJob,
   WorkerStatus,
 } from '../types/interpolation';
@@ -30,6 +32,7 @@ import { GoogleSignInButton } from './GoogleSignInButton';
 import { VideoMonitor } from './VideoMonitor';
 import { VideoTrimEditor } from './VideoTrimEditor';
 import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
+import { isJobEffectivelyCompleted } from '../utils/firestoreDocHelpers';
 import {
   getBrowserNotificationPermission,
   requestBrowserNotificationPermission,
@@ -251,6 +254,13 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       logsRef.current.scrollTop = logsRef.current.scrollHeight;
     }
   }, [showLogs, job.logs.length]);
+
+  const effectivelyCompleted = isJobEffectivelyCompleted(job);
+  const effectiveStatus: JobStatus = effectivelyCompleted ? 'completed' : job.status;
+  const effectiveStage: PipelineStage = effectivelyCompleted ? 'completed' : job.stage;
+  const effectiveProgress = effectivelyCompleted ? 100 : job.progressPercent;
+  const effectiveQueuedForWorker = effectivelyCompleted ? false : Boolean(job.queuedForWorker);
+  const isEffectiveRunning = effectiveStatus === 'running';
 
   const trimInfo = normalizeTrimRange(job.durationSec, job.trimStartSec, job.trimEndSec);
   const effectiveDurationSec = trimInfo.enabled ? trimInfo.effectiveDurationSec : job.durationSec;
@@ -528,12 +538,13 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
   const pipelineSteps = calculateInterpolationSteps({
     hasUploadedSource: job.hasUploadedSource,
+    hasUploadedResult: job.hasUploadedResult,
     uploading,
     uploadPercent: uploadPct,
-    queuedForWorker: job.queuedForWorker,
-    status: job.status,
-    stage: job.stage,
-    progressPercent: job.progressPercent,
+    queuedForWorker: effectiveQueuedForWorker,
+    status: effectiveStatus,
+    stage: effectiveStage,
+    progressPercent: effectiveProgress,
   });
 
   return (
@@ -578,7 +589,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
             <button
               type="button"
-              disabled={!isLoggedIn || uploading || job.status === 'running'}
+              disabled={!isLoggedIn || uploading || isEffectiveRunning}
               title={!isLoggedIn ? 'Entre com sua conta Google para enviar um vídeo' : undefined}
               onClick={() => {
                 if (fileInputRef.current) fileInputRef.current.value = '';
@@ -685,7 +696,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              if (isLoggedIn && !uploading && job.status !== 'running') setDragOver(true);
+              if (isLoggedIn && !uploading && !isEffectiveRunning) setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
             onDrop={(e) => {
@@ -695,7 +706,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 setUploadErr('Entre com sua conta Google antes de enviar um vídeo.');
                 return;
               }
-              if (uploading || job.status === 'running') return;
+              if (uploading || isEffectiveRunning) return;
               const dropped = e.dataTransfer.files?.[0] ?? null;
               if (dropped) void handleFilePicked(dropped);
             }}
@@ -711,7 +722,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           >
             <button
               type="button"
-              disabled={uploading || job.status === 'running' || (!isLoggedIn && colabBusy)}
+              disabled={uploading || isEffectiveRunning || (!isLoggedIn && colabBusy)}
               onClick={() => {
                 if (!isLoggedIn) {
                   void onGoogleConnect?.();
@@ -867,7 +878,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   <button
                     key={mult}
                     type="button"
-                    disabled={job.status === 'running'}
+                    disabled={isEffectiveRunning}
                     onClick={() => handleMultiplierChange(mult)}
                     className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold tabular-nums transition-all whitespace-nowrap disabled:opacity-50 ${
                       job.multiplier === mult
@@ -884,7 +895,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               </span>
             </div>
 
-            {job.queuedForWorker || job.status === 'running' ? (
+            {effectiveQueuedForWorker || isEffectiveRunning ? (
               <button
                 type="button"
                 disabled={canceling}
@@ -932,7 +943,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               data-testid="seamless-loop-toggle"
               aria-checked={Boolean(job.seamlessLoop)}
               aria-label="Loop contínuo (interpolar fim para início)"
-              disabled={job.status === 'running' || savingConfig}
+              disabled={isEffectiveRunning || savingConfig}
               onClick={() => void runSaveConfig({ seamlessLoop: !job.seamlessLoop })}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
                 job.seamlessLoop
@@ -964,7 +975,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 previewLoading={drivePreviewLoading}
                 canLoadDrivePreview={Boolean(!effectiveTrimPreviewUrl && googleAccessToken && job.sourceDriveFileId)}
                 onLoadDrivePreview={() => void handleLoadDrivePreview()}
-                disabled={job.status === 'running' || Boolean(job.queuedForWorker)}
+                disabled={isEffectiveRunning || effectiveQueuedForWorker}
                 saving={savingConfig}
                 hasExistingResult={job.hasUploadedResult}
                 onApplyTrim={async (startSec, endSec) => {
@@ -994,7 +1005,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               </div>
               <select
                 id="adv-codec"
-                disabled={job.status === 'running'}
+                disabled={isEffectiveRunning}
                 value={job.codec}
                 onChange={(e) => void runSaveConfig({ codec: e.target.value as OutputCodec })}
                 className="w-full sm:w-64 rounded-xl border border-indigo-300/[0.16] bg-[#070B1A] px-3.5 py-2 text-xs font-medium text-white transition-colors focus:border-indigo-400/70 focus:outline-none disabled:opacity-60"
@@ -1045,7 +1056,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               <input
                 id="job-history-title"
                 type="text"
-                disabled={job.status === 'running'}
+                disabled={isEffectiveRunning}
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onBlur={commitTitleChange}
@@ -1062,7 +1073,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
           {startErr && <p className="mt-3 text-xs font-medium text-rose-400">{startErr}</p>}
 
-          {!workerStatus.connected && job.hasUploadedSource && job.status === 'waiting_colab' && (
+          {!workerStatus.connected && job.hasUploadedSource && effectiveStatus === 'waiting_colab' && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.08] pt-3.5 text-xs text-slate-300">
               {googleUser ? (
                 <>
@@ -1132,7 +1143,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   </label>
                   <select
                     id="adv-engine"
-                    disabled={job.status === 'running'}
+                    disabled={isEffectiveRunning}
                     value={job.engine}
                     onChange={(e) => void runSaveConfig({ engine: e.target.value as InterpolationEngine })}
                     className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
@@ -1152,7 +1163,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   </label>
                   <select
                     id="adv-audio"
-                    disabled={job.status === 'running'}
+                    disabled={isEffectiveRunning}
                     value={job.audioMode}
                     onChange={(e) => void runSaveConfig({ audioMode: e.target.value as AudioMode })}
                     className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
@@ -1168,7 +1179,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   </label>
                   <select
                     id="adv-chunk"
-                    disabled={job.status === 'running'}
+                    disabled={isEffectiveRunning}
                     value={job.chunkDurationSec}
                     onChange={(e) => void runSaveConfig({ chunkDurationSec: Number(e.target.value) })}
                     className="w-full rounded-xl border border-indigo-300/[0.14] bg-[#070B1A] px-3 py-2 text-xs text-white transition-colors focus:border-indigo-400/70 focus:outline-none"
@@ -1211,53 +1222,53 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   <span
                     data-testid="quadro-2-status-span"
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap ${
-                      job.status === 'running'
+                      isEffectiveRunning
                         ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-                        : job.status === 'completed'
+                        : effectiveStatus === 'completed'
                           ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                          : job.status === 'error'
+                          : effectiveStatus === 'error'
                             ? 'border-rose-400/45 bg-rose-500/15 text-rose-200'
-                            : job.queuedForWorker
+                            : effectiveQueuedForWorker
                               ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
                               : isColabActive
                                 ? 'border-emerald-400/35 bg-emerald-950/35 text-emerald-300'
                                 : 'border-rose-500/45 bg-rose-600/20 text-rose-200'
                     }`}
                   >
-                    {job.status === 'running' && (
+                    {isEffectiveRunning && (
                       <span className="h-1.5 w-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)]" aria-hidden="true" />
                     )}
-                    {job.status === 'completed' && (
+                    {effectiveStatus === 'completed' && (
                       <CheckCircle2 className="h-3 w-3 text-emerald-400" aria-hidden="true" />
                     )}
-                    {job.status === 'error' && (
+                    {effectiveStatus === 'error' && (
                       <AlertCircle className="h-3 w-3 text-rose-400" aria-hidden="true" />
                     )}
-                    {job.status === 'running'
-                      ? `Colab ao vivo · ${job.progressPercent.toFixed(0)}%`
-                      : job.status === 'completed'
+                    {isEffectiveRunning
+                      ? `Colab ao vivo · ${effectiveProgress.toFixed(0)}%`
+                      : effectiveStatus === 'completed'
                         ? 'Concluído'
-                        : job.status === 'error'
+                        : effectiveStatus === 'error'
                           ? 'Erro no Colab'
-                          : job.queuedForWorker
+                          : effectiveQueuedForWorker
                             ? 'Na fila do Colab'
                             : isColabActive
                               ? 'Colab conectado'
                               : 'Desconectado do Colab'}
                   </span>
                 </div>
-                <p className={`mt-0.5 text-xs ${job.status === 'error' ? 'font-medium text-rose-400' : 'text-slate-400'}`}>
-                  {job.status === 'waiting_colab' && job.queuedForWorker
+                <p className={`mt-0.5 text-xs ${effectiveStatus === 'error' ? 'font-medium text-rose-400' : 'text-slate-400'}`}>
+                  {effectiveStatus === 'waiting_colab' && effectiveQueuedForWorker
                     ? 'Na fila aguardando o Google Colab iniciar...'
-                    : job.status === 'error'
+                    : effectiveStatus === 'error'
                       ? job.errorMessage || 'Erro reportado pelo Colab.'
-                      : getStageLabel(job.stage)}
+                      : getStageLabel(effectiveStage)}
                 </p>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {(job.status === 'running' || job.queuedForWorker) && browserNotifPerm === 'default' && (
+              {(isEffectiveRunning || effectiveQueuedForWorker) && browserNotifPerm === 'default' && (
                 <button
                   type="button"
                   data-testid="enable-browser-notif-btn"
@@ -1273,7 +1284,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   Avisar ao concluir
                 </button>
               )}
-              {onRecheckDrive && googleAccessToken && job.hasUploadedSource && !job.hasUploadedResult && !isDraft && (
+              {onRecheckDrive && googleAccessToken && job.hasUploadedSource && !effectivelyCompleted && !isDraft && (
                 <button
                   type="button"
                   data-testid="recheck-drive-btn"
@@ -1291,7 +1302,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   {checkingDrive ? 'Verificando...' : 'Verificar no Drive'}
                 </button>
               )}
-              {job.status === 'waiting_colab' ? (
+              {effectiveStatus === 'waiting_colab' ? (
                 <button
                   type="button"
                   disabled={isDraft}
@@ -1398,26 +1409,26 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                     : 'Processamento contínuo'}
               </span>
               <span className="font-mono text-lg font-semibold text-white tabular-nums">
-                {job.progressPercent.toFixed(1)}%
+                {effectiveProgress.toFixed(1)}%
               </span>
             </div>
             <div
               className="h-2.5 w-full overflow-hidden rounded-full bg-[#060917] ring-1 ring-indigo-300/[0.12]"
               role="progressbar"
-              aria-valuenow={Math.round(job.progressPercent)}
+              aria-valuenow={Math.round(effectiveProgress)}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-label="Progresso da interpolação"
             >
               <div
                 className={`h-full transition-all duration-300 ${
-                  job.status === 'error'
+                  effectiveStatus === 'error'
                     ? 'bg-rose-500'
-                    : job.status === 'completed'
+                    : effectiveStatus === 'completed'
                       ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
                       : 'bg-gradient-to-r from-indigo-500 via-sky-400 to-cyan-300'
                 }`}
-                style={{ width: `${Math.max(0, Math.min(100, job.progressPercent))}%` }}
+                style={{ width: `${Math.max(0, Math.min(100, effectiveProgress))}%` }}
               />
             </div>
           </div>
@@ -1429,7 +1440,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               <p className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
                 {isDraft
                   ? '—'
-                  : `${job.currentFrame.toLocaleString('pt-BR')} / ${job.totalTargetFrames.toLocaleString('pt-BR')}`}
+                  : `${(effectivelyCompleted ? job.totalTargetFrames : job.currentFrame).toLocaleString('pt-BR')} / ${job.totalTargetFrames.toLocaleString('pt-BR')}`}
               </p>
             </div>
             <div className="py-2 sm:px-4">
@@ -1441,7 +1452,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             <div className="py-2 sm:px-4">
               <p className="text-[11px] text-slate-400">Restante (ETA)</p>
               <p className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
-                {formatEta(job.etaSeconds)}
+                {formatEta(effectivelyCompleted ? 0 : job.etaSeconds)}
               </p>
             </div>
             <div className="py-2 sm:pl-4">
@@ -1464,7 +1475,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 {showLogs ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                 Logs do Colab em tempo real ({job.logs.length})
               </button>
-              {job.status === 'running' && (
+              {isEffectiveRunning && (
                 <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-sky-300">
                   <span className="h-1.5 w-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)]" aria-hidden="true" />
                   Sincronizado
@@ -1527,10 +1538,10 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         trimStartSec={job.trimStartSec}
         trimEndSec={job.trimEndSec}
         chunkDurationSec={job.chunkDurationSec}
-        status={job.status}
-        queuedForWorker={Boolean(job.queuedForWorker)}
+        status={effectiveStatus}
+        queuedForWorker={effectiveQueuedForWorker}
         hasUploadedSource={job.hasUploadedSource}
-        hasUploadedResult={job.hasUploadedResult}
+        hasUploadedResult={job.hasUploadedResult || effectivelyCompleted}
         sourceUrl={job.sourceUrl}
         resultUrl={job.resultUrl}
         resultFileName={job.resultFileName}

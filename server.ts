@@ -466,8 +466,34 @@ function isHistoryPersistableJob(job: Partial<VideoJob> | null | undefined): boo
     job.status === 'completed' ||
     job.status === 'error' ||
     Boolean(job.queuedForWorker) ||
-    Boolean(job.hasUploadedResult)
+    Boolean(job.hasUploadedResult) ||
+    Boolean(job.resultDriveFileId) ||
+    Boolean(job.resultUrl) ||
+    Boolean(job.importedToHistory)
   );
+}
+
+function normalizeServerJobCompletion(job: VideoJob): VideoJob {
+  const hasResult =
+    job.status === 'completed' ||
+    job.stage === 'completed' ||
+    Boolean(job.hasUploadedResult) ||
+    Boolean(job.resultDriveFileId) ||
+    Boolean(job.resultUrl);
+  if (!hasResult) return job;
+  const totalFrames = Math.max(1, job.totalTargetFrames || 1);
+  return {
+    ...job,
+    hasUploadedResult: true,
+    status: 'completed',
+    stage: 'completed',
+    queuedForWorker: false,
+    progressPercent: 100,
+    etaSeconds: 0,
+    currentFrame: Math.max(job.currentFrame || 0, totalFrames),
+    errorMessage: undefined,
+    completedAt: job.completedAt || job.updatedAt || new Date().toISOString(),
+  };
 }
 
 function loadJobs(): VideoJob[] {
@@ -478,12 +504,14 @@ function loadJobs(): VideoJob[] {
       if (Array.isArray(parsed)) {
         const persistentOnly = parsed
           .filter((j) => isHistoryPersistableJob(j))
-          .map((j) => ({
-            ...j,
-            ownerId: String(j.ownerId),
-            chunkDurationSec: typeof j.chunkDurationSec === 'number' ? j.chunkDurationSec : 0,
-            seamlessLoop: Boolean(j.seamlessLoop),
-          }));
+          .map((j) =>
+            normalizeServerJobCompletion({
+              ...j,
+              ownerId: String(j.ownerId),
+              chunkDurationSec: typeof j.chunkDurationSec === 'number' ? j.chunkDurationSec : 0,
+              seamlessLoop: Boolean(j.seamlessLoop),
+            })
+          );
         if (persistentOnly.length !== parsed.length) {
           saveJobs(persistentOnly);
         }
@@ -542,7 +570,11 @@ function resolveKnownBaseUrls(req: Request): string[] {
 
 function applyProgressUpdate(job: VideoJob, body: ProgressWebhookPayload): VideoJob {
   const alreadyFinalized =
-    job.status === 'completed' && job.hasUploadedResult && body.status === 'running';
+    (job.status === 'completed' ||
+      job.hasUploadedResult ||
+      Boolean(job.resultDriveFileId) ||
+      Boolean(job.resultUrl)) &&
+    body.status === 'running';
   if (alreadyFinalized) {
     return job;
   }
@@ -556,7 +588,11 @@ function applyProgressUpdate(job: VideoJob, body: ProgressWebhookPayload): Video
   if (body.status) updated.status = body.status;
   if (body.stage) updated.stage = body.stage;
   if (typeof body.progressPercent === 'number' && Number.isFinite(body.progressPercent)) {
-    updated.progressPercent = Math.max(0, Math.min(100, Number(body.progressPercent.toFixed(1))));
+    const incomingPct = Math.max(0, Math.min(100, Number(body.progressPercent.toFixed(1))));
+    updated.progressPercent =
+      job.status === 'running' && updated.status === 'running'
+        ? Math.max(job.progressPercent || 0, incomingPct)
+        : incomingPct;
   }
   if (typeof body.currentFrame === 'number' && Number.isFinite(body.currentFrame)) {
     updated.currentFrame = Math.max(0, Math.round(body.currentFrame));
@@ -2733,7 +2769,18 @@ async function startServer() {
       trimEndSec: hydrateTrim.enabled ? hydrateTrim.endSec : undefined,
     });
 
-    const hydrated: VideoJob = {
+    const hydratedResultDriveId = isValidDriveId(raw.resultDriveFileId)
+      ? raw.resultDriveFileId.trim()
+      : undefined;
+    const hydratedResultUrl = typeof raw.resultUrl === 'string' && raw.resultUrl.trim() ? raw.resultUrl.trim() : undefined;
+    const hydratedCompleted =
+      raw.status === 'completed' ||
+      raw.stage === 'completed' ||
+      Boolean(raw.hasUploadedResult) ||
+      Boolean(hydratedResultDriveId) ||
+      Boolean(hydratedResultUrl);
+
+    const hydrated: VideoJob = normalizeServerJobCompletion({
       id: jobId,
       token,
       ownerId: identity.ownerId,
@@ -2741,15 +2788,15 @@ async function startServer() {
       fileName: typeof raw.fileName === 'string' && raw.fileName.trim() ? raw.fileName.trim().slice(0, 300) : 'video.mp4',
       fileSizeBytes: Math.max(0, Number(raw.fileSizeBytes) || 0),
       hasUploadedSource: Boolean(raw.hasUploadedSource),
-      hasUploadedResult: Boolean(raw.hasUploadedResult),
+      hasUploadedResult: hydratedCompleted || Boolean(raw.hasUploadedResult),
       storageMode: raw.storageMode === 'google_drive' ? 'google_drive' : raw.storageMode === 'server' ? 'server' : undefined,
       driveFolderId: isValidDriveId(raw.driveFolderId) ? raw.driveFolderId.trim() : undefined,
       sourceDriveFileId: isValidDriveId(raw.sourceDriveFileId) ? raw.sourceDriveFileId.trim() : undefined,
-      resultDriveFileId: isValidDriveId(raw.resultDriveFileId) ? raw.resultDriveFileId.trim() : undefined,
+      resultDriveFileId: hydratedResultDriveId,
       resultFileName: typeof raw.resultFileName === 'string' ? raw.resultFileName.slice(0, 300) : undefined,
       resultSizeBytes: typeof raw.resultSizeBytes === 'number' && raw.resultSizeBytes >= 0 ? raw.resultSizeBytes : undefined,
       sourceUrl: typeof raw.sourceUrl === 'string' ? raw.sourceUrl : undefined,
-      resultUrl: typeof raw.resultUrl === 'string' ? raw.resultUrl : undefined,
+      resultUrl: hydratedResultUrl,
       isDemo: false,
       width,
       height,
@@ -2770,22 +2817,21 @@ async function startServer() {
       importedToHistory: raw.importedToHistory === true ? true : undefined,
       chunkDurationSec: typeof raw.chunkDurationSec === 'number' ? Math.max(0, raw.chunkDurationSec) : 0,
       queuedForWorker: false,
-      status:
-        raw.status === 'completed' || raw.status === 'error'
-          ? raw.status
+      status: hydratedCompleted
+        ? 'completed'
+        : raw.status === 'error'
+          ? 'error'
           : 'waiting_colab',
-      stage:
-        raw.status === 'completed'
-          ? 'completed'
-          : raw.status === 'error'
-            ? 'error'
-            : 'idle',
-      progressPercent:
-        raw.status === 'completed'
-          ? 100
-          : typeof raw.progressPercent === 'number'
-            ? Math.max(0, Math.min(100, raw.progressPercent))
-            : 0,
+      stage: hydratedCompleted
+        ? 'completed'
+        : raw.status === 'error'
+          ? 'error'
+          : 'idle',
+      progressPercent: hydratedCompleted
+        ? 100
+        : typeof raw.progressPercent === 'number'
+          ? Math.max(0, Math.min(100, raw.progressPercent))
+          : 0,
       currentFrame: typeof raw.currentFrame === 'number' ? Math.max(0, Math.round(raw.currentFrame)) : 0,
       totalTargetFrames:
         typeof raw.totalTargetFrames === 'number' && raw.totalTargetFrames >= 1
@@ -2803,7 +2849,7 @@ async function startServer() {
       createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : now,
       updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : now,
       completedAt: typeof raw.completedAt === 'string' ? raw.completedAt : undefined,
-    };
+    });
 
     jobs = [hydrated, ...jobs];
     saveJobs(jobs);

@@ -182,5 +182,48 @@ test('sanitizeJobForFirestore and buildFirestoreUpdatePatch persist importedToHi
   assert.deepEqual(patchCleared.importedToHistory, sentinel);
 });
 
+test('fromFirestoreJobDoc and sanitizeJobForFirestore normalize stale 2% running docs that already have uploaded results', () => {
+  const restored = fromFirestoreJobDoc(
+    {
+      id: 'job_stale_2pct',
+      ownerUid: 'uid_firebase_1',
+      title: '1001172807 60fps',
+      fileName: '1001172807.mp4',
+      hasUploadedSource: true,
+      hasUploadedResult: false,
+      resultDriveFileId: 'drive_res_60',
+      status: 'running',
+      stage: 'connecting_gpu',
+      progressPercent: 2,
+      totalTargetFrames: 600,
+    },
+    'job_stale_2pct'
+  );
+
+  assert.equal(restored.status, 'completed');
+  assert.equal(restored.stage, 'completed');
+  assert.equal(restored.hasUploadedResult, true);
+  assert.equal(restored.progressPercent, 100);
+  assert.equal(restored.currentFrame, 600);
+  assert.equal(restored.etaSeconds, 0);
+
+  const sanitized = sanitizeJobForFirestore(
+    'uid_firebase_1',
+    {
+      ...baseJob,
+      status: 'running',
+      stage: 'connecting_gpu',
+      progressPercent: 2,
+      hasUploadedResult: true,
+      resultDriveFileId: 'drive_res_60',
+    },
+    { createdAt: 'TS1', updatedAt: 'TS2' }
+  );
+  assert.equal(sanitized.status, 'completed');
+  assert.equal(sanitized.stage, 'completed');
+  assert.equal(sanitized.progressPercent, 100);
+});
+
+
 
 

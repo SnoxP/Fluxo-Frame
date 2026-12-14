@@ -3,11 +3,18 @@ import assert from 'node:assert/strict';
 import type { VideoJob } from '../types/interpolation';
 import {
   buildAutoDriveReconcileKey,
+  findInterpolatedMatchFromDriveCache,
   inferMultiplierForTargetFps,
   shouldAutoReconcileJobFromDrive,
   shouldKeepLocalJobOverCloudSnapshot,
 } from './driveReconcile';
-import { GoogleDriveError, findExistingDriveAssetsForVideo } from './googleDrive';
+import {
+  type DriveLibraryFileEntry,
+  GoogleDriveError,
+  extractStemAndFpsFromFileName,
+  findExistingDriveAssetsForVideo,
+  pickBestInterpolatedDriveMatch,
+} from './googleDrive';
 
 const makeJob = (overrides: Partial<VideoJob> = {}): VideoJob => ({
   id: 'job_drive_reconcile_1',
@@ -313,5 +320,176 @@ test('findExistingDriveAssetsForVideo with allowInferBestMultiplier=false does n
     globalThis.fetch = originalFetch;
   }
 });
+
+test('shouldAutoReconcileJobFromDrive skips stuck 2% jobs that already carry resultDriveFileId or completed stage', () => {
+  assert.equal(
+    shouldAutoReconcileJobFromDrive({
+      job: makeJob({
+        status: 'running',
+        progressPercent: 2,
+        hasUploadedResult: false,
+        resultDriveFileId: 'drive_out_ready',
+      }),
+    }),
+    false
+  );
+  assert.equal(
+    shouldAutoReconcileJobFromDrive({
+      job: makeJob({
+        status: 'running',
+        stage: 'completed',
+        progressPercent: 2,
+      }),
+    }),
+    false
+  );
+});
+
+test('shouldKeepLocalJobOverCloudSnapshot protects higher running progress and newer error/waiting states against stale 2% snapshots', () => {
+  const localProgress45 = makeJob({
+    status: 'running',
+    progressPercent: 45,
+    updatedAt: '2026-12-10T10:02:00.000Z',
+  });
+  const staleServerTwoPct = makeJob({
+    status: 'running',
+    progressPercent: 2,
+    updatedAt: '2026-12-10T10:01:00.000Z',
+  });
+  assert.equal(shouldKeepLocalJobOverCloudSnapshot(localProgress45, staleServerTwoPct), true);
+
+  const localError = makeJob({
+    status: 'error',
+    progressPercent: 2,
+    updatedAt: '2026-12-10T10:03:00.000Z',
+  });
+  assert.equal(shouldKeepLocalJobOverCloudSnapshot(localError, staleServerTwoPct), true);
+});
+
+test('findInterpolatedMatchFromDriveCache reconciles stuck 2% jobs from loaded Drive library entries', () => {
+  const stuckJob = makeJob({
+    id: 'job_stuck_1',
+    fileName: '1001172807.mp4',
+    sourceFps: 30,
+    multiplier: 2,
+    targetFps: 60,
+    codec: 'h264',
+    status: 'running',
+    progressPercent: 2,
+    createdAt: '2026-12-10T10:00:00.000Z',
+    updatedAt: '2026-12-10T10:00:10.000Z',
+  });
+
+  const driveFiles: DriveLibraryFileEntry[] = [
+    {
+      id: 'drv_src_1',
+      name: '1001172807.mp4',
+      sizeBytes: 5_000_000,
+      mimeType: 'video/mp4',
+      folderId: 'folder_1',
+      createdTime: '2026-12-10T10:00:05.000Z',
+    },
+    {
+      id: 'drv_out_60',
+      name: '1001172807_60fps.mp4',
+      sizeBytes: 12_000_000,
+      mimeType: 'video/mp4',
+      folderId: 'folder_1',
+      createdTime: '2026-12-10T10:01:00.000Z',
+    },
+  ];
+
+  const match = findInterpolatedMatchFromDriveCache({
+    job: stuckJob,
+    driveFiles,
+    allowTimestampFallback: true,
+  });
+
+  assert.ok(match);
+  assert.equal(match.interpolatedMatch.id, 'drv_out_60');
+  assert.equal(match.sourceMatch?.id, 'drv_src_1');
+  assert.equal(match.inferredMultiplier, 2);
+});
+
+test('findInterpolatedMatchFromDriveCache uses timestamp-validated alternate fallback only for files created during or after the stalled run', () => {
+  const new4xRun = makeJob({
+    id: 'job_4x_newer',
+    fileName: '1001172790.mp4',
+    sourceFps: 30,
+    multiplier: 4,
+    targetFps: 120,
+    codec: 'h264',
+    status: 'running',
+    progressPercent: 2,
+    createdAt: '2026-12-10T10:00:00.000Z',
+    updatedAt: '2026-12-10T10:10:00.000Z',
+  });
+
+  const older2xFile: DriveLibraryFileEntry = {
+    id: 'drv_old_60',
+    name: '1001172790_60fps.mp4',
+    sizeBytes: 9_000_000,
+    mimeType: 'video/mp4',
+    folderId: 'folder_1',
+    createdTime: '2026-12-10T10:02:00.000Z',
+    modifiedTime: '2026-12-10T10:02:00.000Z',
+  };
+
+  assert.equal(
+    findInterpolatedMatchFromDriveCache({
+      job: new4xRun,
+      driveFiles: [older2xFile],
+      allowTimestampFallback: true,
+    }),
+    null
+  );
+
+  const gifFfprobeCorrectedFile: DriveLibraryFileEntry = {
+    id: 'drv_new_50',
+    name: '1001172790_50fps.mp4',
+    sizeBytes: 11_000_000,
+    mimeType: 'video/mp4',
+    folderId: 'folder_1',
+    createdTime: '2026-12-10T10:11:30.000Z',
+    modifiedTime: '2026-12-10T10:11:30.000Z',
+  };
+
+  const recovered = findInterpolatedMatchFromDriveCache({
+    job: new4xRun,
+    driveFiles: [older2xFile, gifFfprobeCorrectedFile],
+    allowTimestampFallback: true,
+  });
+
+  assert.ok(recovered);
+  assert.equal(recovered.interpolatedMatch.id, 'drv_new_50');
+  assert.equal(recovered.interpolatedMatch.parsedFps, 50);
+});
+
+test('extractStemAndFpsFromFileName and pickBestInterpolatedDriveMatch handle Drive (1) duplicate suffixes and looped stems', () => {
+  const parsed = extractStemAndFpsFromFileName('clip_demo_60fps (1).mp4');
+  assert.equal(parsed.stem, 'clip_demo');
+  assert.equal(parsed.fps, 60);
+
+  const matched = pickBestInterpolatedDriveMatch({
+    files: [
+      {
+        id: 'drv_out_loop',
+        name: 'clip_demo_loop_120fps.mp4',
+        size: '25000000',
+        mimeType: 'video/mp4',
+      },
+    ],
+    sourceFileName: 'clip_demo_loop_60fps.mp4',
+    targetFps: 120,
+    codec: 'h264',
+    multiplier: 2,
+    seamlessLoop: true,
+    sourceFps: 60,
+    sourceFpsKnown: true,
+  });
+
+  assert.equal(matched.bestMatch?.id, 'drv_out_loop');
+});
+
 
 

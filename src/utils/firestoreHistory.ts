@@ -25,6 +25,8 @@ import {
   formatErrorForColabLog,
   fromFirestoreJobDoc,
   isHistoryVisibleJob,
+  isJobEffectivelyCompleted,
+  normalizeJobCompletionState,
   sanitizeJobForFirestore,
   sortJobsNewestFirst,
 } from './firestoreDocHelpers';
@@ -34,6 +36,8 @@ export {
   formatErrorForColabLog,
   fromFirestoreJobDoc,
   isHistoryVisibleJob,
+  isJobEffectivelyCompleted,
+  normalizeJobCompletionState,
   sanitizeJobForFirestore,
   sortJobsNewestFirst,
 };

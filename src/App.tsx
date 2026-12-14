@@ -67,7 +67,9 @@ import {
 import {
   AI_STUDIO_RUNNING_RECONCILE_MS,
   buildAutoDriveReconcileKey,
+  findInterpolatedMatchFromDriveCache,
   inferMultiplierForTargetFps,
+  isTimestampCompatibleAlternateMatch,
   shouldAutoReconcileJobFromDrive,
   shouldKeepLocalJobOverCloudSnapshot,
 } from './utils/driveReconcile';
@@ -82,6 +84,8 @@ import {
   deleteJobFromFirestore,
   formatErrorForColabLog,
   isHistoryVisibleJob,
+  isJobEffectivelyCompleted,
+  normalizeJobCompletionState,
   sortJobsNewestFirst,
   subscribeUserJobs,
   testFirestoreConnection,
@@ -645,7 +649,7 @@ export default function App() {
         const now = Date.now();
         if (!firestoreBaselineDoneRef.current) {
           for (const cj of visibleCloudJobs) {
-            if (cj.status === 'completed' && !sessionColabStartedIdsRef.current.has(cj.id)) {
+            if (isJobEffectivelyCompleted(cj) && !sessionColabStartedIdsRef.current.has(cj.id)) {
               knownCompletedJobIdsRef.current.add(cj.id);
             }
           }
@@ -700,7 +704,8 @@ export default function App() {
         setJobs([]);
         return;
       }
-      for (const sJob of serverList) {
+      const normalizedList = serverList.map(normalizeJobCompletionState);
+      for (const sJob of normalizedList) {
         hydratedServerIdsRef.current.add(sJob.id);
       }
       setJobs((prev) => {
@@ -710,7 +715,7 @@ export default function App() {
             byId.set(p.id, p);
           }
         }
-        for (const sJob of serverList) {
+        for (const sJob of normalizedList) {
           const isVisible = isHistoryVisibleJob(sJob);
           if (!isVisible && !sessionJobIdsRef.current.has(sJob.id)) {
             continue;
@@ -722,20 +727,30 @@ export default function App() {
               syncedCloudIdsRef.current.add(sJob.id);
               void createJobInFirestore(uid, sJob).catch(() => {});
             }
-          } else if (
-            !shouldKeepLocalJobOverCloudSnapshot(existing, sJob) &&
-            (sJob.status === 'running' ||
-              Date.parse(sJob.updatedAt) > Date.parse(existing.updatedAt) ||
-              (sJob.hasUploadedResult && !existing.hasUploadedResult) ||
-              (sJob.hasUploadedSource && !existing.hasUploadedSource))
-          ) {
-            byId.set(sJob.id, sJob);
-            if (
-              isVisible &&
-              ((sJob.hasUploadedSource && !existing.hasUploadedSource) ||
-                (sJob.hasUploadedResult && !existing.hasUploadedResult))
-            ) {
-              scheduleFirestoreSync(sJob, true);
+          } else {
+            const sDone = isJobEffectivelyCompleted(sJob);
+            const existingDone = isJobEffectivelyCompleted(existing);
+            const sNewer = Date.parse(sJob.updatedAt) > Date.parse(existing.updatedAt);
+            const shouldAdoptServer =
+              !shouldKeepLocalJobOverCloudSnapshot(existing, sJob) &&
+              ((sDone && !existingDone) ||
+                sNewer ||
+                (sJob.status === 'running' &&
+                  existing.status === 'running' &&
+                  sJob.progressPercent > existing.progressPercent) ||
+                (sJob.hasUploadedResult && !existing.hasUploadedResult) ||
+                (sJob.hasUploadedSource && !existing.hasUploadedSource));
+            if (shouldAdoptServer) {
+              byId.set(sJob.id, sJob);
+              if (
+                isVisible &&
+                ((sJob.hasUploadedSource && !existing.hasUploadedSource) ||
+                  (sJob.hasUploadedResult && !existing.hasUploadedResult) ||
+                  (sDone && !existingDone) ||
+                  (sJob.status === 'error' && existing.status !== 'error'))
+              ) {
+                scheduleFirestoreSync(sJob, true);
+              }
             }
           }
         }
@@ -808,7 +823,7 @@ export default function App() {
   }, [authHeaders, mergeServerJobsIfLoggedIn]);
 
   const hasActiveOrQueuedJobs = useMemo(
-    () => jobs.some((j) => j.status === 'running' || j.queuedForWorker),
+    () => jobs.some((j) => !isJobEffectivelyCompleted(j) && (j.status === 'running' || j.queuedForWorker)),
     [jobs]
   );
 
@@ -816,7 +831,7 @@ export default function App() {
   useEffect(() => {
     if (!googleUser) return;
     for (const job of jobs) {
-      if (job.status === 'completed') {
+      if (isJobEffectivelyCompleted(job)) {
         if (knownCompletedJobIdsRef.current.has(job.id)) continue;
         knownCompletedJobIdsRef.current.add(job.id);
         if (suppressCompletionNotifyIdsRef.current.has(job.id)) {
@@ -899,7 +914,9 @@ export default function App() {
 
       sse.addEventListener('job_updated', (ev) => {
         try {
-          const updated = JSON.parse((ev as MessageEvent).data) as VideoJob;
+          const updated = normalizeJobCompletionState(
+            JSON.parse((ev as MessageEvent).data) as VideoJob
+          );
           if (!googleUserRef.current) {
             return;
           }
@@ -907,14 +924,19 @@ export default function App() {
             return;
           }
           hydratedServerIdsRef.current.add(updated.id);
+          let accepted = true;
           setJobs((prev) => {
-            const exists = prev.some((j) => j.id === updated.id);
-            if (exists) {
+            const existing = prev.find((j) => j.id === updated.id);
+            if (existing && shouldKeepLocalJobOverCloudSnapshot(existing, updated)) {
+              accepted = false;
+              return prev;
+            }
+            if (existing) {
               return prev.map((j) => (j.id === updated.id ? updated : j));
             }
             return sortJobsNewestFirst([updated, ...prev]);
           });
-          if (!uploadingJobIdsRef.current.has(updated.id)) {
+          if (accepted && !uploadingJobIdsRef.current.has(updated.id)) {
             scheduleFirestoreSync(updated, updated.status !== 'running');
           }
         } catch {
@@ -2396,6 +2418,26 @@ export default function App() {
         let matchedSourceId = targetJob.sourceDriveFileId ?? assets.sourceMatch?.id;
         let matchedFolderId = matchedInterpolated?.folderId ?? targetJob.driveFolderId ?? folderId;
 
+        if (!matchedInterpolated && opts?.silentIfNone === true && targetJob.status === 'running') {
+          const alternateCandidates =
+            assets.alternateMatches ??
+            (assets.alternateInterpolatedMatch ? [assets.alternateInterpolatedMatch] : []);
+          const compatibleAlternate = alternateCandidates.find((candidate) =>
+            isTimestampCompatibleAlternateMatch(targetJob, candidate)
+          );
+          if (compatibleAlternate) {
+            matchedInterpolated = compatibleAlternate;
+            matchedMultiplier =
+              inferMultiplierForTargetFps({
+                parsedFps: compatibleAlternate.parsedFps,
+                sourceFps: targetJob.sourceFps,
+                fallbackMultiplier: targetJob.multiplier,
+              }) ?? targetJob.multiplier;
+            matchedFolderId =
+              compatibleAlternate.folderId ?? targetJob.driveFolderId ?? folderId;
+          }
+        }
+
         if (!matchedInterpolated) {
           const historyHit = await findExistingInterpolatedJobInHistory({
             fileName: targetJob.fileName,
@@ -2423,7 +2465,7 @@ export default function App() {
         const latestSnapshot = jobsRef.current.find((j) => j.id === targetJob.id);
         if (
           !latestSnapshot ||
-          latestSnapshot.hasUploadedResult ||
+          isJobEffectivelyCompleted(latestSnapshot) ||
           latestSnapshot.targetFps !== targetJob.targetFps ||
           latestSnapshot.codec !== targetJob.codec ||
           latestSnapshot.multiplier !== targetJob.multiplier ||
@@ -2435,7 +2477,14 @@ export default function App() {
         }
 
         if (matchedInterpolated) {
-          if (targetJob.status !== 'running' && !sessionColabStartedIdsRef.current.has(targetJob.id)) {
+          const isBackgroundRecover =
+            Boolean(opts?.silentIfNone) &&
+            !sessionColabStartedIdsRef.current.has(targetJob.id) &&
+            targetJob.id !== activeJobIdRef.current;
+          if (
+            isBackgroundRecover ||
+            (targetJob.status !== 'running' && !sessionColabStartedIdsRef.current.has(targetJob.id))
+          ) {
             suppressCompletionNotifyIdsRef.current.add(targetJob.id);
           }
           await applyExistingInterpolatedDriveResult({
@@ -2448,10 +2497,12 @@ export default function App() {
             multiplier: matchedMultiplier,
             fallbackCodec: targetJob.codec,
           });
-          setDriveDuplicateWarning({
-            jobId: targetJob.id,
-            message: `Aviso: o vídeo já interpolado "${matchedInterpolated.name}" (${matchedInterpolated.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto na saída do site.`,
-          });
+          if (!opts?.silentIfNone || targetJob.id === activeJobIdRef.current) {
+            setDriveDuplicateWarning({
+              jobId: targetJob.id,
+              message: `Aviso: o vídeo já interpolado "${matchedInterpolated.name}" (${matchedInterpolated.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto na saída do site.`,
+            });
+          }
           return true;
         }
 
@@ -2494,12 +2545,14 @@ export default function App() {
           return false;
         }
         if (err instanceof GoogleDriveError && err.status === 403) {
-          setDriveDuplicateWarning({
-            jobId: targetJob.id,
-            message:
-              'Sua conexão Google atual não tem permissão para listar os vídeos no seu Drive. Atualize a permissão abaixo para carregar o vídeo já interpolado.',
-            needsDriveScopeRefresh: true,
-          });
+          if (!opts?.silentIfNone || targetJob.id === activeJobIdRef.current) {
+            setDriveDuplicateWarning({
+              jobId: targetJob.id,
+              message:
+                'Sua conexão Google atual não tem permissão para listar os vídeos no seu Drive. Atualize a permissão abaixo para carregar o vídeo já interpolado.',
+              needsDriveScopeRefresh: true,
+            });
+          }
           return false;
         }
         if (!opts?.silentIfNone) {
@@ -2522,43 +2575,162 @@ export default function App() {
     ]
   );
 
-  // Automatically reconcile active non-completed jobs (including stuck 2% jobs restored from Firestore) with Drive
+  // Fast batch reconcile of ALL non-completed jobs (including stuck 2% cards in Histórico) from loaded Drive library cache
   useEffect(() => {
-    if (restoringGoogleOAuth || !googleAccessToken || !activeJob) return;
+    if (restoringGoogleOAuth || !googleAccessToken || driveLibraryFiles.length === 0) return;
 
     const isAiStudioHost = isAiStudioUrl(window.location.origin);
-    const runCheckIfEligible = () => {
-      const latest = jobsRef.current.find((j) => j.id === activeJob.id);
-      if (!latest) return;
-      const runningLocallyInSession = sessionColabStartedIdsRef.current.has(latest.id);
+    const eligibleMatches: Array<{ job: VideoJob; hit: NonNullable<ReturnType<typeof findInterpolatedMatchFromDriveCache>> }> = [];
+
+    for (const job of jobs) {
+      if (autoDriveInFlightIdsRef.current.has(job.id)) continue;
+      const runningLocallyInSession = sessionColabStartedIdsRef.current.has(job.id);
       if (
         !shouldAutoReconcileJobFromDrive({
-          job: latest,
+          job,
           workerConnected: workerStatus.connected,
           runningLocallyInSession,
           isAiStudioHost,
         })
       ) {
-        return;
+        continue;
+      }
+      const hit = findInterpolatedMatchFromDriveCache({
+        job,
+        driveFiles: driveLibraryFiles,
+        allowTimestampFallback: job.status === 'running',
+      });
+      if (hit) {
+        eligibleMatches.push({ job, hit });
+      }
+    }
+
+    if (eligibleMatches.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const { job, hit } of eligibleMatches) {
+        if (cancelled) break;
+        if (autoDriveInFlightIdsRef.current.has(job.id)) continue;
+        const latest = jobsRef.current.find((j) => j.id === job.id);
+        if (!latest || isJobEffectivelyCompleted(latest)) continue;
+
+        autoDriveInFlightIdsRef.current.add(job.id);
+        try {
+          if (!sessionColabStartedIdsRef.current.has(job.id) && job.id !== activeJobIdRef.current) {
+            suppressCompletionNotifyIdsRef.current.add(job.id);
+          }
+          await applyExistingInterpolatedDriveResult({
+            jobId: job.id,
+            interpolatedMatch: hit.interpolatedMatch,
+            sourceDriveFileId: latest.sourceDriveFileId ?? hit.sourceMatch?.id,
+            sourceFileName: latest.fileName,
+            sourceSizeBytes: latest.fileSizeBytes,
+            driveFolderId: hit.folderId ?? latest.driveFolderId,
+            multiplier: hit.inferredMultiplier,
+            fallbackCodec: latest.codec,
+          });
+          if (!cancelled && job.id === activeJobIdRef.current) {
+            setDriveDuplicateWarning({
+              jobId: job.id,
+              message: `Aviso: o vídeo já interpolado "${hit.interpolatedMatch.name}" (${hit.interpolatedMatch.parsedFps} fps) foi encontrado no seu Google Drive e carregado direto na saída do site.`,
+            });
+          }
+        } catch {
+          // Fallback full Drive API reconcile below handles any edge cases
+        } finally {
+          autoDriveInFlightIdsRef.current.delete(job.id);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    applyExistingInterpolatedDriveResult,
+    driveLibraryFiles,
+    googleAccessToken,
+    jobs,
+    restoringGoogleOAuth,
+    workerStatus.connected,
+  ]);
+
+  // Automatically reconcile all eligible non-completed jobs (active + stuck 2% jobs in Histórico) with Drive API
+  const hasRunningJobs = useMemo(
+    () => jobs.some((j) => j.status === 'running' && !isJobEffectivelyCompleted(j)),
+    [jobs]
+  );
+
+  useEffect(() => {
+    if (restoringGoogleOAuth || !googleAccessToken || jobs.length === 0) return;
+
+    const isAiStudioHost = isAiStudioUrl(window.location.origin);
+    let cancelled = false;
+
+    const runBatchCheck = async () => {
+      const snapshot = [...jobsRef.current];
+      const activeId = activeJobIdRef.current;
+      snapshot.sort((a, b) => {
+        if (a.id === activeId && b.id !== activeId) return -1;
+        if (b.id === activeId && a.id !== activeId) return 1;
+        if (a.status === 'running' && b.status !== 'running') return -1;
+        if (b.status === 'running' && a.status !== 'running') return 1;
+        return 0;
+      });
+
+      const candidates: VideoJob[] = [];
+      const now = Date.now();
+      for (const candidate of snapshot) {
+        if (autoDriveInFlightIdsRef.current.has(candidate.id)) continue;
+        const runningLocallyInSession = sessionColabStartedIdsRef.current.has(candidate.id);
+        if (
+          !shouldAutoReconcileJobFromDrive({
+            job: candidate,
+            nowMs: now,
+            workerConnected: workerStatus.connected,
+            runningLocallyInSession,
+            isAiStudioHost,
+          })
+        ) {
+          continue;
+        }
+        const key = buildAutoDriveReconcileKey(candidate);
+        const cooldownMs = candidate.status === 'running' ? AI_STUDIO_RUNNING_RECONCILE_MS : 120_000;
+        const lastCheckedAt = autoDriveCheckRef.current.get(key) ?? 0;
+        if (now - lastCheckedAt < cooldownMs) continue;
+        autoDriveCheckRef.current.set(key, now);
+        candidates.push(candidate);
       }
 
-      const key = buildAutoDriveReconcileKey(latest);
-      const now = Date.now();
-      const cooldownMs = latest.status === 'running' ? AI_STUDIO_RUNNING_RECONCILE_MS : 120_000;
-      const lastCheckedAt = autoDriveCheckRef.current.get(key) ?? 0;
-      if (now - lastCheckedAt < cooldownMs) return;
-
-      autoDriveCheckRef.current.set(key, now);
-      void recheckDriveAssetsForJob(latest.id, googleAccessToken, { silentIfNone: true });
+      for (const candidate of candidates) {
+        if (cancelled) break;
+        await recheckDriveAssetsForJob(candidate.id, googleAccessToken, { silentIfNone: true });
+      }
     };
 
-    runCheckIfEligible();
-    if (activeJob.status === 'running' && !activeJob.hasUploadedResult) {
-      const timer = setInterval(runCheckIfEligible, AI_STUDIO_RUNNING_RECONCILE_MS);
-      return () => clearInterval(timer);
+    void runBatchCheck();
+    if (hasRunningJobs) {
+      const timer = setInterval(() => {
+        void runBatchCheck();
+      }, AI_STUDIO_RUNNING_RECONCILE_MS);
+      return () => {
+        cancelled = true;
+        clearInterval(timer);
+      };
     }
-    return undefined;
-  }, [activeJob, googleAccessToken, recheckDriveAssetsForJob, restoringGoogleOAuth, workerStatus.connected]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeJobId,
+    googleAccessToken,
+    hasRunningJobs,
+    jobs.length,
+    recheckDriveAssetsForJob,
+    restoringGoogleOAuth,
+    workerStatus.connected,
+  ]);
 
   const handleGoogleConnectRef = useRef<(() => Promise<void>) | null>(null);
   handleGoogleConnectRef.current = async () => {
@@ -3222,32 +3394,39 @@ export default function App() {
                     </div>
 
                     <div className="flex items-center shrink-0">
-                      <span className="inline-flex items-center gap-2 rounded-xl border border-indigo-300/[0.15] bg-[#0B1022]/90 px-3.5 py-2 text-xs font-semibold shadow-sm whitespace-nowrap">
-                        {displayedJob.status === 'running' && (
-                          <span className="inline-flex items-center gap-1.5 text-sky-300">
-                            <span className="h-2 w-2 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]" aria-hidden="true" />
-                            Processando ({displayedJob.progressPercent.toFixed(0)}%)
+                      {(() => {
+                        const headerEffectiveStatus = isJobEffectivelyCompleted(displayedJob)
+                          ? 'completed'
+                          : displayedJob.status;
+                        return (
+                          <span className="inline-flex items-center gap-2 rounded-xl border border-indigo-300/[0.15] bg-[#0B1022]/90 px-3.5 py-2 text-xs font-semibold shadow-sm whitespace-nowrap">
+                            {headerEffectiveStatus === 'running' && (
+                              <span className="inline-flex items-center gap-1.5 text-sky-300">
+                                <span className="h-2 w-2 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]" aria-hidden="true" />
+                                Processando ({displayedJob.progressPercent.toFixed(0)}%)
+                              </span>
+                            )}
+                            {headerEffectiveStatus === 'completed' && (
+                              <span className="inline-flex items-center gap-1.5 text-emerald-400">
+                                <CheckCircle2 className="h-4 w-4" />
+                                {getStatusLabel(headerEffectiveStatus)}
+                              </span>
+                            )}
+                            {headerEffectiveStatus === 'waiting_colab' && (
+                              <span className="inline-flex items-center gap-1.5 text-amber-300">
+                                <Clock className="h-4 w-4" />
+                                {displayedJob.queuedForWorker ? 'Na fila do Colab' : getStatusLabel(headerEffectiveStatus)}
+                              </span>
+                            )}
+                            {headerEffectiveStatus === 'error' && (
+                              <span className="inline-flex items-center gap-1.5 text-rose-400">
+                                <AlertCircle className="h-4 w-4" />
+                                {getStatusLabel(headerEffectiveStatus)}
+                              </span>
+                            )}
                           </span>
-                        )}
-                        {displayedJob.status === 'completed' && (
-                          <span className="inline-flex items-center gap-1.5 text-emerald-400">
-                            <CheckCircle2 className="h-4 w-4" />
-                            {getStatusLabel(displayedJob.status)}
-                          </span>
-                        )}
-                        {displayedJob.status === 'waiting_colab' && (
-                          <span className="inline-flex items-center gap-1.5 text-amber-300">
-                            <Clock className="h-4 w-4" />
-                            {displayedJob.queuedForWorker ? 'Na fila do Colab' : getStatusLabel(displayedJob.status)}
-                          </span>
-                        )}
-                        {displayedJob.status === 'error' && (
-                          <span className="inline-flex items-center gap-1.5 text-rose-400">
-                            <AlertCircle className="h-4 w-4" />
-                            {getStatusLabel(displayedJob.status)}
-                          </span>
-                        )}
-                      </span>
+                        );
+                      })()}
                     </div>
                   </div>
                 )}

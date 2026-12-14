@@ -71,6 +71,52 @@ function sanitizeLogsForFirestore(logs: LogEntry[] | undefined): LogEntry[] {
   return out;
 }
 
+export function isJobEffectivelyCompleted(
+  job:
+    | Pick<VideoJob, 'status' | 'stage' | 'hasUploadedResult' | 'resultDriveFileId' | 'resultUrl'>
+    | null
+    | undefined
+): boolean {
+  if (!job) return false;
+  return (
+    job.status === 'completed' ||
+    job.stage === 'completed' ||
+    Boolean(job.hasUploadedResult) ||
+    Boolean(typeof job.resultDriveFileId === 'string' && job.resultDriveFileId.trim()) ||
+    Boolean(typeof job.resultUrl === 'string' && job.resultUrl.trim())
+  );
+}
+
+export function normalizeJobCompletionState(job: VideoJob): VideoJob {
+  if (!isJobEffectivelyCompleted(job)) {
+    return job;
+  }
+  const totalFrames = Math.max(1, job.totalTargetFrames || 1);
+  const needsUpdate =
+    job.status !== 'completed' ||
+    job.stage !== 'completed' ||
+    !job.hasUploadedResult ||
+    job.progressPercent < 100 ||
+    Boolean(job.queuedForWorker) ||
+    job.etaSeconds !== 0 ||
+    job.currentFrame < totalFrames;
+  if (!needsUpdate) {
+    return job;
+  }
+  return {
+    ...job,
+    hasUploadedResult: true,
+    status: 'completed',
+    stage: 'completed',
+    queuedForWorker: false,
+    progressPercent: 100,
+    etaSeconds: 0,
+    currentFrame: Math.max(job.currentFrame || 0, totalFrames),
+    errorMessage: undefined,
+    completedAt: job.completedAt || job.updatedAt || new Date().toISOString(),
+  };
+}
+
 export function sanitizeJobForFirestore(
   uid: string,
   job: VideoJob,
@@ -79,9 +125,36 @@ export function sanitizeJobForFirestore(
   const mult: 2 | 4 | 8 = job.multiplier === 4 || job.multiplier === 8 ? job.multiplier : 2;
   const engine = VALID_ENGINES.has(job.engine) ? job.engine : 'rife-v4.25';
   const codec = VALID_CODECS.has(job.codec) ? job.codec : 'h264';
-  const status = VALID_STATUSES.has(job.status) ? job.status : 'waiting_colab';
-  const stage = VALID_STAGES.has(job.stage) ? job.stage : 'idle';
+  const rawStatus = VALID_STATUSES.has(job.status) ? job.status : 'waiting_colab';
+  const rawStage = VALID_STAGES.has(job.stage) ? job.stage : 'idle';
   const audioMode = job.audioMode === 'mute' ? 'mute' : 'copy';
+
+  const resultDriveFileId = clampOptionalStr(job.resultDriveFileId, 200);
+  const resultUrl = clampOptionalStr(job.resultUrl, 500);
+  const effectiveCompleted =
+    rawStatus === 'completed' ||
+    rawStage === 'completed' ||
+    Boolean(job.hasUploadedResult) ||
+    Boolean(resultDriveFileId) ||
+    Boolean(resultUrl);
+
+  const status = effectiveCompleted ? 'completed' : rawStatus;
+  const stage = effectiveCompleted ? 'completed' : rawStage;
+  const hasUploadedResult = Boolean(job.hasUploadedResult) || Boolean(resultDriveFileId) || Boolean(resultUrl);
+  const totalTargetFrames =
+    typeof job.totalTargetFrames === 'number' && Number.isFinite(job.totalTargetFrames)
+      ? Math.max(1, Math.round(job.totalTargetFrames))
+      : 1;
+  const currentFrame = effectiveCompleted
+    ? totalTargetFrames
+    : typeof job.currentFrame === 'number' && Number.isFinite(job.currentFrame)
+      ? Math.max(0, Math.round(job.currentFrame))
+      : 0;
+  const progressPercent = effectiveCompleted
+    ? 100
+    : typeof job.progressPercent === 'number' && Number.isFinite(job.progressPercent)
+      ? Math.max(0, Math.min(100, Number(job.progressPercent.toFixed(1))))
+      : 0;
 
   const docData: Record<string, unknown> = {
     id: clampStr(job.id, 'job_unknown', 64),
@@ -94,7 +167,7 @@ export function sanitizeJobForFirestore(
         ? Math.max(0, Math.min(1099511627776, Math.round(job.fileSizeBytes)))
         : 0,
     hasUploadedSource: Boolean(job.hasUploadedSource),
-    hasUploadedResult: Boolean(job.hasUploadedResult),
+    hasUploadedResult,
     width:
       typeof job.width === 'number' && Number.isFinite(job.width)
         ? Math.max(1, Math.min(16384, Math.round(job.width)))
@@ -136,22 +209,15 @@ export function sanitizeJobForFirestore(
     seamlessLoop: Boolean(job.seamlessLoop),
     status,
     stage,
-    progressPercent:
-      typeof job.progressPercent === 'number' && Number.isFinite(job.progressPercent)
-        ? Math.max(0, Math.min(100, Number(job.progressPercent.toFixed(1))))
-        : 0,
-    currentFrame:
-      typeof job.currentFrame === 'number' && Number.isFinite(job.currentFrame)
-        ? Math.max(0, Math.round(job.currentFrame))
-        : 0,
-    totalTargetFrames:
-      typeof job.totalTargetFrames === 'number' && Number.isFinite(job.totalTargetFrames)
-        ? Math.max(1, Math.round(job.totalTargetFrames))
-        : 1,
+    progressPercent,
+    currentFrame,
+    totalTargetFrames,
     processingFps:
-      typeof job.processingFps === 'number' && Number.isFinite(job.processingFps)
-        ? Math.max(0, Number(job.processingFps.toFixed(1)))
-        : 0,
+      effectiveCompleted
+        ? 0
+        : typeof job.processingFps === 'number' && Number.isFinite(job.processingFps)
+          ? Math.max(0, Number(job.processingFps.toFixed(1)))
+          : 0,
     logs: sanitizeLogsForFirestore(job.logs),
     createdAt: timestamps.createdAt,
     updatedAt: timestamps.updatedAt,
@@ -164,7 +230,6 @@ export function sanitizeJobForFirestore(
   if (driveFolderId) docData.driveFolderId = driveFolderId;
   const sourceDriveFileId = clampOptionalStr(job.sourceDriveFileId, 200);
   if (sourceDriveFileId) docData.sourceDriveFileId = sourceDriveFileId;
-  const resultDriveFileId = clampOptionalStr(job.resultDriveFileId, 200);
   if (resultDriveFileId) docData.resultDriveFileId = resultDriveFileId;
   const resultFileName = clampOptionalStr(job.resultFileName, 300);
   if (resultFileName) docData.resultFileName = resultFileName;
@@ -173,12 +238,11 @@ export function sanitizeJobForFirestore(
   }
   const sourceUrl = clampOptionalStr(job.sourceUrl, 500);
   if (sourceUrl) docData.sourceUrl = sourceUrl;
-  const resultUrl = clampOptionalStr(job.resultUrl, 500);
   if (resultUrl) docData.resultUrl = resultUrl;
   if (job.importedToHistory === true) {
     docData.importedToHistory = true;
   }
-  if (typeof job.queuedForWorker === 'boolean') {
+  if (typeof job.queuedForWorker === 'boolean' && !effectiveCompleted) {
     docData.queuedForWorker = job.queuedForWorker;
   }
   const rawTrimStart =
@@ -208,7 +272,9 @@ export function sanitizeJobForFirestore(
   if (typeof job.totalParts === 'number' && Number.isFinite(job.totalParts)) {
     docData.totalParts = Math.max(1, Math.round(job.totalParts));
   }
-  if (job.etaSeconds === null) {
+  if (effectiveCompleted) {
+    docData.etaSeconds = 0;
+  } else if (job.etaSeconds === null) {
     docData.etaSeconds = null;
   } else if (typeof job.etaSeconds === 'number' && Number.isFinite(job.etaSeconds)) {
     docData.etaSeconds = Math.max(0, Math.round(job.etaSeconds));
@@ -229,7 +295,7 @@ export function sanitizeJobForFirestore(
   } else if (typeof job.vramTotalMb === 'number' && Number.isFinite(job.vramTotalMb)) {
     docData.vramTotalMb = Math.max(0, job.vramTotalMb);
   }
-  const errorMessage = clampOptionalStr(job.errorMessage, 1000);
+  const errorMessage = effectiveCompleted ? undefined : clampOptionalStr(job.errorMessage, 1000);
   if (errorMessage) docData.errorMessage = errorMessage;
   const completedAt = clampOptionalStr(job.completedAt, 64);
   if (completedAt) docData.completedAt = completedAt;
@@ -292,7 +358,14 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
       ? (raw.stage as VideoJob['stage'])
       : 'idle';
 
-  return {
+  const resultDriveFileId =
+    typeof raw.resultDriveFileId === 'string' && raw.resultDriveFileId.trim()
+      ? raw.resultDriveFileId.trim()
+      : undefined;
+  const resultUrl =
+    typeof raw.resultUrl === 'string' && raw.resultUrl.trim() ? raw.resultUrl.trim() : undefined;
+
+  const job: VideoJob = {
     id: typeof raw.id === 'string' && raw.id ? raw.id : docId,
     token: typeof raw.token === 'string' ? raw.token : '',
     ownerId: typeof raw.ownerUid === 'string' ? raw.ownerUid : undefined,
@@ -300,18 +373,18 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
     fileName: typeof raw.fileName === 'string' ? raw.fileName : 'video.mp4',
     fileSizeBytes: typeof raw.fileSizeBytes === 'number' ? raw.fileSizeBytes : 0,
     hasUploadedSource: Boolean(raw.hasUploadedSource),
-    hasUploadedResult: Boolean(raw.hasUploadedResult),
+    hasUploadedResult: Boolean(raw.hasUploadedResult) || Boolean(resultDriveFileId) || Boolean(resultUrl),
     storageMode:
       raw.storageMode === 'google_drive' || raw.storageMode === 'server'
         ? raw.storageMode
         : undefined,
     driveFolderId: typeof raw.driveFolderId === 'string' ? raw.driveFolderId : undefined,
     sourceDriveFileId: typeof raw.sourceDriveFileId === 'string' ? raw.sourceDriveFileId : undefined,
-    resultDriveFileId: typeof raw.resultDriveFileId === 'string' ? raw.resultDriveFileId : undefined,
+    resultDriveFileId,
     resultFileName: typeof raw.resultFileName === 'string' ? raw.resultFileName : undefined,
     resultSizeBytes: typeof raw.resultSizeBytes === 'number' ? raw.resultSizeBytes : undefined,
     sourceUrl: typeof raw.sourceUrl === 'string' ? raw.sourceUrl : undefined,
-    resultUrl: typeof raw.resultUrl === 'string' ? raw.resultUrl : undefined,
+    resultUrl,
     isDemo: false,
     width: typeof raw.width === 'number' ? raw.width : 1920,
     height: typeof raw.height === 'number' ? raw.height : 1080,
@@ -350,6 +423,8 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
     updatedAt: toIsoString(raw.updatedAt),
     completedAt: typeof raw.completedAt === 'string' ? raw.completedAt : undefined,
   };
+
+  return normalizeJobCompletionState(job);
 }
 
 export function sortJobsNewestFirst(list: VideoJob[]): VideoJob[] {

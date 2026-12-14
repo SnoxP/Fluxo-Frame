@@ -13,7 +13,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { VideoJob } from '../types/interpolation';
+import type { JobStatus, VideoJob } from '../types/interpolation';
+import { isJobEffectivelyCompleted } from '../utils/firestoreDocHelpers';
 import { getStatusLabel, isGifFileName } from '../utils/interpolation';
 import {
   type DriveFileThumbMeta,
@@ -349,10 +350,11 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
   const filteredJobs = useMemo(() => {
     const q = query.trim().toLowerCase();
     return jobs.filter((job) => {
+      const effectiveStatus: JobStatus = isJobEffectivelyCompleted(job) ? 'completed' : job.status;
       const matchesFilter =
         filter === 'all' ||
-        (filter === 'active' && (job.status === 'running' || job.status === 'waiting_colab')) ||
-        (filter === 'completed' && job.status === 'completed');
+        (filter === 'active' && (effectiveStatus === 'running' || effectiveStatus === 'waiting_colab')) ||
+        (filter === 'completed' && effectiveStatus === 'completed');
       if (!matchesFilter) return false;
       if (!q) return true;
       return (
@@ -647,13 +649,16 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
               const thumbUrl = thumbMap[job.id];
               const isCompact3 = gridMode === '3x3';
               const isGrid2 = gridMode === '2x2';
+              const effectiveStatus: JobStatus = isJobEffectivelyCompleted(job)
+                ? 'completed'
+                : job.status;
 
               const statusColorCls =
-                job.status === 'completed'
+                effectiveStatus === 'completed'
                   ? 'text-emerald-400'
-                  : job.status === 'running'
+                  : effectiveStatus === 'running'
                     ? 'text-sky-400'
-                    : job.status === 'error'
+                    : effectiveStatus === 'error'
                       ? 'text-rose-400'
                       : 'text-amber-300';
 
@@ -711,26 +716,26 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                           isCompact3 ? 'px-1 py-0.5 text-[9px]' : 'px-1.5 py-0.5 text-[10px]'
                         }`}
                       >
-                        {job.status === 'running' && (
+                        {effectiveStatus === 'running' && (
                           <span
                             className="h-1.5 w-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)]"
                             aria-hidden="true"
                           />
                         )}
-                        {job.status === 'completed' && (
+                        {effectiveStatus === 'completed' && (
                           <CheckCircle2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                         )}
-                        {job.status === 'waiting_colab' && (
+                        {effectiveStatus === 'waiting_colab' && (
                           <Clock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                         )}
-                        {job.status === 'error' && (
+                        {effectiveStatus === 'error' && (
                           <AlertCircle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                         )}
-                        {job.status === 'running'
+                        {effectiveStatus === 'running'
                           ? `${Math.round(job.progressPercent)}%`
                           : isCompact3
                             ? `${job.multiplier}x`
-                            : getStatusLabel(job.status)}
+                            : getStatusLabel(effectiveStatus)}
                       </span>
                     </div>
 

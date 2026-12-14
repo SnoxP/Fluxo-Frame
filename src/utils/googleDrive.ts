@@ -29,6 +29,8 @@ export interface DriveExistingFileMatch {
   sizeBytes: number;
   mimeType: string;
   folderId?: string;
+  createdTime?: string;
+  modifiedTime?: string;
 }
 
 export interface DriveInterpolatedFileMatch extends DriveExistingFileMatch {
@@ -59,6 +61,7 @@ export interface ExistingDriveVideoAssets {
   sourceMatch: DriveExistingFileMatch | null;
   interpolatedMatch: DriveInterpolatedFileMatch | null;
   alternateInterpolatedMatch: DriveInterpolatedFileMatch | null;
+  alternateMatches?: DriveInterpolatedFileMatch[];
   inferredMultiplier?: 2 | 4 | 8;
 }
 
@@ -93,7 +96,9 @@ export function extractStemAndFpsFromFileName(fileName: string): {
     return { stem: '', fps: null, ext };
   }
 
-  const fpsMatch = rawNoExt.match(/^(.*?)(?:[_\-\s]+|\s*\(\s*)(\d+(?:[.,]\d+)?)\s*fps\s*\)?$/i);
+  const fpsMatch = rawNoExt.match(
+    /^(.*?)(?:[_\-\s]+|\s*\(\s*)(\d+(?:[.,]\d+)?)\s*fps\s*\)?(?:\s*\(\d+\))?$/i
+  );
   if (fpsMatch && fpsMatch[1].trim()) {
     const parsedFps = Number(fpsMatch[2].replace(',', '.'));
     if (Number.isFinite(parsedFps) && parsedFps > 0 && parsedFps <= 2000) {
@@ -152,6 +157,8 @@ function toDriveMatch(f: DriveRawFileEntry): DriveExistingFileMatch {
     sizeBytes: Number.isFinite(rawSize) && rawSize > 0 ? Math.round(rawSize) : 0,
     mimeType: typeof f.mimeType === 'string' && f.mimeType ? f.mimeType : inferVideoMimeType(name),
     folderId: Array.isArray(f.parents) && f.parents[0] ? f.parents[0] : undefined,
+    ...(typeof f.createdTime === 'string' ? { createdTime: f.createdTime } : {}),
+    ...(typeof f.modifiedTime === 'string' ? { modifiedTime: f.modifiedTime } : {}),
   };
 }
 
@@ -195,6 +202,7 @@ export function pickBestInterpolatedDriveMatch(params: {
 }): {
   bestMatch: DriveInterpolatedFileMatch | null;
   alternateMatch: DriveInterpolatedFileMatch | null;
+  alternateMatches?: DriveInterpolatedFileMatch[];
   inferredMultiplier?: 2 | 4 | 8;
 } {
   const {
@@ -214,7 +222,7 @@ export function pickBestInterpolatedDriveMatch(params: {
   const wantLoop = Boolean(seamlessLoop);
   const cleanSourceName = sourceFileName.trim();
   const normalizedSourceName = cleanSourceName.normalize('NFC').toLowerCase();
-  const sourceParsed = extractStemAndFpsFromFileName(cleanSourceName);
+  const sourceParsed = parseInterpolatedOutputFileName(cleanSourceName);
   const normalizedSourceStem = sourceParsed.stem.normalize('NFC').toLowerCase();
 
   if (!normalizedSourceStem || !Array.isArray(files) || files.length === 0) {
@@ -358,6 +366,7 @@ export function pickBestInterpolatedDriveMatch(params: {
   return {
     bestMatch: null,
     alternateMatch: sorted[0] ?? null,
+    alternateMatches: sorted,
   };
 }
 
@@ -390,7 +399,7 @@ async function queryDriveFilesPage(
   const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
   const fields = includeExtendedFields
     ? 'nextPageToken,files(id,name,size,mimeType,parents,createdTime,modifiedTime,thumbnailLink)'
-    : 'nextPageToken,files(id,name,size,mimeType,parents)';
+    : 'nextPageToken,files(id,name,size,mimeType,parents,createdTime,modifiedTime)';
   const url = `${DRIVE_FILES_API}?q=${encodeURIComponent(query)}&orderBy=modifiedTime%20desc&fields=${fields}&pageSize=${pageSize}${tokenParam}`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -613,7 +622,7 @@ export async function findExistingDriveAssetsForVideo(
     return { sourceMatch: null, interpolatedMatch: null, alternateInterpolatedMatch: null };
   }
 
-  const parsedSource = extractStemAndFpsFromFileName(cleanName);
+  const parsedSource = parseInterpolatedOutputFileName(cleanName);
   const searchStem = parsedSource.stem || cleanName.replace(/\.[^.]+$/, '').trim();
   let collected: DriveRawFileEntry[] = [];
 
@@ -637,6 +646,7 @@ export async function findExistingDriveAssetsForVideo(
       sourceMatch,
       interpolatedMatch: interp.bestMatch,
       alternateInterpolatedMatch: interp.alternateMatch,
+      alternateMatches: interp.alternateMatches,
       inferredMultiplier: interp.inferredMultiplier,
     };
   };

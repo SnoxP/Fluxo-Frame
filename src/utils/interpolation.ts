@@ -235,6 +235,7 @@ function clampPercent(val: number): number {
 
 export function calculateInterpolationSteps(input: {
   hasUploadedSource: boolean;
+  hasUploadedResult?: boolean;
   uploading?: boolean;
   uploadPercent?: number;
   queuedForWorker?: boolean;
@@ -243,7 +244,10 @@ export function calculateInterpolationSteps(input: {
   progressPercent: number;
 }): InterpolationStepProgress[] {
   const pct = Math.max(0, Math.min(100, Number.isFinite(input.progressPercent) ? input.progressPercent : 0));
-  const isCompleted = input.status === 'completed' || input.stage === 'completed';
+  const isCompleted =
+    input.status === 'completed' ||
+    input.stage === 'completed' ||
+    Boolean(input.hasUploadedResult);
 
   // Step 1: Upload do vídeo
   const step1Percent = isCompleted
