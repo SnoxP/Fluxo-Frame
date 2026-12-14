@@ -6,7 +6,9 @@ import {
   buildLibraryCatalog,
   computeLibrarySummary,
   filterAndSortLibraryItems,
+  findHistoryJobForLibraryItem,
   formatInterpolatedStatusLabel,
+  getLibraryItemsMissingFromHistory,
   isSupportedLibraryMediaFile,
   normalizeCanonicalLibraryStemKey,
 } from './libraryCatalog';
@@ -375,4 +377,88 @@ test('buildLibraryCatalog tracks interpolationCount, distinguishes clean pairs f
   assert.equal(dupFiltered[1].kind, dupFiltered[2].kind);
   assert.equal(dupFiltered[3].kind, dupFiltered[4].kind);
 });
+
+test('findHistoryJobForLibraryItem and getLibraryItemsMissingFromHistory detect history coverage for drive_only and waiting_colab items', () => {
+  const hiddenDraftJob = makeJob({
+    id: 'job_hidden_draft',
+    title: 'Rascunho Local',
+    fileName: 'rascunho.mp4',
+    hasUploadedSource: true,
+    hasUploadedResult: false,
+    sourceUrl: '/api/jobs/job_hidden_draft/source',
+    status: 'waiting_colab',
+    importedToHistory: undefined,
+  });
+
+  const importedUploadJob = makeJob({
+    id: 'job_imported_upload',
+    title: 'Original Importado',
+    fileName: 'original_drive.mp4',
+    sourceDriveFileId: 'drv_orig_imported',
+    hasUploadedSource: true,
+    hasUploadedResult: false,
+    status: 'waiting_colab',
+    importedToHistory: true,
+  });
+
+  const completedJob = makeJob({
+    id: 'job_done_pair',
+    title: 'Par Concluído',
+    fileName: 'par.mp4',
+    sourceDriveFileId: 'drv_par_src',
+    resultDriveFileId: 'drv_par_out',
+    resultFileName: 'par_60fps.mp4',
+    hasUploadedSource: true,
+    hasUploadedResult: true,
+    status: 'completed',
+  });
+
+  const driveFiles: DriveLibraryFileEntry[] = [
+    {
+      id: 'drv_only_raw',
+      name: 'somente_drive_bruto.mp4',
+      sizeBytes: 2_000_000,
+      mimeType: 'video/mp4',
+      modifiedTime: '2026-10-06T09:00:00.000Z',
+    },
+    {
+      id: 'drv_only_interp',
+      name: 'somente_drive_60fps.mp4',
+      sizeBytes: 4_000_000,
+      mimeType: 'video/mp4',
+      modifiedTime: '2026-10-06T08:00:00.000Z',
+    },
+  ];
+
+  const jobs = [hiddenDraftJob, importedUploadJob, completedJob];
+  const catalog = buildLibraryCatalog({ jobs, driveFiles });
+
+  const hiddenItem = catalog.find((i) => i.jobId === 'job_hidden_draft');
+  const importedItem = catalog.find((i) => i.jobId === 'job_imported_upload');
+  const pairOutItem = catalog.find((i) => i.driveFileId === 'drv_par_out');
+  const pairSrcItem = catalog.find((i) => i.driveFileId === 'drv_par_src');
+  const driveOnlyRaw = catalog.find((i) => i.driveFileId === 'drv_only_raw');
+  const driveOnlyInterp = catalog.find((i) => i.driveFileId === 'drv_only_interp');
+
+  assert.ok(hiddenItem && importedItem && pairOutItem && pairSrcItem && driveOnlyRaw && driveOnlyInterp);
+  assert.equal(findHistoryJobForLibraryItem(hiddenItem, jobs), undefined);
+  assert.equal(findHistoryJobForLibraryItem(importedItem, jobs)?.id, 'job_imported_upload');
+  assert.equal(findHistoryJobForLibraryItem(pairOutItem, jobs)?.id, 'job_done_pair');
+  assert.equal(findHistoryJobForLibraryItem(pairSrcItem, jobs)?.id, 'job_done_pair');
+  assert.equal(findHistoryJobForLibraryItem(driveOnlyRaw, jobs), undefined);
+  assert.equal(findHistoryJobForLibraryItem(driveOnlyInterp, jobs), undefined);
+
+  const missing = getLibraryItemsMissingFromHistory(catalog, jobs);
+  assert.equal(missing.length, 3);
+  // Interpolated drive_only item comes first so source links resolve before standalone originals
+  assert.equal(missing[0].driveFileId, 'drv_only_interp');
+
+  // Once the hidden draft is marked importedToHistory, it leaves the missing list immediately
+  const updatedJobs = jobs.map((j) =>
+    j.id === 'job_hidden_draft' ? { ...j, importedToHistory: true } : j
+  );
+  assert.equal(findHistoryJobForLibraryItem(hiddenItem, updatedJobs)?.id, 'job_hidden_draft');
+  assert.equal(getLibraryItemsMissingFromHistory(catalog, updatedJobs).length, 2);
+});
+
 

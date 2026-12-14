@@ -29,6 +29,7 @@ const OPTIONAL_JOB_KEYS = [
   'chunkDurationSec',
   'trimStartSec',
   'trimEndSec',
+  'importedToHistory',
   'queuedForWorker',
   'currentPart',
   'totalParts',
@@ -174,6 +175,9 @@ export function sanitizeJobForFirestore(
   if (sourceUrl) docData.sourceUrl = sourceUrl;
   const resultUrl = clampOptionalStr(job.resultUrl, 500);
   if (resultUrl) docData.resultUrl = resultUrl;
+  if (job.importedToHistory === true) {
+    docData.importedToHistory = true;
+  }
   if (typeof job.queuedForWorker === 'boolean') {
     docData.queuedForWorker = job.queuedForWorker;
   }
@@ -326,6 +330,7 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
     trimStartSec: typeof raw.trimStartSec === 'number' ? raw.trimStartSec : undefined,
     trimEndSec: typeof raw.trimEndSec === 'number' ? raw.trimEndSec : undefined,
     seamlessLoop: Boolean(raw.seamlessLoop),
+    importedToHistory: typeof raw.importedToHistory === 'boolean' ? raw.importedToHistory : undefined,
     queuedForWorker: typeof raw.queuedForWorker === 'boolean' ? raw.queuedForWorker : undefined,
     status,
     stage,
@@ -355,14 +360,20 @@ export function sortJobsNewestFirst(list: VideoJob[]): VideoJob[] {
   });
 }
 
-export function isHistoryVisibleJob(job: Pick<VideoJob, 'isDemo' | 'status' | 'queuedForWorker' | 'hasUploadedResult'>): boolean {
+export function isHistoryVisibleJob(
+  job: Pick<
+    VideoJob,
+    'isDemo' | 'status' | 'queuedForWorker' | 'hasUploadedResult' | 'importedToHistory'
+  >
+): boolean {
   if (job.isDemo) return false;
   return (
     job.status === 'running' ||
     job.status === 'completed' ||
     job.status === 'error' ||
     Boolean(job.queuedForWorker) ||
-    Boolean(job.hasUploadedResult)
+    Boolean(job.hasUploadedResult) ||
+    Boolean(job.importedToHistory)
   );
 }
 

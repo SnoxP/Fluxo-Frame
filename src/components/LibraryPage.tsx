@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowUpRight,
+  CheckCircle2,
   Download,
   Film,
   Gauge,
+  History,
   LayoutGrid,
   Loader2,
   Lock,
@@ -32,7 +34,9 @@ import {
   buildLibraryCatalog,
   computeLibrarySummary,
   filterAndSortLibraryItems,
+  findHistoryJobForLibraryItem,
   formatInterpolatedStatusLabel,
+  getLibraryItemsMissingFromHistory,
 } from '../utils/libraryCatalog';
 import {
   extractFirstFrameFromDriveFile,
@@ -60,6 +64,12 @@ interface LibraryPageProps {
   onGoogleConnect: () => void;
   onOpenNewModal: () => void;
   onOpenInStudio: (item: LibraryVideoItem) => Promise<void>;
+  onImportToHistory: (item: LibraryVideoItem) => Promise<VideoJob>;
+  onImportAllToHistory: (
+    items: LibraryVideoItem[],
+    onProgress?: (done: number, total: number) => void
+  ) => Promise<{ importedJobs: number; coveredItems: number }>;
+  onOpenHistoryJob: (jobId: string) => void;
   onDeleteItem: (item: LibraryVideoItem, alsoDeleteFromDrive: boolean) => Promise<void>;
 }
 
@@ -107,6 +117,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onGoogleConnect,
   onOpenNewModal,
   onOpenInStudio,
+  onImportToHistory,
+  onImportAllToHistory,
+  onOpenHistoryJob,
   onDeleteItem,
 }) => {
   const [filter, setFilter] = useState<LibraryFilterMode>('all');
@@ -114,7 +127,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [query, setQuery] = useState('');
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
   const [downloadingItemId, setDownloadingItemId] = useState<string | null>(null);
+  const [importingItemId, setImportingItemId] = useState<string | null>(null);
+  const [importingAll, setImportingAll] = useState(false);
+  const [importBatchProgress, setImportBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionStatus, setActionStatus] = useState<string | null>(null);
 
   // Delete confirmation modal state
   const [pendingDeleteItem, setPendingDeleteItem] = useState<LibraryVideoItem | null>(null);
@@ -153,6 +170,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const filteredItems = useMemo(
     () => filterAndSortLibraryItems(catalogItems, { filter, query, sort }),
     [catalogItems, filter, query, sort]
+  );
+
+  const missingHistoryItems = useMemo(
+    () => getLibraryItemsMissingFromHistory(catalogItems, jobs),
+    [catalogItems, jobs]
   );
 
   const itemsRef = useRef<LibraryVideoItem[]>(catalogItems);
@@ -495,6 +517,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
   const handleOpenItem = async (item: LibraryVideoItem) => {
     setActionError(null);
+    setActionStatus(null);
     setOpeningItemId(item.id);
     try {
       await onOpenInStudio(item);
@@ -505,6 +528,51 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       );
     } finally {
       setOpeningItemId(null);
+    }
+  };
+
+  const handleImportToHistory = async (item: LibraryVideoItem) => {
+    setActionError(null);
+    setActionStatus(null);
+    setImportingItemId(item.id);
+    try {
+      await onImportToHistory(item);
+      setActionStatus(`"${item.title}" importado para o Histórico.`);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Não foi possível importar este vídeo para o Histórico.'
+      );
+    } finally {
+      setImportingItemId(null);
+    }
+  };
+
+  const handleImportAllMissing = async () => {
+    if (importingAll || missingHistoryItems.length === 0) return;
+    setActionError(null);
+    setActionStatus(null);
+    setImportingAll(true);
+    setImportBatchProgress({ done: 0, total: missingHistoryItems.length });
+    try {
+      const result = await onImportAllToHistory(catalogItems, (done, total) => {
+        setImportBatchProgress({ done, total });
+      });
+      if (result.coveredItems > 0) {
+        setActionStatus(
+          `${result.coveredItems} ${
+            result.coveredItems === 1 ? 'vídeo importado' : 'vídeos importados'
+          } para o Histórico.`
+        );
+      } else {
+        setActionStatus('Todos os vídeos da Biblioteca já estão no Histórico.');
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Não foi possível importar os vídeos para o Histórico.'
+      );
+    } finally {
+      setImportingAll(false);
+      setImportBatchProgress(null);
     }
   };
 
@@ -608,6 +676,24 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
         {isLoggedIn && (
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {missingHistoryItems.length > 0 && (
+              <button
+                type="button"
+                data-testid="library-import-all-btn"
+                disabled={importingAll || Boolean(importingItemId)}
+                onClick={() => void handleImportAllMissing()}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-3.5 py-2 text-xs font-semibold text-indigo-100 transition-colors hover:border-indigo-300/60 hover:bg-indigo-500/25 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap"
+              >
+                {importingAll ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-300" aria-hidden="true" />
+                ) : (
+                  <History className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+                )}
+                {importingAll && importBatchProgress
+                  ? `Importando ${importBatchProgress.done}/${importBatchProgress.total}...`
+                  : `Importar p/ Histórico (${missingHistoryItems.length})`}
+              </button>
+            )}
             <button
               type="button"
               data-testid="library-refresh-drive-btn"
@@ -667,6 +753,25 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             onClick={() => setActionError(null)}
             aria-label="Fechar aviso"
             className="rounded-lg p-1 text-rose-300/80 hover:bg-white/[0.06] hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {actionStatus && (
+        <div
+          role="status"
+          data-testid="library-action-status"
+          className="flex items-start gap-2.5 rounded-2xl border border-emerald-400/30 bg-emerald-950/30 p-4 text-xs text-emerald-100"
+        >
+          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+          <p className="flex-1 leading-relaxed">{actionStatus}</p>
+          <button
+            type="button"
+            onClick={() => setActionStatus(null)}
+            aria-label="Fechar confirmação"
+            className="rounded-lg p-1 text-emerald-300/80 hover:bg-white/[0.06] hover:text-white"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -850,6 +955,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
                 const isOpening = openingItemId === item.id;
                 const isDownloading = downloadingItemId === item.id;
+                const isImporting = importingItemId === item.id;
+                const historyJob = findHistoryJobForLibraryItem(item, jobs);
 
                 return (
                   <article
@@ -933,7 +1040,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                         {specParts.join(' · ')}
                       </p>
 
-                      <div className="mt-auto pt-3.5">
+                      <div className="mt-auto pt-3.5 space-y-2">
                         <div className="flex items-center gap-2 border-t border-indigo-300/[0.08] pt-3">
                         <button
                           type="button"
@@ -992,6 +1099,33 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                           <Trash2 className="h-4 w-4" aria-hidden="true" />
                         </button>
                         </div>
+
+                        {historyJob ? (
+                          <button
+                            type="button"
+                            data-testid="library-in-history-btn"
+                            onClick={() => onOpenHistoryJob(historyJob.id)}
+                            className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.08] px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:border-emerald-400/50 hover:bg-emerald-500/15 hover:text-white"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            No histórico · Abrir
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="library-import-history-btn"
+                            disabled={isImporting || importingAll}
+                            onClick={() => void handleImportToHistory(item)}
+                            className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-xl border border-indigo-400/28 bg-indigo-500/12 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition-colors hover:border-indigo-400/60 hover:bg-indigo-500/22 hover:text-white disabled:cursor-not-allowed disabled:opacity-55"
+                          >
+                            {isImporting ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+                            ) : (
+                              <History className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            )}
+                            {isImporting ? 'Importando...' : 'Importar para o Histórico'}
+                          </button>
+                        )}
                       </div>
                     </div>
                   </article>
@@ -1182,6 +1316,42 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   Excluir
                 </button>
+
+                {(() => {
+                  const previewHistoryJob = findHistoryJobForLibraryItem(previewItem, jobs);
+                  if (previewHistoryJob) {
+                    return (
+                      <button
+                        type="button"
+                        data-testid="library-preview-in-history-btn"
+                        onClick={() => {
+                          setPreviewItem(null);
+                          onOpenHistoryJob(previewHistoryJob.id);
+                        }}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-200 transition-colors hover:border-emerald-400/60 hover:text-white whitespace-nowrap"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        No histórico
+                      </button>
+                    );
+                  }
+                  return (
+                    <button
+                      type="button"
+                      data-testid="library-preview-import-history-btn"
+                      disabled={importingItemId === previewItem.id || importingAll}
+                      onClick={() => void handleImportToHistory(previewItem)}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-3.5 py-2 text-xs font-semibold text-indigo-100 transition-colors hover:border-indigo-300/60 hover:bg-indigo-500/25 hover:text-white disabled:opacity-55 whitespace-nowrap"
+                    >
+                      {importingItemId === previewItem.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <History className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {importingItemId === previewItem.id ? 'Importando...' : 'Importar p/ Histórico'}
+                    </button>
+                  );
+                })()}
 
                 <button
                   type="button"

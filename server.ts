@@ -1022,6 +1022,7 @@ async function startServer() {
       fileName?: string;
       fileSizeBytes?: number;
       reusedExistingDrive?: boolean;
+      importedToHistory?: boolean;
     };
 
     if (!isValidDriveId(body.driveFileId)) {
@@ -1075,6 +1076,12 @@ async function startServer() {
       trimStartSec: undefined,
       trimEndSec: undefined,
       isDemo: false,
+      importedToHistory:
+        typeof body.importedToHistory === 'boolean'
+          ? body.importedToHistory
+            ? true
+            : undefined
+          : job.importedToHistory,
       queuedForWorker: false,
       status: 'waiting_colab',
       stage: 'idle',
@@ -1202,6 +1209,7 @@ async function startServer() {
       trimStartSec?: number | null;
       trimEndSec?: number | null;
       title?: string;
+      importedToHistory?: boolean;
     };
 
     if (!isValidDriveId(body.driveFileId)) {
@@ -1319,6 +1327,12 @@ async function startServer() {
       sourceUrl: sourceDriveFileId ? undefined : job.sourceUrl,
       resultUrl: undefined,
       isDemo: false,
+      importedToHistory:
+        typeof body.importedToHistory === 'boolean'
+          ? body.importedToHistory
+            ? true
+            : undefined
+          : job.importedToHistory,
       queuedForWorker: false,
       status: 'completed',
       stage: 'completed',
@@ -2753,6 +2767,7 @@ async function startServer() {
       crf,
       audioMode: raw.audioMode === 'mute' ? 'mute' : 'copy',
       seamlessLoop: Boolean(raw.seamlessLoop),
+      importedToHistory: raw.importedToHistory === true ? true : undefined,
       chunkDurationSec: typeof raw.chunkDurationSec === 'number' ? Math.max(0, raw.chunkDurationSec) : 0,
       queuedForWorker: false,
       status:
@@ -2864,6 +2879,7 @@ async function startServer() {
       crf,
       audioMode: body.audioMode === 'mute' ? 'mute' : 'copy',
       seamlessLoop: Boolean(body.seamlessLoop),
+      importedToHistory: body.importedToHistory === true ? true : undefined,
       chunkDurationSec: typeof body.chunkDurationSec === 'number' ? Math.max(0, body.chunkDurationSec) : 0,
       status: 'waiting_colab',
       stage: 'idle',
@@ -2981,6 +2997,12 @@ async function startServer() {
       audioMode: patch.audioMode || existing.audioMode,
       seamlessLoop:
         patch.seamlessLoop !== undefined ? Boolean(patch.seamlessLoop) : Boolean(existing.seamlessLoop),
+      importedToHistory:
+        typeof patch.importedToHistory === 'boolean'
+          ? patch.importedToHistory
+            ? true
+            : undefined
+          : existing.importedToHistory,
       chunkDurationSec:
         typeof patch.chunkDurationSec === 'number'
           ? Math.max(0, patch.chunkDurationSec)

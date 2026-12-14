@@ -1247,6 +1247,44 @@ _http_session = requests.Session()
 _gpu_stats_cache = {"ts": 0.0, "val": ("GPU", 0, 0)}
 _nvenc_ok_cache = None
 _hb_state = {"active": False, "stage": "connecting_gpu", "pct": 5.0, "cur_frame": 0, "tot_frames": ${job.totalTargetFrames}, "fps": 0.0, "eta": None, "cur_part": None, "tot_parts": None, "source_fps": None, "result_drive_id": None, "result_file_name": None, "result_size_bytes": None}
+_async_http_lock = threading.Lock()
+_async_http_event = threading.Event()
+_async_http_pending = None
+_async_http_started = False
+_remote_cancel_requested = False
+
+def _async_http_worker():
+    global _async_http_pending, _remote_cancel_requested
+    while _hb_state["active"] or _async_http_pending is not None:
+        _async_http_event.wait(timeout=2.0)
+        _async_http_event.clear()
+        while True:
+            with _async_http_lock:
+                item = _async_http_pending
+                _async_http_pending = None
+            if item is None:
+                break
+            url, payload = item
+            try:
+                r = _http_session.post(url, json=payload, timeout=8)
+                if r.status_code != 404:
+                    r.raise_for_status()
+                    try:
+                        if r.json().get("canceled"):
+                            _remote_cancel_requested = True
+                    except ValueError:
+                        pass
+            except Exception:
+                pass
+
+def _enqueue_async_http(url, payload):
+    global _async_http_pending, _async_http_started
+    with _async_http_lock:
+        _async_http_pending = (url, payload)
+        if not _async_http_started:
+            _async_http_started = True
+            threading.Thread(target=_async_http_worker, daemon=True).start()
+    _async_http_event.set()
 
 def has_module(mod_name):
     try:
@@ -1563,7 +1601,7 @@ def _patch_rife_source(src):
         if depth_p == 0 and comma_pos != -1:
             a1 = src[arg_start:comma_pos].strip()
             a2 = src[comma_pos + 1:cur].strip()
-            out.append(f"float(ssim_matlab(({a1}).float(), ({a2}).float()))")
+            out.append(f"(0.0 if float(os.environ.get('FLUXO_SCENE_CUT_SSIM', '0')) <= 0.0 else float(ssim_matlab(({a1}).float(), ({a2}).float())))")
             idx = cur + 1
         else:
             out.append(marker)
@@ -1611,7 +1649,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
-            gop_str = str(max(12, min(48, int(round(self.fps * 0.25)))))
+            gop_str = str(max(12, min(60, int(round(self.fps * 0.5)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
                     enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
@@ -1764,7 +1802,7 @@ def detect_uhd_flag():
 
 def get_gpu_stats():
     now = time.time()
-    if _gpu_stats_cache["ts"] > 0 and (now - _gpu_stats_cache["ts"]) < 2.0:
+    if _gpu_stats_cache["ts"] > 0 and (now - _gpu_stats_cache["ts"]) < 4.0:
         return _gpu_stats_cache["val"]
     try:
         out = subprocess.check_output(
@@ -1944,19 +1982,19 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     fps_arg = f"{fps_val:.6f}".rstrip("0").rstrip(".")
     if codec == "prores":
         return [("CPU ProRes", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
-    gop_str = str(max(12, min(48, int(round(fps_val * 0.25)))))
+    gop_str = str(max(12, min(60, int(round(fps_val * 0.5)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "hevc_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx265", "-crf", str(crf), "-preset", "veryfast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
         candidates.append(("NVENC H.264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
-    candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+    candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
-def create_seamless_loop_bridge_part(parts_list, fps_str_val, exp_val, target_fps_val, model_dir_abs, fp16_opt, uhd_opt, target_codec, target_crf, use_nvenc, out_w, out_h, log_cb=None):
+def create_seamless_loop_bridge_part(parts_list, fps_str_val, exp_val, target_fps_val, model_dir_abs, fp16_opt, uhd_opt, target_codec, target_crf, use_nvenc, out_w, out_h, log_cb=None, target_timescale=None):
     import cv2
     import numpy as np
 
@@ -2103,7 +2141,8 @@ def create_seamless_loop_bridge_part(parts_list, fps_str_val, exp_val, target_fp
             bw, bh = int(out_w), int(out_h)
 
         fps_arg = f"{float(target_fps_val):.6f}"
-        gop_arg = str(max(24, min(120, int(round(float(target_fps_val))))))
+        gop_arg = str(max(12, min(60, int(round(float(target_fps_val) * 0.5)))))
+        ts_args = ["-video_track_timescale", str(int(target_timescale))] if target_timescale and int(target_timescale) > 0 else []
         base_ff = [
             "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
@@ -2113,12 +2152,12 @@ def create_seamless_loop_bridge_part(parts_list, fps_str_val, exp_val, target_fp
         if use_nvenc and target_codec != "hevc":
             codecs_to_try.append([
                 "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(target_crf), "-b:v", "0",
-                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
-            ])
+                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M", "-vsync", "cfr", "-r", fps_arg
+            ] + ts_args + [bridge_part_out])
         codecs_to_try.append([
-            "-c:v", "libx264", "-preset", "fast", "-crf", str(target_crf),
-            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
-        ])
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(target_crf), "-threads", "0",
+            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M", "-vsync", "cfr", "-r", fps_arg
+        ] + ts_args + [bridge_part_out])
 
         encoded = False
         for c_args in codecs_to_try:
@@ -2183,6 +2222,8 @@ class JobCanceledError(Exception):
 
 def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False, heartbeat_only=False, result_drive_id=None, result_file_name=None, result_size_bytes=None):
     global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line, _state_seq
+    if _remote_cancel_requested and status == "running":
+        raise JobCanceledError("Interpolação cancelada pelo usuário no site.")
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
         "connecting_gpu": "Conectando GPU",
@@ -2223,7 +2264,7 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
             _hb_state["tot_parts"] = tot_parts
         elif status in ("completed", "error"):
             _hb_state["active"] = False
-        if not heartbeat_only and not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+        if not heartbeat_only and not effective_log and (now_ts - _last_progress_log_ts) >= 2.0:
             effective_log = f"[{JOB_TITLE} · {ORIG_FILENAME}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
             _last_progress_log_ts = now_ts
         if effective_log and effective_log != _last_sent_log_line:
@@ -2271,7 +2312,7 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
         except Exception:
             pass
 
-        if status == "running" and not heartbeat_only and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
+        if status == "running" and not heartbeat_only and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 1.25:
             should_post_http = False
         else:
             _last_http_report_ts = now_ts
@@ -2305,6 +2346,11 @@ def report(stage, pct, current_frame=0, total_frames=${job.totalTargetFrames}, p
     if effective_log:
         payload["logMessage"] = effective_log
         payload["logLevel"] = level
+    if status == "running" and not force_ui and not heartbeat_only:
+        _enqueue_async_http(f"{API_BASE}/api/jobs/{JOB_ID}/progress", payload)
+        return
+    with _async_http_lock:
+        _async_http_pending = None
     max_attempts = 3 if status in ("completed", "error") else 1
     req_timeout = 20 if status in ("completed", "error") else 10
     for attempt_idx in range(max_attempts):
@@ -2419,9 +2465,9 @@ try:
         effective_chunk_sec <= 0
         and (meta["width"] * meta["height"]) < int(3840 * 2160 * 0.85)
         and est_norm_frames >= 90
-        and ((can_parallel_gpu and norm_dur >= 3.0) or norm_dur >= 90.0)
+        and ((can_parallel_gpu and norm_dur >= 16.0) or norm_dur >= 90.0)
     ):
-        effective_chunk_sec = max(10, int(math.ceil(norm_dur / 4))) if can_parallel_gpu else 45
+        effective_chunk_sec = max(12, int(math.ceil(norm_dur / 4))) if can_parallel_gpu else 45
 
     shutil.rmtree("parts_in", ignore_errors=True)
     shutil.rmtree("parts_out", ignore_errors=True)
@@ -2479,7 +2525,7 @@ try:
         norm_done = False
         if nvenc_ok:
             nvenc_cmd = norm_base + [
-                "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "14", "-b:v", "0",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "14", "-b:v", "0",
                 "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop)
             ] + norm_tail
             try:
@@ -2707,9 +2753,20 @@ try:
     if SEAMLESS_LOOP:
         def _loop_log(msg, lvl="info"):
             report("interpolating", 85.5, total_out_frames, total_out_frames, 0.0, 0, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] {msg}", level=lvl, cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+        loop_timescale = None
+        try:
+            _first_out = next((ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0), None)
+            if _first_out:
+                _tb_str = probe_media(_first_out).get("time_base") or ""
+                if "/" in _tb_str:
+                    _tb_parts = _tb_str.split("/", 1)
+                    if _tb_parts[0] == "1" and _tb_parts[1].isdigit():
+                        loop_timescale = int(_tb_parts[1])
+        except Exception:
+            loop_timescale = None
         extra_loop_frames = create_seamless_loop_bridge_part(
             parts, fps_str, EXP_FACTOR, target_fps_calc, abs_model_dir, fp16_flag, UHD_FLAG,
-            OUTPUT_CODEC, TARGET_CRF, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log
+            OUTPUT_CODEC, TARGET_CRF, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log, target_timescale=loop_timescale
         )
         if extra_loop_frames > 0:
             total_out_frames += extra_loop_frames
@@ -2726,7 +2783,7 @@ try:
             cf.write(f"file '{os.path.abspath(ip)}'\\n")
 
     can_stream_copy = False
-    if OUTPUT_CODEC in ("h264", "mov") and not SEAMLESS_LOOP:
+    if OUTPUT_CODEC in ("h264", "mov"):
         try:
             ip_metas = [probe_media(ip) for ip in interp_parts]
             first_m = ip_metas[0]
@@ -2961,6 +3018,43 @@ _http_session = requests.Session()
 _gpu_stats_cache = {"ts": 0.0, "val": ("GPU", 0, 0)}
 _nvenc_ok_cache = None
 _hb_state = {"active": False, "api_base": "", "job_id": "", "token": "", "video_title": "", "orig_name": "", "stage": "downloading_source", "pct": 10.0, "cur_frame": 0, "tot_frames": 1, "fps": 0.0, "eta": None, "cur_part": None, "tot_parts": None}
+_async_http_lock_w = threading.Lock()
+_async_http_event_w = threading.Event()
+_async_http_pending_w = None
+_async_http_started_w = False
+_remote_cancel_requested_w = False
+
+def _async_http_worker_w():
+    global _async_http_pending_w, _remote_cancel_requested_w
+    while True:
+        _async_http_event_w.wait(timeout=2.0)
+        _async_http_event_w.clear()
+        while True:
+            with _async_http_lock_w:
+                item = _async_http_pending_w
+                _async_http_pending_w = None
+            if item is None:
+                break
+            url, payload = item
+            try:
+                r = _http_session.post(url, json=payload, timeout=8)
+                r.raise_for_status()
+                try:
+                    if r.json().get("canceled"):
+                        _remote_cancel_requested_w = True
+                except ValueError:
+                    pass
+            except Exception:
+                pass
+
+def _enqueue_async_http_w(url, payload):
+    global _async_http_pending_w, _async_http_started_w
+    with _async_http_lock_w:
+        _async_http_pending_w = (url, payload)
+        if not _async_http_started_w:
+            _async_http_started_w = True
+            threading.Thread(target=_async_http_worker_w, daemon=True).start()
+    _async_http_event_w.set()
 
 def get_drive_token():
     global _cached_colab_drive_token
@@ -3166,7 +3260,7 @@ def _patch_rife_source(src):
         if depth_p == 0 and comma_pos != -1:
             a1 = src[arg_start:comma_pos].strip()
             a2 = src[comma_pos + 1:cur].strip()
-            out.append(f"float(ssim_matlab(({a1}).float(), ({a2}).float()))")
+            out.append(f"(0.0 if float(os.environ.get('FLUXO_SCENE_CUT_SSIM', '0')) <= 0.0 else float(ssim_matlab(({a1}).float(), ({a2}).float())))")
             idx = cur + 1
         else:
             out.append(marker)
@@ -3214,7 +3308,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
-            gop_str = str(max(12, min(48, int(round(self.fps * 0.25)))))
+            gop_str = str(max(12, min(60, int(round(self.fps * 0.5)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
                     enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
@@ -3367,7 +3461,7 @@ def detect_uhd_flag():
 
 def get_gpu_stats():
     now = time.time()
-    if _gpu_stats_cache["ts"] > 0 and (now - _gpu_stats_cache["ts"]) < 2.0:
+    if _gpu_stats_cache["ts"] > 0 and (now - _gpu_stats_cache["ts"]) < 4.0:
         return _gpu_stats_cache["val"]
     try:
         out = subprocess.check_output(
@@ -3547,19 +3641,19 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     fps_arg = f"{fps_val:.6f}".rstrip("0").rstrip(".")
     if codec == "prores":
         return [("CPU ProRes", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
-    gop_str = str(max(12, min(48, int(round(fps_val * 0.25)))))
+    gop_str = str(max(12, min(60, int(round(fps_val * 0.5)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
-            candidates.append(("NVENC HEVC", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "hevc_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
-        candidates.append(("CPU x265", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx265", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+            candidates.append(("NVENC HEVC", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "hevc_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
+        candidates.append(("CPU x265", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx265", "-crf", str(crf), "-preset", "veryfast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-maxrate", "45M", "-bufsize", "90M", "-tag:v", "hvc1"]))
         return candidates
     if has_nvenc_encoder():
         candidates.append(("NVENC H.264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
-    candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "fast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
+    candidates.append(("CPU x264", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"]))
     return candidates
 
-def create_seamless_loop_bridge_part_w(parts_list, fps_str_val, exp_val, target_fps_val, model_dir_abs, fp16_opt, uhd_opt, target_codec, target_crf, use_nvenc, out_w, out_h, log_cb=None):
+def create_seamless_loop_bridge_part_w(parts_list, fps_str_val, exp_val, target_fps_val, model_dir_abs, fp16_opt, uhd_opt, target_codec, target_crf, use_nvenc, out_w, out_h, log_cb=None, target_timescale=None):
     import cv2
     import numpy as np
 
@@ -3706,7 +3800,8 @@ def create_seamless_loop_bridge_part_w(parts_list, fps_str_val, exp_val, target_
             bw, bh = int(out_w), int(out_h)
 
         fps_arg = f"{float(target_fps_val):.6f}"
-        gop_arg = str(max(24, min(120, int(round(float(target_fps_val))))))
+        gop_arg = str(max(12, min(60, int(round(float(target_fps_val) * 0.5)))))
+        ts_args = ["-video_track_timescale", str(int(target_timescale))] if target_timescale and int(target_timescale) > 0 else []
         base_ff = [
             "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
@@ -3716,12 +3811,12 @@ def create_seamless_loop_bridge_part_w(parts_list, fps_str_val, exp_val, target_
         if use_nvenc and target_codec != "hevc":
             codecs_to_try.append([
                 "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", str(target_crf), "-b:v", "0",
-                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
-            ])
+                "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M", "-vsync", "cfr", "-r", fps_arg
+            ] + ts_args + [bridge_part_out])
         codecs_to_try.append([
-            "-c:v", "libx264", "-preset", "fast", "-crf", str(target_crf),
-            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-vsync", "cfr", "-r", fps_arg, bridge_part_out
-        ])
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(target_crf), "-threads", "0",
+            "-pix_fmt", "yuv420p", "-g", gop_arg, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M", "-vsync", "cfr", "-r", fps_arg
+        ] + ts_args + [bridge_part_out])
 
         encoded = False
         for c_args in codecs_to_try:
@@ -3879,6 +3974,8 @@ class JobCanceledError(Exception):
 
 def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_frame=0, total_frames=1, proc_fps=0.0, eta=None, log=None, level="info", status="running", cur_part=None, tot_parts=None, source_fps=None, error_message=None, force_ui=False, heartbeat_only=False):
     global _last_progress_log_ts, _last_http_report_ts, _last_sent_log_line
+    if _remote_cancel_requested_w and status == "running":
+        raise JobCanceledError("Interpolação cancelada pelo usuário no site.")
     gpu_name, vram_used, vram_total = get_gpu_stats()
     stage_names = {
         "downloading_source": "Baixando vídeo do site",
@@ -3913,7 +4010,7 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
             _hb_state["tot_parts"] = tot_parts
         elif status in ("completed", "error"):
             _hb_state["active"] = False
-        if not heartbeat_only and not effective_log and (now_ts - _last_progress_log_ts) >= 1.5:
+        if not heartbeat_only and not effective_log and (now_ts - _last_progress_log_ts) >= 2.0:
             effective_log = f"[{video_title} · {orig_name}] {stage_label}{part_txt}: {pct:.1f}% · {int(current_frame):,}/{int(total_frames):,} quadros · {float(proc_fps):.1f} fps · ETA {eta_txt} · {gpu_name} ({vram_txt})"
             _last_progress_log_ts = now_ts
         if effective_log and effective_log != _last_sent_log_line:
@@ -3924,7 +4021,7 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
                 del _colab_log_history[:-120]
         else:
             effective_log = None
-        if status == "running" and not heartbeat_only and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 0.85:
+        if status == "running" and not heartbeat_only and not force_ui and not effective_log and (now_ts - _last_http_report_ts) < 1.25:
             should_post_http = False
         else:
             _last_http_report_ts = now_ts
@@ -3958,6 +4055,11 @@ def report(api_base, job_id, token, video_title, orig_name, stage, pct, current_
     if effective_log:
         payload["logMessage"] = effective_log
         payload["logLevel"] = level
+    if status == "running" and not force_ui and not heartbeat_only:
+        _enqueue_async_http_w(f"{api_base}/api/jobs/{job_id}/progress", payload)
+        return
+    with _async_http_lock_w:
+        _async_http_pending_w = None
     max_attempts = 3 if status in ("completed", "error") else 1
     req_timeout = 20 if status in ("completed", "error") else 10
     for attempt_idx in range(max_attempts):
@@ -4027,6 +4129,8 @@ def process_job(job, api_base=API_BASE):
     output_video = f"output_interpolated.{output_ext}"
 
     try:
+        global _remote_cancel_requested_w
+        _remote_cancel_requested_w = False
         total_out_est = max(1, int(job.get("totalTargetFrames", 240)))
         with _report_lock:
             _hb_state["active"] = True
@@ -4118,9 +4222,9 @@ def process_job(job, api_base=API_BASE):
             effective_chunk_sec <= 0
             and (meta["width"] * meta["height"]) < int(3840 * 2160 * 0.85)
             and est_norm_frames >= 90
-            and ((can_parallel_gpu and norm_dur >= 3.0) or norm_dur >= 90.0)
+            and ((can_parallel_gpu and norm_dur >= 16.0) or norm_dur >= 90.0)
         ):
-            effective_chunk_sec = max(10, int(math.ceil(norm_dur / 4))) if can_parallel_gpu else 45
+            effective_chunk_sec = max(12, int(math.ceil(norm_dur / 4))) if can_parallel_gpu else 45
 
         shutil.rmtree("parts_in", ignore_errors=True)
         shutil.rmtree("parts_out", ignore_errors=True)
@@ -4178,7 +4282,7 @@ def process_job(job, api_base=API_BASE):
             norm_done = False
             if nvenc_ok:
                 nvenc_cmd = norm_base + [
-                    "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "14", "-b:v", "0",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "14", "-b:v", "0",
                     "-pix_fmt", "yuv420p", "-g", str(gop), "-keyint_min", str(gop)
                 ] + norm_tail
                 try:
@@ -4406,9 +4510,20 @@ def process_job(job, api_base=API_BASE):
         if seamless_loop:
             def _loop_log_w(msg, lvl="info"):
                 report(api_base, job_id, token, video_title, orig_name, "interpolating", 85.5, total_out_frames, total_out_frames, 0.0, 0, log=f"[{video_title} · {orig_name}] {msg}", level=lvl, cur_part=total_parts, tot_parts=total_parts, force_ui=True)
+            loop_timescale = None
+            try:
+                _first_out = next((ip for ip in sorted(glob.glob("parts_out/interp_*.mp4")) if os.path.getsize(ip) > 0), None)
+                if _first_out:
+                    _tb_str = probe_media(_first_out).get("time_base") or ""
+                    if "/" in _tb_str:
+                        _tb_parts = _tb_str.split("/", 1)
+                        if _tb_parts[0] == "1" and _tb_parts[1].isdigit():
+                            loop_timescale = int(_tb_parts[1])
+            except Exception:
+                loop_timescale = None
             extra_loop_frames = create_seamless_loop_bridge_part_w(
                 parts, fps_str, exp, target_fps_calc, abs_model_dir, fp16_flag, uhd_flag,
-                codec, crf, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log_w
+                codec, crf, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log_w, target_timescale=loop_timescale
             )
             if extra_loop_frames > 0:
                 total_out_frames += extra_loop_frames
@@ -4425,7 +4540,7 @@ def process_job(job, api_base=API_BASE):
                 cf.write(f"file '{os.path.abspath(ip)}'\\n")
 
         can_stream_copy = False
-        if codec in ("h264", "mov") and not seamless_loop:
+        if codec in ("h264", "mov"):
             try:
                 ip_metas = [probe_media(ip) for ip in interp_parts]
                 first_m = ip_metas[0]

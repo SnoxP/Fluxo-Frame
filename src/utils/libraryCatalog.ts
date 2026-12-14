@@ -1,4 +1,5 @@
 import type { OutputCodec, VideoJob } from '../types/interpolation';
+import { isHistoryVisibleJob } from './firestoreDocHelpers';
 import type { DriveLibraryFileEntry } from './googleDrive';
 import { parseInterpolatedOutputFileName } from './googleDrive';
 import {
@@ -555,3 +556,40 @@ export function computeLibrarySummary(items: LibraryVideoItem[]): LibrarySummary
     totalBytes,
   };
 }
+
+export function findHistoryJobForLibraryItem(
+  item: Pick<LibraryVideoItem, 'kind' | 'jobId' | 'driveFileId' | 'serverUrl'>,
+  jobs: VideoJob[]
+): VideoJob | undefined {
+  const historyJobs = jobs.filter(isHistoryVisibleJob);
+  if (item.jobId) {
+    const exact = historyJobs.find((j) => j.id === item.jobId);
+    if (exact) return exact;
+  }
+  if (item.kind === 'interpolated') {
+    return historyJobs.find(
+      (j) =>
+        (Boolean(item.driveFileId) && j.resultDriveFileId === item.driveFileId) ||
+        (Boolean(item.serverUrl) && j.resultUrl === item.serverUrl)
+    );
+  }
+  return historyJobs.find(
+    (j) =>
+      (Boolean(item.driveFileId) && j.sourceDriveFileId === item.driveFileId) ||
+      (Boolean(item.serverUrl) && j.sourceUrl === item.serverUrl)
+  );
+}
+
+export function getLibraryItemsMissingFromHistory(
+  items: LibraryVideoItem[],
+  jobs: VideoJob[]
+): LibraryVideoItem[] {
+  const missing = items.filter((item) => !findHistoryJobForLibraryItem(item, jobs));
+  return missing.sort((a, b) => {
+    if (a.kind !== b.kind) {
+      return a.kind === 'interpolated' ? -1 : 1;
+    }
+    return b.timestampMs - a.timestampMs;
+  });
+}
+

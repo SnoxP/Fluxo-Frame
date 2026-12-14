@@ -74,6 +74,8 @@ import {
 import {
   captureAndCacheFirstFrameFromFile,
   deleteCachedJobThumbnail,
+  getCachedJobThumbnailBlob,
+  saveJobThumbnailBlob,
 } from './utils/videoThumbnails';
 import {
   createJobInFirestore,
@@ -107,6 +109,8 @@ import {
 import {
   type LibraryVideoItem,
   buildLibraryCatalog,
+  findHistoryJobForLibraryItem,
+  getLibraryItemsMissingFromHistory,
   inferOutputCodecFromFileName,
 } from './utils/libraryCatalog';
 
@@ -1113,6 +1117,7 @@ export default function App() {
       multiplier?: 2 | 4 | 8;
       title?: string;
       fallbackCodec: OutputCodec;
+      importedToHistory?: boolean;
     }): Promise<VideoJob> => {
       const {
         jobId,
@@ -1124,6 +1129,7 @@ export default function App() {
         multiplier,
         title,
         fallbackCodec,
+        importedToHistory,
       } = params;
       const resolvedCodec = resolveCodecForDriveMatch(interpolatedMatch, fallbackCodec);
       const jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
@@ -1155,6 +1161,7 @@ export default function App() {
           ? { seamlessLoop: interpolatedMatch.seamlessLoop }
           : {}),
         ...(syncedTitle ? { title: syncedTitle } : {}),
+        ...(typeof importedToHistory === 'boolean' ? { importedToHistory } : {}),
       });
 
       await ensureJobHydratedOnServer(jobId);
@@ -2626,25 +2633,76 @@ export default function App() {
     [googleUser, jobs, driveLibraryFiles]
   );
 
-  const handleOpenLibraryItemInStudio = useCallback(
-    async (item: LibraryVideoItem) => {
-      const existingJob = item.jobId
-        ? jobsRef.current.find((j) => j.id === item.jobId)
-        : undefined;
-      if (
-        existingJob &&
-        (item.kind === 'interpolated' || !existingJob.hasUploadedResult || !item.driveFileId)
-      ) {
-        setActiveJobId(existingJob.id);
-        navigateTo('/');
-        return;
+  const syncImportedJobThumbnail = useCallback(
+    async (jobId: string, item: LibraryVideoItem) => {
+      try {
+        const existingJobThumb = await getCachedJobThumbnailBlob(jobId);
+        if (existingJobThumb) return;
+        const candidateKeys = [
+          item.driveFileId ? `drive_${item.driveFileId}` : null,
+          item.linkedSourceDriveFileId ? `drive_${item.linkedSourceDriveFileId}` : null,
+          item.id,
+          item.jobId ?? null,
+        ].filter((k): k is string => Boolean(k));
+        for (const key of candidateKeys) {
+          const blob = await getCachedJobThumbnailBlob(key);
+          if (blob) {
+            await saveJobThumbnailBlob(jobId, blob);
+            return;
+          }
+        }
+      } catch {
+        // Non-critical thumbnail cache copy; JobSidebar will resolve fallback
+      }
+    },
+    []
+  );
+
+  const handleImportLibraryItemToHistory = useCallback(
+    async (item: LibraryVideoItem): Promise<VideoJob> => {
+      const alreadyVisible = findHistoryJobForLibraryItem(item, jobsRef.current);
+      if (alreadyVisible) {
+        void syncImportedJobThumbnail(alreadyVisible.id, item);
+        return alreadyVisible;
       }
 
       if (!googleUserRef.current) {
-        throw new Error('Entre com sua conta Google antes de abrir este vídeo no Estúdio.');
+        throw new Error('Entre com sua conta Google antes de importar vídeos para o Histórico.');
       }
+
+      const existingHiddenJob = item.jobId
+        ? jobsRef.current.find((j) => j.id === item.jobId)
+        : undefined;
+
+      if (
+        existingHiddenJob &&
+        (item.kind === 'interpolated' || !existingHiddenJob.hasUploadedResult || !item.driveFileId)
+      ) {
+        await ensureJobHydratedOnServer(existingHiddenJob.id);
+        const sendPatch = () =>
+          fetch(`/api/jobs/${existingHiddenJob.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({ importedToHistory: true }),
+          });
+        let patchRes = await sendPatch();
+        if (patchRes.status === 404) {
+          hydratedServerIdsRef.current.delete(existingHiddenJob.id);
+          await ensureJobHydratedOnServer(existingHiddenJob.id);
+          patchRes = await sendPatch();
+        }
+        if (!patchRes.ok) {
+          const errBody = (await patchRes.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Não foi possível importar este vídeo para o Histórico.');
+        }
+        const updated = (await patchRes.json()) as VideoJob;
+        applyUpdatedJobState(updated);
+        void syncImportedJobThumbnail(updated.id, item);
+        return updated;
+      }
+
       if (!item.driveFileId) {
-        throw new Error('Não foi possível localizar o arquivo deste vídeo para abrir no Estúdio.');
+        throw new Error('Não foi possível localizar o arquivo deste vídeo para importar no Histórico.');
       }
 
       const inferredCodec = inferOutputCodecFromFileName(item.fileName);
@@ -2657,7 +2715,9 @@ export default function App() {
           ? item.sourceFps
           : item.kind === 'interpolated' && item.fps && item.fps > 45
             ? Math.round((item.fps / 2) * 100) / 100
-            : 30;
+            : item.kind === 'uploaded' && item.fps && item.fps > 0
+              ? item.fps
+              : 30;
       const multiplier: 2 | 4 | 8 = item.multiplier ?? 2;
 
       const createPayload: CreateJobPayload = {
@@ -2665,9 +2725,17 @@ export default function App() {
         title: item.title,
         fileName: sourceName,
         fileSizeBytes: item.linkedSourceSizeBytes ?? item.sizeBytes ?? 0,
+        width: item.width && item.width >= 128 ? item.width : DEFAULT_DRAFT_CONFIG.width,
+        height: item.height && item.height >= 128 ? item.height : DEFAULT_DRAFT_CONFIG.height,
+        durationSec:
+          item.durationSec && item.durationSec > 0
+            ? item.durationSec
+            : DEFAULT_DRAFT_CONFIG.durationSec,
         sourceFps: inferredSourceFps,
         multiplier,
         codec: inferredCodec,
+        seamlessLoop: Boolean(item.seamlessLoop),
+        importedToHistory: true,
       };
 
       const res = await fetch('/api/jobs', {
@@ -2677,7 +2745,7 @@ export default function App() {
       });
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || 'Não foi possível preparar a tarefa para este vídeo.');
+        throw new Error(errBody.error || 'Não foi possível importar este vídeo para o Histórico.');
       }
       const created = (await res.json()) as VideoJob;
       recentlyCreatedIdsRef.current.set(created.id, Date.now());
@@ -2685,10 +2753,11 @@ export default function App() {
       hydratedServerIdsRef.current.add(created.id);
 
       try {
+        let finalJob: VideoJob;
         if (item.kind === 'interpolated') {
           const parsedOut = parseInterpolatedOutputFileName(item.fileName);
           suppressCompletionNotifyIdsRef.current.add(created.id);
-          const updated = await applyExistingInterpolatedDriveResult({
+          finalJob = await applyExistingInterpolatedDriveResult({
             jobId: created.id,
             interpolatedMatch: {
               id: item.driveFileId,
@@ -2707,8 +2776,8 @@ export default function App() {
             multiplier,
             title: item.title,
             fallbackCodec: inferredCodec,
+            importedToHistory: true,
           });
-          setActiveJobId(updated.id);
         } else {
           const regRes = await fetch(`/api/jobs/${created.id}/drive-source`, {
             method: 'POST',
@@ -2719,19 +2788,20 @@ export default function App() {
               fileName: item.fileName,
               fileSizeBytes: item.sizeBytes,
               reusedExistingDrive: true,
+              importedToHistory: true,
             }),
           });
           if (!regRes.ok) {
             const errBody = (await regRes.json().catch(() => ({}))) as { error?: string };
             throw new Error(
-              errBody.error || 'Não foi possível vincular o vídeo do Google Drive ao Estúdio.'
+              errBody.error || 'Não foi possível vincular o vídeo do Google Drive ao Histórico.'
             );
           }
-          const updated = (await regRes.json()) as VideoJob;
-          applyUpdatedJobState(updated);
-          setActiveJobId(updated.id);
+          finalJob = (await regRes.json()) as VideoJob;
+          applyUpdatedJobState(finalJob);
         }
-        navigateTo('/');
+        void syncImportedJobThumbnail(finalJob.id, item);
+        return finalJob;
       } catch (err) {
         recentlyCreatedIdsRef.current.delete(created.id);
         sessionJobIdsRef.current.delete(created.id);
@@ -2742,7 +2812,62 @@ export default function App() {
         throw err;
       }
     },
-    [applyExistingInterpolatedDriveResult, applyUpdatedJobState, authHeaders, navigateTo]
+    [
+      applyExistingInterpolatedDriveResult,
+      applyUpdatedJobState,
+      authHeaders,
+      ensureJobHydratedOnServer,
+      syncImportedJobThumbnail,
+    ]
+  );
+
+  const handleImportAllLibraryToHistory = useCallback(
+    async (
+      items: LibraryVideoItem[],
+      onProgress?: (done: number, total: number) => void
+    ): Promise<{ importedJobs: number; coveredItems: number }> => {
+      const missing = getLibraryItemsMissingFromHistory(items, jobsRef.current);
+      if (missing.length === 0) {
+        return { importedJobs: 0, coveredItems: 0 };
+      }
+      let importedJobs = 0;
+      const total = missing.length;
+      for (let idx = 0; idx < total; idx += 1) {
+        const candidate = missing[idx];
+        const alreadyCovered = findHistoryJobForLibraryItem(candidate, jobsRef.current);
+        if (!alreadyCovered) {
+          await handleImportLibraryItemToHistory(candidate);
+          importedJobs += 1;
+        }
+        onProgress?.(idx + 1, total);
+      }
+      const remaining = getLibraryItemsMissingFromHistory(items, jobsRef.current);
+      return {
+        importedJobs,
+        coveredItems: Math.max(importedJobs, missing.length - remaining.length),
+      };
+    },
+    [handleImportLibraryItemToHistory]
+  );
+
+  const handleOpenLibraryItemInStudio = useCallback(
+    async (item: LibraryVideoItem) => {
+      const existingJob = item.jobId
+        ? jobsRef.current.find((j) => j.id === item.jobId)
+        : undefined;
+      if (
+        existingJob &&
+        (item.kind === 'interpolated' || !existingJob.hasUploadedResult || !item.driveFileId)
+      ) {
+        setActiveJobId(existingJob.id);
+        navigateTo('/');
+        return;
+      }
+      const imported = await handleImportLibraryItemToHistory(item);
+      setActiveJobId(imported.id);
+      navigateTo('/');
+    },
+    [handleImportLibraryItemToHistory, navigateTo]
   );
 
   const handleDeleteLibraryItem = useCallback(
@@ -3037,6 +3162,12 @@ export default function App() {
                   navigateTo('/');
                 }}
                 onOpenInStudio={handleOpenLibraryItemInStudio}
+                onImportToHistory={handleImportLibraryItemToHistory}
+                onImportAllToHistory={handleImportAllLibraryToHistory}
+                onOpenHistoryJob={(jobId) => {
+                  setActiveJobId(jobId);
+                  navigateTo('/');
+                }}
                 onDeleteItem={handleDeleteLibraryItem}
               />
             ) : loading ? (

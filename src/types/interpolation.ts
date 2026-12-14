@@ -73,6 +73,7 @@ export interface VideoJob {
   trimStartSec?: number;
   trimEndSec?: number;
   seamlessLoop?: boolean;
+  importedToHistory?: boolean;
   queuedForWorker?: boolean;
   status: JobStatus;
   stage: PipelineStage;
@@ -120,6 +121,7 @@ export interface CreateJobPayload {
   trimStartSec?: number;
   trimEndSec?: number;
   seamlessLoop?: boolean;
+  importedToHistory?: boolean;
 }
 
 export interface ProgressWebhookPayload {

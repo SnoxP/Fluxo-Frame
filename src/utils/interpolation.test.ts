@@ -479,7 +479,7 @@ test('Colab snippets use --UHD (detect_uhd_flag), -nostdin, live FFmpeg progress
   assert.doesNotMatch(workerPy, /ORIG_FILENAME/);
 });
 
-test('Colab snippets allow .mov fast_copy_ok remux and use NVENC/fast final encoding instead of CPU slow preset', () => {
+test('Colab snippets allow .mov fast_copy_ok remux and use NVENC/veryfast final encoding instead of CPU slow preset', () => {
   const movHevcJob: VideoJob = { ...sampleJob, fileName: 'iphone.mov', codec: 'hevc' };
   const singlePy = buildColabSnippet(movHevcJob, 'https://example.run.app');
   const workerPy = buildColabWorkerSnippet('https://example.run.app', 'w_tok');
@@ -488,7 +488,7 @@ test('Colab snippets allow .mov fast_copy_ok remux and use NVENC/fast final enco
     assert.match(py, /\("\.mp4",\s*"\.m4v",\s*"\.mov"\)/);
     assert.match(py, /def build_final_video_candidates/);
     assert.match(py, /hevc_nvenc/);
-    assert.match(py, /"-preset",\s*"fast"/);
+    assert.match(py, /"-preset",\s*"veryfast"/);
     assert.doesNotMatch(py, /"-preset",\s*"slow"/);
   }
 });
@@ -1329,7 +1329,9 @@ test('Colab single & worker snippets support seamlessLoop and pass Python ast.pa
   const singlePy = buildColabSnippet(loopJob, 'https://fluxo.example.com');
   assert.match(singlePy, /SEAMLESS_LOOP = True/);
   assert.match(singlePy, /create_seamless_loop_bridge_part/);
-  assert.match(singlePy, /if OUTPUT_CODEC in \("h264", "mov"\) and not SEAMLESS_LOOP:/);
+  assert.match(singlePy, /if OUTPUT_CODEC in \("h264", "mov"\):/);
+  assert.match(singlePy, /-video_track_timescale/);
+  assert.match(singlePy, /_enqueue_async_http/);
   assert.match(singlePy, /m\["time_base"\] == first_m\["time_base"\]/);
   assert.match(singlePy, /_loop_tag = "_loop" if SEAMLESS_LOOP else ""/);
   assert.match(singlePy, /\{_stem\}\{_trim_tag\}\{_loop_tag\}_\{_fps_lbl\}fps/);
@@ -1337,7 +1339,9 @@ test('Colab single & worker snippets support seamlessLoop and pass Python ast.pa
   const workerPy = buildColabWorkerSnippet('https://fluxo.example.com');
   assert.match(workerPy, /create_seamless_loop_bridge_part_w/);
   assert.match(workerPy, /seamless_loop = bool\(job\.get\("seamlessLoop", False\)\)/);
-  assert.match(workerPy, /if codec in \("h264", "mov"\) and not seamless_loop:/);
+  assert.match(workerPy, /if codec in \("h264", "mov"\):/);
+  assert.match(workerPy, /-video_track_timescale/);
+  assert.match(workerPy, /_enqueue_async_http_w/);
   assert.match(workerPy, /m\["time_base"\] == first_m\["time_base"\]/);
 
   const pyCheck = spawnSync(

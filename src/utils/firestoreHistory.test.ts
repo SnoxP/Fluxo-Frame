@@ -112,14 +112,15 @@ test('sortJobsNewestFirst orders descending by createdAt', () => {
   );
 });
 
-test('isHistoryVisibleJob excludes un-interpolated waiting_colab jobs and keeps running/queued/completed/error jobs', () => {
+test('isHistoryVisibleJob excludes un-interpolated waiting_colab jobs unless importedToHistory/queued/result', () => {
   assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'waiting_colab', queuedForWorker: false, hasUploadedResult: false }), false);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'waiting_colab', queuedForWorker: false, hasUploadedResult: false, importedToHistory: true }), true);
   assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'waiting_colab', queuedForWorker: true, hasUploadedResult: false }), true);
   assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'waiting_colab', queuedForWorker: false, hasUploadedResult: true }), true);
   assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'running' }), true);
   assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'completed' }), true);
   assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'error' }), true);
-  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'completed', isDemo: true }), false);
+  assert.equal(isHistoryVisibleJob({ ...baseJob, status: 'completed', isDemo: true, importedToHistory: true }), false);
 });
 
 test('formatErrorForColabLog extracts readable Firestore JSON errors and clamps long messages', () => {
@@ -161,5 +162,25 @@ test('sanitizeJobForFirestore and buildFirestoreUpdatePatch persist valid trimSt
   assert.deepEqual(patchCleared.trimStartSec, sentinel);
   assert.deepEqual(patchCleared.trimEndSec, sentinel);
 });
+
+test('sanitizeJobForFirestore and buildFirestoreUpdatePatch persist importedToHistory and clear it when unset', () => {
+  const importedJob: VideoJob = {
+    ...baseJob,
+    importedToHistory: true,
+  };
+  const sanitized = sanitizeJobForFirestore('uid_firebase_1', importedJob, {
+    createdAt: 'TS1',
+    updatedAt: 'TS2',
+  });
+  assert.equal(sanitized.importedToHistory, true);
+
+  const restored = fromFirestoreJobDoc(sanitized, importedJob.id);
+  assert.equal(restored.importedToHistory, true);
+
+  const sentinel = { __deleteField: true };
+  const patchCleared = buildFirestoreUpdatePatch('uid_firebase_1', baseJob, 'TS3', sentinel);
+  assert.deepEqual(patchCleared.importedToHistory, sentinel);
+});
+
 
 

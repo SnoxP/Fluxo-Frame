@@ -108,6 +108,7 @@ service cloud.firestore {
           'trimStartSec',
           'trimEndSec',
           'seamlessLoop',
+          'importedToHistory',
           'queuedForWorker',
           'status',
           'stage',
@@ -161,6 +162,7 @@ service cloud.firestore {
         && (!('trimEndSec' in data) || (data.trimEndSec is number && data.trimEndSec >= 0 && data.trimEndSec <= 86400))
         && (!('trimStartSec' in data) || !('trimEndSec' in data) || data.trimEndSec > data.trimStartSec)
         && (!('seamlessLoop' in data) || data.seamlessLoop is bool)
+        && (!('importedToHistory' in data) || data.importedToHistory is bool)
         && (!('queuedForWorker' in data) || data.queuedForWorker is bool)
         && data.status in ['waiting_colab', 'running', 'completed', 'error']
         && data.stage in [
@@ -226,6 +228,7 @@ service cloud.firestore {
           'trimStartSec',
           'trimEndSec',
           'seamlessLoop',
+          'importedToHistory',
           'queuedForWorker',
           'status',
           'stage',
@@ -290,6 +293,7 @@ service cloud.firestore {
           'trimStartSec',
           'trimEndSec',
           'seamlessLoop',
+          'importedToHistory',
           'queuedForWorker',
           'status',
           'stage',
@@ -350,6 +354,7 @@ service cloud.firestore {
           'trimStartSec',
           'trimEndSec',
           'seamlessLoop',
+          'importedToHistory',
           'queuedForWorker',
           'status',
           'stage',
