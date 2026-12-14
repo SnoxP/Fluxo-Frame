@@ -42,6 +42,8 @@ import {
   onThumbnailCacheUpdated,
   saveJobThumbnailBlob,
 } from '../utils/videoThumbnails';
+import { shouldUseSmoothFramePlayer } from '../utils/smoothFramePlayer';
+import { SmoothVideoCanvas } from './SmoothVideoCanvas';
 
 interface LibraryPageProps {
   jobs: VideoJob[];
@@ -121,12 +123,17 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
   // Preview modal state
   const previewVideoRef = useRef<HTMLVideoElement>(null);
+  const previewLastProgressRef = useRef<{ time: number; wallMs: number }>({ time: 0, wallMs: 0 });
   const [previewItem, setPreviewItem] = useState<LibraryVideoItem | null>(null);
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewLoop, setPreviewLoop] = useState(false);
   const [previewSpeed, setPreviewSpeed] = useState(1);
+  const [previewMeasuredDurationSec, setPreviewMeasuredDurationSec] = useState(0);
+  const [previewStalled, setPreviewStalled] = useState(false);
+  const [previewSmoothFailed, setPreviewSmoothFailed] = useState(false);
+  const [previewNativePlaying, setPreviewNativePlaying] = useState(false);
 
   // Thumbnails
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
@@ -346,6 +353,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       setPreviewMediaUrl(null);
       setPreviewError(null);
       setPreviewLoading(false);
+      setPreviewMeasuredDurationSec(0);
+      setPreviewStalled(false);
+      setPreviewSmoothFailed(false);
+      setPreviewNativePlaying(false);
       return;
     }
 
@@ -353,6 +364,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     let blobUrlToRevoke: string | null = null;
     setPreviewLoop(Boolean(previewItem.seamlessLoop));
     setPreviewSpeed(1);
+    setPreviewMeasuredDurationSec(previewItem.durationSec ?? 0);
+    setPreviewStalled(false);
+    setPreviewSmoothFailed(false);
+    setPreviewNativePlaying(false);
     setPreviewError(null);
 
     if (previewItem.driveFileId) {
@@ -404,13 +419,56 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     };
   }, [previewItem, googleAccessToken]);
 
+  const effectivePreviewDuration =
+    (previewItem?.durationSec && previewItem.durationSec > 0 ? previewItem.durationSec : 0) ||
+    previewMeasuredDurationSec;
+  const effectivePreviewFps = previewItem?.fps && previewItem.fps > 0 ? previewItem.fps : 60;
+  const usePreviewSmooth = Boolean(
+    previewItem &&
+      !previewItem.isGif &&
+      previewMediaUrl &&
+      !previewSmoothFailed &&
+      shouldUseSmoothFramePlayer({
+        durationSec: effectivePreviewDuration,
+        videoFps: effectivePreviewFps,
+        playbackSpeed: previewSpeed,
+        isGif: previewItem.isGif,
+        stalledDetected: previewStalled,
+      })
+  );
+
   useEffect(() => {
     const video = previewVideoRef.current;
-    if (!video) return;
+    if (!video || usePreviewSmooth) return;
     const rate = clampPlaybackSpeed(previewSpeed);
     video.defaultPlaybackRate = rate;
     video.playbackRate = rate;
-  }, [previewSpeed, previewMediaUrl]);
+  }, [previewSpeed, previewMediaUrl, usePreviewSmooth]);
+
+  // Stall watchdog for Library preview <video>
+  useEffect(() => {
+    if (!previewItem || previewItem.isGif || usePreviewSmooth || previewSmoothFailed || !previewNativePlaying) {
+      return;
+    }
+    const vid = previewVideoRef.current;
+    if (!vid) return;
+    previewLastProgressRef.current = { time: vid.currentTime, wallMs: performance.now() };
+    const timerId = setInterval(() => {
+      const v = previewVideoRef.current;
+      if (!v || v.paused || v.ended) return;
+      const now = performance.now();
+      const prev = previewLastProgressRef.current;
+      if (Math.abs(v.currentTime - prev.time) > 0.015) {
+        previewLastProgressRef.current = { time: v.currentTime, wallMs: now };
+        return;
+      }
+      const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : effectivePreviewDuration;
+      if (v.readyState >= 2 && now - prev.wallMs >= 650 && (dur <= 0 || dur <= 15)) {
+        setPreviewStalled(true);
+      }
+    }, 250);
+    return () => clearInterval(timerId);
+  }, [previewItem, usePreviewSmooth, previewSmoothFailed, previewNativePlaying, effectivePreviewDuration]);
 
   useEffect(() => {
     if (!previewItem || pendingDeleteItem) return;
@@ -1000,6 +1058,19 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     alt={previewItem.title}
                     className="aspect-video w-full bg-black object-contain"
                   />
+                ) : usePreviewSmooth ? (
+                  <SmoothVideoCanvas
+                    key={`${previewItem.id}:${previewMediaUrl}:smooth`}
+                    mediaUrl={previewMediaUrl}
+                    title={previewItem.title}
+                    loopEnabled={previewLoop}
+                    playbackSpeed={previewSpeed}
+                    autoPlay
+                    onFallbackFailed={() => setPreviewSmoothFailed(true)}
+                    onCacheLoaded={(info) => {
+                      if (info.durationSec > 0) setPreviewMeasuredDurationSec(info.durationSec);
+                    }}
+                  />
                 ) : (
                   <video
                     ref={previewVideoRef}
@@ -1009,17 +1080,44 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     loop={previewLoop}
                     playsInline
                     onLoadedMetadata={(e) => {
+                      const d = e.currentTarget.duration;
+                      if (Number.isFinite(d) && d > 0) {
+                        setPreviewMeasuredDurationSec(d);
+                      }
                       const rate = clampPlaybackSpeed(previewSpeed);
                       e.currentTarget.defaultPlaybackRate = rate;
                       e.currentTarget.playbackRate = rate;
                     }}
                     onPlay={(e) => {
+                      setPreviewNativePlaying(true);
+                      previewLastProgressRef.current = {
+                        time: e.currentTarget.currentTime,
+                        wallMs: performance.now(),
+                      };
                       const rate = clampPlaybackSpeed(previewSpeed);
                       e.currentTarget.defaultPlaybackRate = rate;
                       e.currentTarget.playbackRate = rate;
                     }}
+                    onTimeUpdate={(e) => {
+                      previewLastProgressRef.current = {
+                        time: e.currentTarget.currentTime,
+                        wallMs: performance.now(),
+                      };
+                    }}
+                    onPause={(e) => {
+                      const vid = e.currentTarget;
+                      if (previewLoop && vid.ended) {
+                        vid.currentTime = 0;
+                        void vid.play().catch(() => {});
+                        return;
+                      }
+                      setPreviewNativePlaying(false);
+                    }}
                     onEnded={(e) => {
-                      if (!previewLoop) return;
+                      if (!previewLoop) {
+                        setPreviewNativePlaying(false);
+                        return;
+                      }
                       const vid = e.currentTarget;
                       vid.currentTime = 0;
                       void vid.play().catch(() => {});

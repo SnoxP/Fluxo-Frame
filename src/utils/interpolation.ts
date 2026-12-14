@@ -1611,7 +1611,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
-            gop_str = str(max(24, min(120, int(round(self.fps)))))
+            gop_str = str(max(12, min(48, int(round(self.fps * 0.25)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
                     enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
@@ -1944,7 +1944,7 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     fps_arg = f"{fps_val:.6f}".rstrip("0").rstrip(".")
     if codec == "prores":
         return [("CPU ProRes", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
-    gop_str = str(max(24, min(120, int(round(fps_val)))))
+    gop_str = str(max(12, min(48, int(round(fps_val * 0.25)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():
@@ -3214,7 +3214,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
-            gop_str = str(max(24, min(120, int(round(self.fps)))))
+            gop_str = str(max(12, min(48, int(round(self.fps * 0.25)))))
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
                     enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
@@ -3547,7 +3547,7 @@ def build_final_video_candidates(codec, crf, target_fps=60):
     fps_arg = f"{fps_val:.6f}".rstrip("0").rstrip(".")
     if codec == "prores":
         return [("CPU ProRes", ["-vsync", "cfr", "-r", fps_arg, "-c:v", "prores_ks", "-profile:v", "2", "-threads", "0"])]
-    gop_str = str(max(24, min(120, int(round(fps_val)))))
+    gop_str = str(max(12, min(48, int(round(fps_val * 0.25)))))
     candidates = []
     if codec == "hevc":
         if has_nvenc_encoder():

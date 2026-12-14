@@ -48,6 +48,13 @@ import {
   normalizeTrimRange,
   resolveCompareEndAction,
 } from '../utils/interpolation';
+import {
+  type SmoothFrameCache,
+  findFrameIndexAtTime,
+  loadSmoothFrameCache,
+  shouldUseSmoothFramePlayer,
+} from '../utils/smoothFramePlayer';
+import { SmoothVideoCanvas } from './SmoothVideoCanvas';
 
 export interface VideoMonitorProps {
   jobId: string;
@@ -114,6 +121,8 @@ interface SingleMediaPlayerProps {
   title: string;
   isGif: boolean;
   seamlessLoop?: boolean;
+  videoFps?: number;
+  durationSec?: number;
   fpsLabel?: string;
   fpsTone?: 'source' | 'result';
 }
@@ -162,6 +171,8 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   title,
   isGif,
   seamlessLoop = false,
+  videoFps = 60,
+  durationSec = 0,
   fpsLabel,
   fpsTone = 'result',
 }) => {
@@ -169,9 +180,15 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const capturedKeyRef = useRef<string | null>(null);
   const capturingRef = useRef(false);
   const rafTimerRef = useRef<number | null>(null);
+  const resumeSmoothPlayRef = useRef(false);
+  const lastProgressCheckRef = useRef<{ time: number; wallMs: number }>({ time: 0, wallMs: 0 });
 
   const [loopEnabled, setLoopEnabled] = useState(() => Boolean(seamlessLoop));
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [measuredDurationSec, setMeasuredDurationSec] = useState(durationSec);
+  const [stalledDetected, setStalledDetected] = useState(false);
+  const [smoothFallbackFailed, setSmoothFallbackFailed] = useState(false);
+  const [isNativePlaying, setIsNativePlaying] = useState(false);
 
   const captureKey = `${jobId}:${mediaUrl}`;
 
@@ -181,15 +198,79 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
 
   useEffect(() => {
     setPlaybackSpeed(1);
-  }, [jobId]);
+    setStalledDetected(false);
+    setSmoothFallbackFailed(false);
+    setIsNativePlaying(false);
+    resumeSmoothPlayRef.current = false;
+  }, [captureKey]);
+
+  useEffect(() => {
+    if (durationSec > 0) {
+      setMeasuredDurationSec(durationSec);
+    }
+  }, [durationSec, captureKey]);
+
+  const effectiveDurationSec = durationSec > 0 ? durationSec : measuredDurationSec;
+  const effectiveFps = videoFps > 0 ? videoFps : 60;
+  const useSmoothMode =
+    !smoothFallbackFailed &&
+    shouldUseSmoothFramePlayer({
+      durationSec: effectiveDurationSec,
+      videoFps: effectiveFps,
+      playbackSpeed,
+      isGif,
+      stalledDetected,
+    });
+
+  useEffect(() => {
+    if (!useSmoothMode || !jobId || jobId === '__draft__' || capturedKeyRef.current === captureKey) {
+      return;
+    }
+    capturedKeyRef.current = captureKey;
+    void captureAndCacheFirstFrameFromVideoUrl(jobId, mediaUrl, isGif);
+  }, [useSmoothMode, jobId, captureKey, mediaUrl, isGif]);
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || isGif) return;
+    if (!video || isGif || useSmoothMode) return;
     const rate = clampPlaybackSpeed(playbackSpeed);
     video.defaultPlaybackRate = rate;
     video.playbackRate = rate;
-  }, [playbackSpeed, captureKey, isGif]);
+    if (!video.paused && !video.ended) {
+      resumeSmoothPlayRef.current = true;
+    }
+  }, [playbackSpeed, captureKey, isGif, useSmoothMode]);
+
+  // Stall watchdog: if native <video> stalls on a short clip (e.g. decoder bottleneck), switch smoothly to frame cache
+  useEffect(() => {
+    if (isGif || useSmoothMode || smoothFallbackFailed || !isNativePlaying) return;
+    const vid = videoRef.current;
+    if (!vid) return;
+
+    lastProgressCheckRef.current = { time: vid.currentTime, wallMs: performance.now() };
+
+    const timerId = setInterval(() => {
+      const v = videoRef.current;
+      if (!v || v.paused || v.ended) return;
+      const now = performance.now();
+      const prev = lastProgressCheckRef.current;
+      if (Math.abs(v.currentTime - prev.time) > 0.015) {
+        lastProgressCheckRef.current = { time: v.currentTime, wallMs: now };
+        return;
+      }
+      const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : effectiveDurationSec;
+      if (
+        v.readyState >= 2 &&
+        now - prev.wallMs >= 650 &&
+        (dur <= 0 || dur <= 15)
+      ) {
+        resumeSmoothPlayRef.current = true;
+        setStalledDetected(true);
+      }
+    }, 250);
+
+    return () => clearInterval(timerId);
+  }, [isGif, useSmoothMode, smoothFallbackFailed, isNativePlaying, effectiveDurationSec]);
 
   useEffect(() => {
     capturingRef.current = false;
@@ -281,6 +362,16 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
     void captureAndCacheFirstFrameFromVideoUrl(jobId, mediaUrl, true);
   }, [jobId, mediaUrl, captureKey]);
 
+  const handleSmoothFallbackFailed = useCallback(() => {
+    setSmoothFallbackFailed(true);
+  }, []);
+
+  const handleSmoothCacheLoaded = useCallback((info: { durationSec: number }) => {
+    if (info.durationSec > 0) {
+      setMeasuredDurationSec(info.durationSec);
+    }
+  }, []);
+
   if (isGif) {
     return (
       <div className="relative bg-black">
@@ -305,51 +396,90 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
 
   return (
     <div className="bg-black">
-      <div className="relative bg-black">
-        <video
-          key={captureKey}
-          ref={videoRef}
-          src={mediaUrl}
-          controls
-          loop={loopEnabled}
-          playsInline
-          preload="auto"
-          disablePictureInPicture
-          onLoadedData={(e) => {
-            const rate = clampPlaybackSpeed(playbackSpeed);
-            e.currentTarget.defaultPlaybackRate = rate;
-            e.currentTarget.playbackRate = rate;
-            attemptPausedFrameCapture(true);
-          }}
-          onPlay={(e) => {
-            const rate = clampPlaybackSpeed(playbackSpeed);
-            e.currentTarget.defaultPlaybackRate = rate;
-            e.currentTarget.playbackRate = rate;
-          }}
-          onEnded={(e) => {
-            if (!loopEnabled) return;
-            const vid = e.currentTarget;
-            vid.currentTime = 0;
-            void vid.play().catch(() => {});
-          }}
-          onSeeked={() => attemptPausedFrameCapture(false)}
-          onPause={(e) => {
-            const vid = e.currentTarget;
-            if (loopEnabled && vid.ended) {
+      {useSmoothMode ? (
+        <SmoothVideoCanvas
+          key={`${captureKey}:smooth`}
+          mediaUrl={mediaUrl}
+          title={title}
+          loopEnabled={loopEnabled}
+          playbackSpeed={playbackSpeed}
+          autoPlay={resumeSmoothPlayRef.current}
+          fpsLabel={fpsLabel}
+          fpsTone={fpsTone}
+          onFallbackFailed={handleSmoothFallbackFailed}
+          onCacheLoaded={handleSmoothCacheLoaded}
+        />
+      ) : (
+        <div className="relative bg-black">
+          <video
+            key={captureKey}
+            ref={videoRef}
+            src={mediaUrl}
+            controls
+            loop={loopEnabled}
+            playsInline
+            preload="auto"
+            disablePictureInPicture
+            onLoadedMetadata={(e) => {
+              const d = e.currentTarget.duration;
+              if (Number.isFinite(d) && d > 0) {
+                setMeasuredDurationSec(d);
+              }
+            }}
+            onLoadedData={(e) => {
+              const rate = clampPlaybackSpeed(playbackSpeed);
+              e.currentTarget.defaultPlaybackRate = rate;
+              e.currentTarget.playbackRate = rate;
+              attemptPausedFrameCapture(true);
+            }}
+            onPlay={(e) => {
+              setIsNativePlaying(true);
+              resumeSmoothPlayRef.current = true;
+              lastProgressCheckRef.current = {
+                time: e.currentTarget.currentTime,
+                wallMs: performance.now(),
+              };
+              const rate = clampPlaybackSpeed(playbackSpeed);
+              e.currentTarget.defaultPlaybackRate = rate;
+              e.currentTarget.playbackRate = rate;
+            }}
+            onTimeUpdate={(e) => {
+              lastProgressCheckRef.current = {
+                time: e.currentTarget.currentTime,
+                wallMs: performance.now(),
+              };
+            }}
+            onEnded={(e) => {
+              if (!loopEnabled) {
+                setIsNativePlaying(false);
+                resumeSmoothPlayRef.current = false;
+                return;
+              }
+              const vid = e.currentTarget;
               vid.currentTime = 0;
               void vid.play().catch(() => {});
-              return;
-            }
-            attemptPausedFrameCapture(false);
-          }}
-          className="aspect-video w-full bg-black object-contain"
-        />
-        {fpsLabel && (
-          <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-slate-200">
-            {fpsLabel}
-          </span>
-        )}
-      </div>
+            }}
+            onSeeked={() => attemptPausedFrameCapture(false)}
+            onPause={(e) => {
+              const vid = e.currentTarget;
+              if (loopEnabled && vid.ended) {
+                vid.currentTime = 0;
+                void vid.play().catch(() => {});
+                return;
+              }
+              setIsNativePlaying(false);
+              resumeSmoothPlayRef.current = false;
+              attemptPausedFrameCapture(false);
+            }}
+            className="aspect-video w-full bg-black object-contain"
+          />
+          {fpsLabel && (
+            <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+              {fpsLabel}
+            </span>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -375,7 +505,13 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
               data-testid="single-video-speed-select"
               aria-label="Velocidade de reprodução"
               value={playbackSpeed}
-              onChange={(e) => setPlaybackSpeed(clampPlaybackSpeed(Number(e.target.value)))}
+              onChange={(e) => {
+                const next = clampPlaybackSpeed(Number(e.target.value));
+                if (isNativePlaying) {
+                  resumeSmoothPlayRef.current = true;
+                }
+                setPlaybackSpeed(next);
+              }}
               className="bg-transparent font-mono text-[11px] font-semibold text-white tabular-nums focus:outline-none cursor-pointer"
             >
               {PLAYBACK_SPEED_OPTIONS.map((spd) => (
@@ -498,11 +634,16 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
 }) => {
   const origVideoRef = useRef<HTMLVideoElement>(null);
   const interpVideoRef = useRef<HTMLVideoElement>(null);
+  const compareCanvasRef = useRef<HTMLCanvasElement>(null);
   const compareContainerRef = useRef<HTMLDivElement>(null);
   const compareBoxRef = useRef<HTMLDivElement>(null);
+  const smoothCachesRef = useRef<{ orig: SmoothFrameCache; interp: SmoothFrameCache } | null>(null);
   const draggingSplitRef = useRef(false);
   const lastSyncSeekAtRef = useRef(0);
   const waitingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastInterpProgressRef = useRef<{ time: number; wallMs: number }>({ time: 0, wallMs: 0 });
+  const compareTimeRef = useRef(0);
+  const splitPctRef = useRef(50);
   const playingRef = useRef(false);
 
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
@@ -515,13 +656,163 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   const [syncDriftMs, setSyncDriftMs] = useState(0);
   const [loopEnabled, setLoopEnabled] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [compareStalled, setCompareStalled] = useState(false);
+  const [compareSmoothFailed, setCompareSmoothFailed] = useState(false);
+  const [compareSmoothReady, setCompareSmoothReady] = useState(false);
   const loopEnabledRef = useRef(true);
   const playbackSpeedRef = useRef(1);
 
   loopEnabledRef.current = loopEnabled;
   playbackSpeedRef.current = clampPlaybackSpeed(playbackSpeed);
   playingRef.current = playing;
+  splitPctRef.current = splitPct;
   const isCompareFullscreen = isNativeFullscreen || isOverlayFullscreen;
+
+  const useSmoothCompare =
+    !compareSmoothFailed &&
+    shouldUseSmoothFramePlayer({
+      durationSec: compareDuration > 0 ? compareDuration : durationSec,
+      videoFps: targetFps,
+      playbackSpeed,
+      isGif: false,
+      stalledDetected: compareStalled,
+    });
+
+  const drawSmoothCompareFrame = useCallback((timeSec: number) => {
+    const caches = smoothCachesRef.current;
+    const canvas = compareCanvasRef.current;
+    if (!caches || !canvas) return;
+    const { orig, interp } = caches;
+    if (orig.frames.length === 0 || interp.frames.length === 0) return;
+
+    const iIdx = findFrameIndexAtTime(interp.frames, timeSec);
+    const oIdx = findFrameIndexAtTime(orig.frames, timeSec);
+    const iBmp = interp.frames[iIdx]?.bitmap;
+    const oBmp = orig.frames[oIdx]?.bitmap;
+    if (!iBmp || !oBmp) return;
+
+    if (canvas.width !== iBmp.width || canvas.height !== iBmp.height) {
+      canvas.width = iBmp.width;
+      canvas.height = iBmp.height;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(iBmp, 0, 0, canvas.width, canvas.height);
+
+    const splitX = Math.round((canvas.width * splitPctRef.current) / 100);
+    if (splitX > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, splitX, canvas.height);
+      ctx.clip();
+      ctx.drawImage(oBmp, 0, 0, canvas.width, canvas.height);
+      ctx.restore();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (useSmoothCompare && compareSmoothReady) {
+      drawSmoothCompareFrame(compareTimeRef.current);
+    }
+  }, [splitPct, useSmoothCompare, compareSmoothReady, drawSmoothCompareFrame]);
+
+  useEffect(() => {
+    if (!useSmoothCompare) {
+      setCompareSmoothReady(false);
+      if (smoothCachesRef.current) {
+        smoothCachesRef.current.orig.dispose();
+        smoothCachesRef.current.interp.dispose();
+        smoothCachesRef.current = null;
+      }
+      return;
+    }
+
+    const ac = new AbortController();
+    let disposed = false;
+    setIsBuffering(true);
+    setCompareSmoothReady(false);
+
+    void (async () => {
+      const [interpCache, origCache] = await Promise.all([
+        loadSmoothFrameCache(effectiveResultUrl, { signal: ac.signal }),
+        loadSmoothFrameCache(effectiveSourceUrl, { signal: ac.signal }),
+      ]);
+      if (disposed || ac.signal.aborted) {
+        interpCache?.dispose();
+        origCache?.dispose();
+        return;
+      }
+      if (!interpCache || !origCache) {
+        interpCache?.dispose();
+        origCache?.dispose();
+        setIsBuffering(false);
+        setCompareSmoothFailed(true);
+        return;
+      }
+      smoothCachesRef.current = { orig: origCache, interp: interpCache };
+      const dur = Math.max(0.1, interpCache.durationSec);
+      setCompareDuration(dur);
+      setSyncDriftMs(0);
+      setIsBuffering(false);
+      setCompareSmoothReady(true);
+      drawSmoothCompareFrame(compareTimeRef.current % dur);
+    })();
+
+    return () => {
+      disposed = true;
+      ac.abort();
+      if (smoothCachesRef.current) {
+        smoothCachesRef.current.orig.dispose();
+        smoothCachesRef.current.interp.dispose();
+        smoothCachesRef.current = null;
+      }
+    };
+  }, [useSmoothCompare, effectiveResultUrl, effectiveSourceUrl, drawSmoothCompareFrame]);
+
+  // Smooth RAF loop for compare canvas when high-FPS/high-speed
+  useEffect(() => {
+    if (!useSmoothCompare || !compareSmoothReady || !playing) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastUi = 0;
+
+    const step = (now: number) => {
+      if (!playingRef.current || !smoothCachesRef.current) return;
+      const dur = Math.max(0.05, smoothCachesRef.current.interp.durationSec);
+      const dtSec = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+
+      let nextTime = compareTimeRef.current + dtSec * playbackSpeedRef.current;
+      if (nextTime >= dur) {
+        if (loopEnabledRef.current) {
+          nextTime = nextTime % dur;
+        } else {
+          nextTime = dur;
+          compareTimeRef.current = dur;
+          drawSmoothCompareFrame(dur);
+          setCompareTime(dur);
+          playingRef.current = false;
+          setPlaying(false);
+          return;
+        }
+      }
+      compareTimeRef.current = nextTime;
+      drawSmoothCompareFrame(nextTime);
+      if (now - lastUi >= 32) {
+        lastUi = now;
+        setCompareTime(nextTime);
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    lastTs = performance.now();
+    rafId = requestAnimationFrame(step);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [useSmoothCompare, compareSmoothReady, playing, drawSmoothCompareFrame]);
 
   const applySpeedToCompareVideos = useCallback((speed: number) => {
     const rate = clampPlaybackSpeed(speed);
@@ -611,6 +902,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   };
 
   const syncPlayState = useCallback(async (shouldPlay: boolean) => {
+    if (useSmoothCompare) return;
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (!v1 || !v2) return;
@@ -629,6 +921,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
         if (Math.abs(v1.currentTime - v2.currentTime) > 0.04) {
           v1.currentTime = v2.currentTime;
         }
+        compareTimeRef.current = v2.currentTime;
         setCompareTime(v2.currentTime);
         setSyncDriftMs(0);
       }
@@ -652,6 +945,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       lastSyncSeekAtRef.current = performance.now();
       v1.currentTime = v2.currentTime;
     }
+    lastInterpProgressRef.current = { time: v2.currentTime, wallMs: performance.now() };
     try {
       await Promise.all([
         v2.paused ? v2.play() : Promise.resolve(),
@@ -660,18 +954,21 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     } catch {
       // Autoplay or transient seek interruption
     }
-  }, [clearWaitingTimer]);
+  }, [clearWaitingTimer, useSmoothCompare]);
 
   useEffect(() => {
     applySpeedToCompareVideos(playbackSpeed);
   }, [playbackSpeed, applySpeedToCompareVideos]);
 
   useEffect(() => {
+    compareTimeRef.current = 0;
     setCompareTime(0);
     setSyncDriftMs(0);
     setIsBuffering(false);
     setPlaying(false);
     setPlaybackSpeed(1);
+    setCompareStalled(false);
+    setCompareSmoothFailed(false);
     playbackSpeedRef.current = 1;
     playingRef.current = false;
     lastSyncSeekAtRef.current = 0;
@@ -697,6 +994,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     clearWaitingTimer();
     setIsBuffering(false);
     lastSyncSeekAtRef.current = performance.now();
+    lastInterpProgressRef.current = { time: 0, wallMs: performance.now() };
     playingRef.current = true;
     setPlaying(true);
     v1.defaultPlaybackRate = rate;
@@ -705,6 +1003,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     v2.playbackRate = rate;
     v1.currentTime = 0;
     v2.currentTime = 0;
+    compareTimeRef.current = 0;
     setCompareTime(0);
     setSyncDriftMs(0);
     try {
@@ -714,9 +1013,9 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     }
   }, [clearWaitingTimer]);
 
-  // Calm 250ms sync interval while actively playing
+  // High-precision 60ms sync + stall watchdog when using native compare <video> elements
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || useSmoothCompare) return;
 
     const timerId = setInterval(() => {
       const v1 = origVideoRef.current;
@@ -734,14 +1033,36 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
         void restartCompareLoop();
         return;
       }
-      if (v2.paused || v1.paused) return;
+
+      if ((v2.paused || v1.paused) && !v2.ended && !v1.ended) {
+        if (!v1.seeking && !v2.seeking && v1.readyState >= 2 && v2.readyState >= 2) {
+          void Promise.all([
+            v2.paused ? v2.play() : Promise.resolve(),
+            v1.paused ? v1.play() : Promise.resolve(),
+          ]).catch(() => {});
+        }
+        return;
+      }
+
+      const nowMs = performance.now();
+      const prevProg = lastInterpProgressRef.current;
+      if (Math.abs(v2.currentTime - prevProg.time) > 0.015) {
+        lastInterpProgressRef.current = { time: v2.currentTime, wallMs: nowMs };
+      } else if (
+        !v2.seeking &&
+        v2.readyState >= 2 &&
+        nowMs - prevProg.wallMs >= 650 &&
+        (compareDuration <= 0 || compareDuration <= 15)
+      ) {
+        setCompareStalled(true);
+        return;
+      }
 
       const baseRate = playbackSpeedRef.current;
       if (Math.abs(v2.playbackRate - baseRate) > 0.001) {
         v2.playbackRate = baseRate;
       }
 
-      const nowMs = performance.now();
       const sync = evaluateComparePlaybackSync({
         masterTime: v2.currentTime,
         slaveTime: v1.currentTime,
@@ -762,12 +1083,13 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
         v1.playbackRate = sync.playbackRate;
       }
 
+      compareTimeRef.current = v2.currentTime;
       setCompareTime(v2.currentTime);
       setSyncDriftMs(Math.round(Math.abs(v1.currentTime - v2.currentTime) * 1000));
-    }, 250);
+    }, 60);
 
     return () => clearInterval(timerId);
-  }, [playing, restartCompareLoop]);
+  }, [playing, useSmoothCompare, compareDuration, restartCompareLoop]);
 
   const compareThumbCapturedKeyRef = useRef<string | null>(null);
   const compareThumbCapturingRef = useRef(false);
@@ -878,17 +1200,24 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       v2.playbackRate = rate;
       v2.currentTime = 0;
     }
+    compareTimeRef.current = 0;
     setCompareTime(0);
     setSyncDriftMs(0);
   }, [clearWaitingTimer, restartCompareLoop]);
 
   const handleScrub = useCallback((nextTime: number) => {
+    compareTimeRef.current = nextTime;
+    setCompareTime(nextTime);
+    setSyncDriftMs(0);
+    if (useSmoothCompare) {
+      drawSmoothCompareFrame(nextTime);
+      return;
+    }
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     const rate = playbackSpeedRef.current;
     lastSyncSeekAtRef.current = performance.now();
-    setCompareTime(nextTime);
-    setSyncDriftMs(0);
+    lastInterpProgressRef.current = { time: nextTime, wallMs: performance.now() };
     if (v2) {
       v2.playbackRate = rate;
       v2.currentTime = nextTime;
@@ -897,7 +1226,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       v1.playbackRate = rate;
       v1.currentTime = nextTime;
     }
-  }, []);
+  }, [useSmoothCompare, drawSmoothCompareFrame]);
 
   const updateSplitFromPointer = (clientX: number) => {
     const box = compareBoxRef.current;
@@ -937,20 +1266,45 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
           isCompareFullscreen ? 'flex-1 min-h-0' : 'aspect-video'
         }`}
       >
-        <CompareVideoLayers
-          interpVideoRef={interpVideoRef}
-          origVideoRef={origVideoRef}
-          effectiveResultUrl={effectiveResultUrl}
-          effectiveSourceUrl={effectiveSourceUrl}
-          splitPct={splitPct}
-          sourceFps={sourceFps}
-          targetFps={targetFps}
-          isBuffering={isBuffering}
-          onCanPlay={handleVideoCanPlay}
-          onWaiting={handleVideoWaiting}
-          onPlaying={handleVideoPlaying}
-          onMasterEnded={handleMasterEnded}
-        />
+        {useSmoothCompare ? (
+          <>
+            <canvas
+              ref={compareCanvasRef}
+              aria-label="Comparação Antes e Depois"
+              className="h-full w-full bg-black object-contain pointer-events-none"
+            />
+            <div
+              className="pointer-events-none absolute inset-y-0 w-0.5 bg-sky-400"
+              style={{ left: `${splitPct}%` }}
+            />
+            <span className="pointer-events-none absolute left-3 top-3 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+              Original · {sourceFps} fps
+            </span>
+            <span className="pointer-events-none absolute right-3 top-3 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+              Interpolado · {targetFps} fps
+            </span>
+            {isBuffering && (
+              <span className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded bg-black/85 px-2.5 py-1 text-[11px] text-sky-300">
+                Preparando comparação fluida...
+              </span>
+            )}
+          </>
+        ) : (
+          <CompareVideoLayers
+            interpVideoRef={interpVideoRef}
+            origVideoRef={origVideoRef}
+            effectiveResultUrl={effectiveResultUrl}
+            effectiveSourceUrl={effectiveSourceUrl}
+            splitPct={splitPct}
+            sourceFps={sourceFps}
+            targetFps={targetFps}
+            isBuffering={isBuffering}
+            onCanPlay={handleVideoCanPlay}
+            onWaiting={handleVideoWaiting}
+            onPlaying={handleVideoPlaying}
+            onMasterEnded={handleMasterEnded}
+          />
+        )}
       </div>
 
       {/* Synchronized Timeline Scrubber */}
@@ -980,6 +1334,14 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
             type="button"
             onClick={() => {
               const next = !playing;
+              if (next && useSmoothCompare && smoothCachesRef.current) {
+                const dur = Math.max(0.05, smoothCachesRef.current.interp.durationSec);
+                if (compareTimeRef.current >= dur - 0.015) {
+                  compareTimeRef.current = 0;
+                  setCompareTime(0);
+                  drawSmoothCompareFrame(0);
+                }
+              }
               playingRef.current = next;
               setPlaying(next);
               void syncPlayState(next);
@@ -1449,6 +1811,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               title={title}
               isGif={resultIsGif}
               seamlessLoop={seamlessLoop}
+              videoFps={targetFps}
+              durationSec={trimInfo.effectiveDurationSec}
               fpsLabel={resultIsGif ? `GIF Interpolado · ${Math.min(50, targetFps)} fps` : undefined}
               fpsTone="result"
             />
@@ -1460,6 +1824,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             title={title}
             isGif={resultIsGif}
             seamlessLoop={seamlessLoop}
+            videoFps={targetFps}
+            durationSec={trimInfo.effectiveDurationSec}
             fpsLabel={resultIsGif ? `GIF Interpolado · ${Math.min(50, targetFps)} fps` : undefined}
             fpsTone="result"
           />
@@ -1530,6 +1896,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             mediaUrl={effectiveSourceUrl}
             title={title}
             isGif={sourceIsGif}
+            videoFps={sourceFps}
+            durationSec={durationSec}
             fpsLabel={`Original · ${sourceFps} fps${sourceIsGif ? ' (GIF)' : ''}`}
             fpsTone="source"
           />

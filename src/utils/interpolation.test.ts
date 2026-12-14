@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   CODEC_DESCRIPTIONS,
   ENGINE_DESCRIPTIONS,
@@ -57,6 +60,13 @@ import {
 } from './libraryCatalog';
 import { buildAutoDriveReconcileKey } from './driveReconcile';
 import { formatCompletionSummary } from './notifications';
+import {
+  computeSmoothCachePlan,
+  findFrameIndexAtTime,
+  parseMp4VideoSamples,
+  selectSampledFrameIndices,
+  shouldUseSmoothFramePlayer,
+} from './smoothFramePlayer';
 import {
   formatGoogleAuthErrorMessage,
   isGoogleAuthCancellationError,
@@ -1499,6 +1509,107 @@ test('Colab single & worker snippets support trimStartSec/trimEndSec and pass Py
   );
   assert.equal(pyWorkerCheck.status, 0, pyWorkerCheck.stderr);
 });
+
+test('shouldUseSmoothFramePlayer, selectSampledFrameIndices, computeSmoothCachePlan, and findFrameIndexAtTime handle high-FPS short clips', () => {
+  // 1s @ 48fps: native at 1x/2x, smooth frame buffer at 3x (144fps) & 4x (192fps)
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 48, playbackSpeed: 1 }), false);
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 48, playbackSpeed: 2 }), false);
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 48, playbackSpeed: 3 }), true);
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 48, playbackSpeed: 4 }), true);
+
+  // 1s @ 266fps: proactive smooth frame buffer across all playback speeds (0.25x–4x)
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 266, playbackSpeed: 0.25 }), true);
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 266, playbackSpeed: 0.5 }), true);
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 266, playbackSpeed: 1 }), true);
+
+  // GIFs stay native <img>; long videos stay native unless stall fallback activates <= 15s
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 1, videoFps: 266, playbackSpeed: 1, isGif: true }), false);
+  assert.equal(shouldUseSmoothFramePlayer({ durationSec: 30, videoFps: 266, playbackSpeed: 4 }), false);
+  assert.equal(
+    shouldUseSmoothFramePlayer({ durationSec: 12, videoFps: 60, playbackSpeed: 1, stalledDetected: true }),
+    true
+  );
+
+  // Frame sampling keeps all 48 frames for 1s @ 48fps, samples 120 evenly from 266 frames within pixel budget
+  const sampled48 = selectSampledFrameIndices(48, 1);
+  assert.equal(sampled48.length, 48);
+  assert.equal(sampled48[0], 0);
+  assert.equal(sampled48[47], 47);
+
+  const sampled266 = selectSampledFrameIndices(266, 1);
+  assert.equal(sampled266.length, 120);
+  assert.equal(sampled266[0], 0);
+  assert.equal(sampled266[119], 265);
+  for (let i = 1; i < sampled266.length; i += 1) {
+    assert.ok(sampled266[i] > sampled266[i - 1]);
+  }
+
+  const plan720p266 = computeSmoothCachePlan(1280, 720, 266, 1);
+  assert.equal(plan720p266.targetFrameCount, 120);
+  assert.ok(plan720p266.resizeWidth % 2 === 0 && plan720p266.resizeHeight % 2 === 0);
+  assert.ok(plan720p266.resizeWidth * plan720p266.resizeHeight * plan720p266.targetFrameCount <= 25_000_000);
+
+  const ptsList = [{ ptsSec: 0 }, { ptsSec: 0.25 }, { ptsSec: 0.5 }, { ptsSec: 0.75 }];
+  assert.equal(findFrameIndexAtTime(ptsList, 0), 0);
+  assert.equal(findFrameIndexAtTime(ptsList, 0.24), 0);
+  assert.equal(findFrameIndexAtTime(ptsList, 0.25), 1);
+  assert.equal(findFrameIndexAtTime(ptsList, 0.6), 2);
+  assert.equal(findFrameIndexAtTime(ptsList, 5), 3);
+});
+
+test('parseMp4VideoSamples demuxes real 48fps and 266fps H.264 MP4 containers accurately', () => {
+  const ffCheck = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' });
+  if (ffCheck.status !== 0) return;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxo-mp4-test-'));
+  try {
+    const out48 = path.join(tmpDir, 'clip_48.mp4');
+    const out266 = path.join(tmpDir, 'clip_266.mp4');
+
+    const r1 = spawnSync(
+      'ffmpeg',
+      ['-y', '-f', 'lavfi', '-i', 'testsrc=duration=1:size=320x180:rate=48', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '12', out48],
+      { encoding: 'utf8' }
+    );
+    assert.equal(r1.status, 0, r1.stderr);
+
+    const r2 = spawnSync(
+      'ffmpeg',
+      ['-y', '-f', 'lavfi', '-i', 'testsrc=duration=1:size=320x240:rate=266', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '48', '-bf', '0', out266],
+      { encoding: 'utf8' }
+    );
+    assert.equal(r2.status, 0, r2.stderr);
+
+    const buf48 = fs.readFileSync(out48);
+    const ab48 = buf48.buffer.slice(buf48.byteOffset, buf48.byteOffset + buf48.byteLength);
+    const parsed48 = parseMp4VideoSamples(ab48);
+    assert.ok(parsed48, 'expected parsed 48fps MP4 track');
+    assert.equal(parsed48.width, 320);
+    assert.equal(parsed48.height, 180);
+    assert.match(parsed48.codec, /^avc1\.[0-9a-f]{6}$/);
+    assert.equal(parsed48.samples.length, 48);
+    assert.ok(parsed48.durationSec >= 0.95 && parsed48.durationSec <= 1.05);
+    assert.equal(parsed48.samples[0].isKey, true);
+    for (const s of parsed48.samples) {
+      assert.ok(s.offset > 0 && s.size > 0 && s.offset + s.size <= buf48.byteLength);
+      assert.ok(s.ptsSec >= 0 && Number.isFinite(s.ptsSec));
+    }
+
+    const buf266 = fs.readFileSync(out266);
+    const ab266 = buf266.buffer.slice(buf266.byteOffset, buf266.byteOffset + buf266.byteLength);
+    const parsed266 = parseMp4VideoSamples(ab266);
+    assert.ok(parsed266, 'expected parsed 266fps MP4 track');
+    assert.equal(parsed266.width, 320);
+    assert.equal(parsed266.height, 240);
+    assert.match(parsed266.codec, /^avc1\.[0-9a-f]{6}$/);
+    assert.equal(parsed266.samples.length, 266);
+    assert.ok(parsed266.fps >= 250 && parsed266.fps <= 275);
+    assert.ok(parsed266.description.length > 8);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 
