@@ -4,8 +4,10 @@ import type {
   AudioMode,
   CreateJobPayload,
   InterpolationEngine,
+  InterpolationTargetMode,
   OutputCodec,
 } from '../types/interpolation';
+import { InterpolationRateControl } from './InterpolationRateControl';
 import { VideoTrimEditor } from './VideoTrimEditor';
 import {
   CODEC_DESCRIPTIONS,
@@ -15,6 +17,8 @@ import {
   describeFormatConversion,
   formatBytes,
   formatDuration,
+  formatFpsLabel,
+  formatMultiplierLabel,
   getDefaultCodecForFileName,
   inspectVideoFile,
   isGifFileName,
@@ -39,7 +43,9 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
   const [height, setHeight] = useState(1080);
   const [durationSec, setDurationSec] = useState(15);
   const [sourceFps, setSourceFps] = useState(30);
-  const [multiplier, setMultiplier] = useState<2 | 4 | 8>(2);
+  const [multiplier, setMultiplier] = useState<number>(2);
+  const [targetMode, setTargetMode] = useState<InterpolationTargetMode>('multiplier');
+  const [customTargetFps, setCustomTargetFps] = useState<number | null>(null);
   const [engine, setEngine] = useState<InterpolationEngine>('rife-v4.25');
   const [codec, setCodec] = useState<OutputCodec>('h264');
   const [audioMode, setAudioMode] = useState<AudioMode>('copy');
@@ -76,6 +82,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
   const specs = calculateTargetSpecs({
     sourceFps,
     multiplier,
+    targetFps: customTargetFps,
+    targetMode,
     durationSec,
     width,
     height,
@@ -89,7 +97,9 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
   const syncAutoTitleForSpecs = (
     targetFileName: string,
     nextSourceFps: number,
-    nextMultiplier: 2 | 4 | 8,
+    nextMultiplier: number,
+    nextTargetFpsOverride: number | null,
+    nextTargetMode: InterpolationTargetMode,
     nextDurationSec: number,
     nextWidth: number,
     nextHeight: number,
@@ -98,6 +108,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
     const nextTargetFps = calculateTargetSpecs({
       sourceFps: nextSourceFps,
       multiplier: nextMultiplier,
+      targetFps: nextTargetFpsOverride,
+      targetMode: nextTargetMode,
       durationSec: nextDurationSec,
       width: nextWidth,
       height: nextHeight,
@@ -130,7 +142,17 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
     setCodec(nextCodec);
     setTrimStartSec(null);
     setTrimEndSec(null);
-    syncAutoTitleForSpecs(normalizedName, sourceFps, multiplier, durationSec, width, height, nextCodec);
+    syncAutoTitleForSpecs(
+      normalizedName,
+      sourceFps,
+      multiplier,
+      customTargetFps,
+      targetMode,
+      durationSec,
+      width,
+      height,
+      nextCodec
+    );
     setError(null);
 
     const info = await inspectVideoFile(file, { width, height, durationSec });
@@ -149,6 +171,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
       normalizedName,
       resolvedSourceFps,
       multiplier,
+      customTargetFps,
+      targetMode,
       info.durationSec,
       info.width,
       info.height,
@@ -174,7 +198,9 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
           height,
           durationSec,
           sourceFps,
-          multiplier,
+          multiplier: specs.resolvedMultiplier,
+          targetFps: specs.targetFps,
+          targetMode: specs.resolvedMode,
           engine,
           uhdMode: width >= 3840 || height >= 2160,
           sceneDetection: true,
@@ -292,38 +318,31 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
             </div>
 
             <div className="sm:col-span-2">
-              <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                Multiplicador de FPS ({sourceFps} → {sourceFps * multiplier} fps)
-              </span>
-              <div className="grid grid-cols-3 gap-1 rounded-xl border border-indigo-300/[0.12] bg-[#060917] p-1">
-                {([2, 4, 8] as const).map((mult) => (
-                  <button
-                    key={mult}
-                    type="button"
-                    onClick={() => {
-                      setMultiplier(mult);
-                      if (selectedFile) {
-                        syncAutoTitleForSpecs(
-                          selectedFile.name,
-                          sourceFps,
-                          mult,
-                          durationSec,
-                          width,
-                          height,
-                          codec
-                        );
-                      }
-                    }}
-                    className={`rounded-lg py-1.5 text-xs font-semibold transition-all whitespace-nowrap ${
-                      multiplier === mult
-                        ? 'btn-cyan-glow text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {mult}x ({sourceFps * mult} fps)
-                  </button>
-                ))}
-              </div>
+              <InterpolationRateControl
+                sourceFps={sourceFps}
+                multiplier={specs.resolvedMultiplier}
+                targetFps={specs.targetFps}
+                targetMode={specs.resolvedMode}
+                compact
+                onChangeCommit={(next) => {
+                  setMultiplier(next.multiplier);
+                  setTargetMode(next.targetMode);
+                  setCustomTargetFps(next.targetMode === 'fps' ? next.targetFps : null);
+                  if (selectedFile) {
+                    syncAutoTitleForSpecs(
+                      selectedFile.name,
+                      sourceFps,
+                      next.multiplier,
+                      next.targetMode === 'fps' ? next.targetFps : null,
+                      next.targetMode,
+                      durationSec,
+                      width,
+                      height,
+                      codec
+                    );
+                  }
+                }}
+              />
             </div>
 
             <div className="sm:col-span-2">
@@ -437,6 +456,8 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
                           selectedFile.name,
                           nextFps,
                           multiplier,
+                          customTargetFps,
+                          targetMode,
                           durationSec,
                           width,
                           height,
@@ -502,7 +523,7 @@ export const NewJobModal: React.FC<NewJobModalProps> = ({ open, onClose, onCreat
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-4 text-xs text-slate-400 tabular-nums">
             <div>
-              Saída: <span className="font-mono text-slate-200">{specs.targetFps} fps</span>
+              Saída: <span className="font-mono text-slate-200">{formatFpsLabel(specs.targetFps)} fps ({formatMultiplierLabel(specs.resolvedMultiplier)})</span>
               <span className="mx-2 text-slate-600">·</span>
               <span>~{formatDuration(specs.estimatedT4Seconds)} na T4</span>
             </div>

@@ -97,6 +97,7 @@ service cloud.firestore {
           'sourceFps',
           'multiplier',
           'targetFps',
+          'targetMode',
           'engine',
           'uhdMode',
           'sceneDetection',
@@ -148,8 +149,9 @@ service cloud.firestore {
         && data.height is int && data.height >= 1 && data.height <= 16384
         && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 86400
         && data.sourceFps is number && data.sourceFps >= 1 && data.sourceFps <= 480
-        && data.multiplier in [2, 4, 8]
+        && data.multiplier is number && data.multiplier >= 0.25 && data.multiplier <= 16
         && data.targetFps is number && data.targetFps >= 1 && data.targetFps <= 3840
+        && (!('targetMode' in data) || data.targetMode in ['multiplier', 'fps'])
         && data.engine in ['rife-v4.25', 'rife-v4.6', 'film-net']
         && data.uhdMode is bool
         && data.sceneDetection is bool
@@ -217,6 +219,7 @@ service cloud.firestore {
           'sourceFps',
           'multiplier',
           'targetFps',
+          'targetMode',
           'engine',
           'uhdMode',
           'sceneDetection',
@@ -282,6 +285,7 @@ service cloud.firestore {
           'sourceFps',
           'multiplier',
           'targetFps',
+          'targetMode',
           'engine',
           'uhdMode',
           'sceneDetection',
@@ -343,6 +347,7 @@ service cloud.firestore {
           'sourceFps',
           'multiplier',
           'targetFps',
+          'targetMode',
           'engine',
           'uhdMode',
           'sceneDetection',

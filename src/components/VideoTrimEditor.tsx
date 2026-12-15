@@ -10,7 +10,7 @@ interface VideoTrimEditorProps {
   durationSec: number;
   sourceFps: number;
   targetFps: number;
-  multiplier: 2 | 4 | 8;
+  multiplier: number;
   trimStartSec?: number | null;
   trimEndSec?: number | null;
   previewUrl?: string | null;

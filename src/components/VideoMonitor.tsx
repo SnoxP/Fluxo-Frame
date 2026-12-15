@@ -44,6 +44,7 @@ import {
   buildOutputFileNameWithFps,
   clampPlaybackSpeed,
   evaluateComparePlaybackSync,
+  formatMultiplierLabel,
   formatPlaybackSpeedLabel,
   formatTrimTimestamp,
   getQualityAssuranceRecommendation,
@@ -69,7 +70,7 @@ export interface VideoMonitorProps {
   token: string;
   sourceFps: number;
   targetFps: number;
-  multiplier: 2 | 4 | 8;
+  multiplier: number;
   durationSec: number;
   width: number;
   height: number;
@@ -1810,7 +1811,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             </h2>
             <p className="mt-0.5 text-xs text-slate-400 leading-relaxed">
               {hasRealResult
-                ? `Vídeo pronto em ${targetFps} fps (${multiplier}x). Compare sincronizado ou baixe abaixo.`
+                ? `Vídeo pronto em ${targetFps} fps (${formatMultiplierLabel(multiplier)}). Compare sincronizado ou baixe abaixo.`
                 : isInterpolating
                   ? 'Interpolação em andamento no Colab. Exibindo apenas o vídeo original até a conclusão.'
                   : status === 'completed'
@@ -2013,7 +2014,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               Aguardando arquivo final processado pelo Colab ({targetFps} fps · {codec.toUpperCase()}).
             </p>
             <p className="mt-3 font-mono text-xs font-semibold text-sky-300 tabular-nums">
-              {sourceFps} fps → {targetFps} fps ({multiplier}x)
+              {sourceFps} fps → {targetFps} fps ({formatMultiplierLabel(multiplier)})
             </p>
           </div>
         )}
@@ -2027,7 +2028,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             Taxa de quadros
           </dt>
           <dd className="font-mono font-semibold text-white tabular-nums">
-            {sourceFps} → {targetFps} fps ({multiplier}x)
+            {sourceFps} → {targetFps} fps ({formatMultiplierLabel(multiplier)})
           </dd>
         </div>
         <div className="flex items-center justify-between py-2">

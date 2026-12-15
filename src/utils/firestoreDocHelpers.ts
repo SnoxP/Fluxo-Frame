@@ -1,4 +1,5 @@
 import type { LogEntry, VideoJob } from '../types/interpolation';
+import { normalizeInterpolationMultiplier } from './interpolation';
 
 const VALID_ENGINES = new Set(['rife-v4.25', 'rife-v4.6', 'film-net']);
 const VALID_CODECS = new Set(['h264', 'hevc', 'mov', 'prores', 'gif']);
@@ -29,6 +30,7 @@ const OPTIONAL_JOB_KEYS = [
   'chunkDurationSec',
   'trimStartSec',
   'trimEndSec',
+  'targetMode',
   'importedToHistory',
   'queuedForWorker',
   'currentPart',
@@ -122,7 +124,7 @@ export function sanitizeJobForFirestore(
   job: VideoJob,
   timestamps: { createdAt: unknown; updatedAt: unknown }
 ): Record<string, unknown> {
-  const mult: 2 | 4 | 8 = job.multiplier === 4 || job.multiplier === 8 ? job.multiplier : 2;
+  const mult = normalizeInterpolationMultiplier(job.multiplier, 2);
   const engine = VALID_ENGINES.has(job.engine) ? job.engine : 'rife-v4.25';
   const codec = VALID_CODECS.has(job.codec) ? job.codec : 'h264';
   const rawStatus = VALID_STATUSES.has(job.status) ? job.status : 'waiting_colab';
@@ -239,6 +241,9 @@ export function sanitizeJobForFirestore(
   const sourceUrl = clampOptionalStr(job.sourceUrl, 500);
   if (sourceUrl) docData.sourceUrl = sourceUrl;
   if (resultUrl) docData.resultUrl = resultUrl;
+  if (job.targetMode === 'fps' || job.targetMode === 'multiplier') {
+    docData.targetMode = job.targetMode;
+  }
   if (job.importedToHistory === true) {
     docData.importedToHistory = true;
   }
@@ -340,7 +345,7 @@ function toIsoString(raw: unknown): string {
 }
 
 export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string): VideoJob {
-  const mult: 2 | 4 | 8 = raw.multiplier === 4 || raw.multiplier === 8 ? raw.multiplier : 2;
+  const mult = normalizeInterpolationMultiplier(raw.multiplier, 2);
   const engine =
     typeof raw.engine === 'string' && VALID_ENGINES.has(raw.engine)
       ? (raw.engine as VideoJob['engine'])
@@ -392,6 +397,8 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
     sourceFps: typeof raw.sourceFps === 'number' ? raw.sourceFps : 30,
     multiplier: mult,
     targetFps: typeof raw.targetFps === 'number' ? raw.targetFps : 60,
+    targetMode:
+      raw.targetMode === 'fps' || raw.targetMode === 'multiplier' ? raw.targetMode : undefined,
     engine,
     uhdMode: Boolean(raw.uhdMode),
     sceneDetection: raw.sceneDetection !== false,

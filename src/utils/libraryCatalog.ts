@@ -6,11 +6,13 @@ import {
   buildOutputFileNameWithFps,
   buildVideoTitleWithFps,
   cleanVideoTitleBase,
+  formatMultiplierLabel,
   getFileExtension,
   inferVideoMimeType,
   isGenericOrAutoVideoTitle,
   isGifFileName,
   normalizeTrimRange,
+  roundRateValue,
 } from './interpolation';
 
 export type LibraryVideoKind = 'uploaded' | 'interpolated';
@@ -29,7 +31,7 @@ export interface LibraryVideoItem {
   isGif: boolean;
   fps: number | null;
   sourceFps?: number;
-  multiplier?: 2 | 4 | 8;
+  multiplier?: number;
   interpolationCount?: number;
   isDuplicate?: boolean;
   duplicateGroupCount?: number;
@@ -102,13 +104,17 @@ export function normalizeCanonicalLibraryStemKey(fileName: string): string {
 function inferMultiplierFromFps(
   targetFps: number | null | undefined,
   sourceFps: number | null | undefined
-): 2 | 4 | 8 | undefined {
+): number | undefined {
   if (!targetFps || !sourceFps || targetFps <= 0 || sourceFps <= 0) return undefined;
   const ratio = targetFps / sourceFps;
-  for (const candidate of [2, 4, 8] as const) {
+  for (const candidate of [2, 4, 8]) {
     if (Math.abs(ratio - candidate) <= candidate * 0.08) {
       return candidate;
     }
+  }
+  const rounded = roundRateValue(ratio);
+  if (rounded >= 0.25 && rounded <= 16) {
+    return rounded;
   }
   return undefined;
 }
@@ -122,7 +128,7 @@ export function formatInterpolatedStatusLabel(
   const times = Math.max(1, item.interpolationCount ?? 1);
   const timesLabel = `${times} ${times === 1 ? 'vez' : 'vezes'}`;
   if (item.multiplier) {
-    return `Interpolado ${item.multiplier}x · ${timesLabel}`;
+    return `Interpolado ${formatMultiplierLabel(item.multiplier)} · ${timesLabel}`;
   }
   return `Interpolado · ${timesLabel}`;
 }

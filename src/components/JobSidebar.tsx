@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import type { JobStatus, VideoJob } from '../types/interpolation';
 import { isJobEffectivelyCompleted } from '../utils/firestoreDocHelpers';
-import { getStatusLabel, isGifFileName } from '../utils/interpolation';
+import { formatMultiplierLabel, getStatusLabel, isGifFileName } from '../utils/interpolation';
 import { usePointerGridDrag } from '../hooks/usePointerGridDrag';
 import {
   mergeOrderedIds,
@@ -797,7 +797,7 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                         {effectiveStatus === 'running'
                           ? `${Math.round(job.progressPercent)}%`
                           : isCompact3
-                            ? `${job.multiplier}x`
+                            ? formatMultiplierLabel(job.multiplier)
                             : getStatusLabel(effectiveStatus)}
                       </span>
                     </div>
@@ -826,7 +826,7 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                       </p>
                       {!isCompact3 && (
                         <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400 tabular-nums">
-                          {job.sourceFps}→{job.targetFps} fps · {job.multiplier}x
+                          {job.sourceFps}→{job.targetFps} fps · {formatMultiplierLabel(job.multiplier)}
                         </p>
                       )}
                     </button>

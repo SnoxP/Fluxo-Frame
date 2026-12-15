@@ -4,6 +4,8 @@ export type OutputCodec = 'h264' | 'hevc' | 'mov' | 'prores' | 'gif';
 
 export type AudioMode = 'copy' | 'mute';
 
+export type InterpolationTargetMode = 'multiplier' | 'fps';
+
 export type JobStatus = 'waiting_colab' | 'running' | 'completed' | 'error';
 
 export type PipelineStage =
@@ -60,8 +62,9 @@ export interface VideoJob {
   height: number;
   durationSec: number;
   sourceFps: number;
-  multiplier: 2 | 4 | 8;
+  multiplier: number;
   targetFps: number;
+  targetMode?: InterpolationTargetMode;
   engine: InterpolationEngine;
   uhdMode: boolean;
   sceneDetection: boolean;
@@ -109,7 +112,9 @@ export interface CreateJobPayload {
   height: number;
   durationSec: number;
   sourceFps: number;
-  multiplier: 2 | 4 | 8;
+  multiplier: number;
+  targetFps?: number;
+  targetMode?: InterpolationTargetMode;
   engine: InterpolationEngine;
   uhdMode: boolean;
   sceneDetection: boolean;

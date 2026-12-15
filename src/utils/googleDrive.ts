@@ -12,6 +12,7 @@ import {
   getOutputExtensionForCodec,
   inferVideoMimeType,
   normalizeTrimRange,
+  roundRateValue,
 } from './interpolation';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -68,7 +69,7 @@ export interface ExistingDriveVideoAssets {
   interpolatedMatch: DriveInterpolatedFileMatch | null;
   alternateInterpolatedMatch: DriveInterpolatedFileMatch | null;
   alternateMatches?: DriveInterpolatedFileMatch[];
-  inferredMultiplier?: 2 | 4 | 8;
+  inferredMultiplier?: number;
 }
 
 export function escapeDriveQueryString(value: string): string {
@@ -197,7 +198,7 @@ export function pickBestInterpolatedDriveMatch(params: {
   sourceFileName: string;
   targetFps: number;
   codec: OutputCodec;
-  multiplier: 2 | 4 | 8;
+  multiplier: number;
   seamlessLoop?: boolean;
   durationSec?: number;
   trimStartSec?: number | null;
@@ -209,7 +210,7 @@ export function pickBestInterpolatedDriveMatch(params: {
   bestMatch: DriveInterpolatedFileMatch | null;
   alternateMatch: DriveInterpolatedFileMatch | null;
   alternateMatches?: DriveInterpolatedFileMatch[];
-  inferredMultiplier?: 2 | 4 | 8;
+  inferredMultiplier?: number;
 } {
   const {
     files,
@@ -343,10 +344,10 @@ export function pickBestInterpolatedDriveMatch(params: {
   }
 
   if (allowInferBestMultiplier && sourceFpsKnown && sourceFps && sourceFps > 0) {
-    const validMults: Array<2 | 4 | 8> = [2, 4, 8];
+    const validMults = [2, 4, 8];
     for (const c of sorted) {
       if (c.ext !== expectedExt) continue;
-      let bestMult: 2 | 4 | 8 | undefined;
+      let bestMult: number | undefined;
       let bestErr = Infinity;
       for (const m of validMults) {
         const expectedM = sourceFps * m;
@@ -356,6 +357,12 @@ export function pickBestInterpolatedDriveMatch(params: {
           bestMult = m;
         }
       }
+      if (!bestMult) {
+        const ratio = roundRateValue(c.parsedFps / sourceFps);
+        if (ratio >= 0.25 && ratio <= 16) {
+          bestMult = ratio;
+        }
+      }
       if (bestMult) {
         return { bestMatch: c, alternateMatch: null, inferredMultiplier: bestMult };
       }
@@ -363,7 +370,7 @@ export function pickBestInterpolatedDriveMatch(params: {
   }
 
   if (!sourceFpsKnown) {
-    const validMults: Array<2 | 4 | 8> = allowInferBestMultiplier ? [multiplier, 2, 4, 8] : [multiplier];
+    const validMults = allowInferBestMultiplier ? [multiplier, 2, 4, 8] : [multiplier];
     for (const c of sorted) {
       if (c.ext !== expectedExt) continue;
       for (const m of validMults) {
@@ -618,7 +625,7 @@ export async function findExistingDriveAssetsForVideo(
     fileName: string;
     targetFps: number;
     codec: OutputCodec;
-    multiplier: 2 | 4 | 8;
+    multiplier: number;
     seamlessLoop?: boolean;
     durationSec?: number;
     trimStartSec?: number | null;

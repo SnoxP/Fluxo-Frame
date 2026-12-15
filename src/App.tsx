@@ -25,6 +25,7 @@ import {
   UPLOAD_CHUNK_BYTES,
   buildVideoTitleWithFps,
   calculateTargetSpecs,
+  formatMultiplierLabel,
   formatTrimTag,
   getDefaultCodecForFileName,
   getOutputExtensionForCodec,
@@ -147,6 +148,7 @@ const DEFAULT_DRAFT_CONFIG: CreateJobPayload = {
   durationSec: 12,
   sourceFps: 30,
   multiplier: 2,
+  targetMode: 'multiplier',
   engine: 'rife-v4.25',
   uhdMode: false,
   sceneDetection: true,
@@ -1101,6 +1103,8 @@ export default function App() {
     const specs = calculateTargetSpecs({
       sourceFps: draftConfig.sourceFps,
       multiplier: draftConfig.multiplier,
+      targetFps: draftConfig.targetFps,
+      targetMode: draftConfig.targetMode,
       durationSec: draftConfig.durationSec,
       width: draftConfig.width,
       height: draftConfig.height,
@@ -1127,8 +1131,9 @@ export default function App() {
       trimStartSec: draftConfig.trimStartSec,
       trimEndSec: draftConfig.trimEndSec,
       sourceFps: draftConfig.sourceFps,
-      multiplier: draftConfig.multiplier,
+      multiplier: specs.resolvedMultiplier,
       targetFps: specs.targetFps,
+      targetMode: specs.resolvedMode,
       engine: draftConfig.engine,
       uhdMode: draftConfig.uhdMode,
       sceneDetection: draftConfig.sceneDetection,
@@ -1217,7 +1222,7 @@ export default function App() {
       sourceFileName?: string;
       sourceSizeBytes?: number;
       driveFolderId?: string;
-      multiplier?: 2 | 4 | 8;
+      multiplier?: number;
       title?: string;
       fallbackCodec: OutputCodec;
       importedToHistory?: boolean;
@@ -1300,7 +1305,7 @@ export default function App() {
       fileName: string;
       targetFps: number;
       codec: OutputCodec;
-      multiplier: 2 | 4 | 8;
+      multiplier: number;
       seamlessLoop?: boolean;
       durationSec?: number;
       trimStartSec?: number | null;
@@ -1314,7 +1319,7 @@ export default function App() {
       interpolatedMatch: DriveInterpolatedFileMatch;
       sourceDriveFileId?: string;
       driveFolderId?: string;
-      inferredMultiplier?: 2 | 4 | 8;
+      inferredMultiplier?: number;
     } | null> => {
       const wantLoop = Boolean(params.seamlessLoop);
       const expectedTotalDur =
@@ -1362,7 +1367,7 @@ export default function App() {
       if (candidates.length === 0) return null;
 
       const token = params.accessToken ?? googleAccessToken;
-      const validMults: Array<2 | 4 | 8> = [2, 4, 8];
+      const validMults = [2, 4, 8];
 
       const scored = candidates
         .map((c) => {
@@ -1372,7 +1377,7 @@ export default function App() {
           const effectiveFps = resultParsed?.fps ?? c.targetFps;
           const diff = Math.abs(effectiveFps - params.targetFps);
           const exactHit = diff <= fpsTolerance;
-          let inferredMult: 2 | 4 | 8 | undefined = exactHit ? params.multiplier : undefined;
+          let inferredMult: number | undefined = exactHit ? params.multiplier : undefined;
 
           if (!exactHit && params.allowInferBestMultiplier) {
             const refSourceFps = params.sourceFpsKnown && params.sourceFps ? params.sourceFps : c.sourceFps;
@@ -1382,6 +1387,12 @@ export default function App() {
                 if (Math.abs(effectiveFps - expectedM) <= Math.max(1.5, expectedM * 0.15)) {
                   inferredMult = m;
                   break;
+                }
+              }
+              if (!inferredMult) {
+                const ratio = Math.round((effectiveFps / refSourceFps) * 100) / 100;
+                if (ratio >= 0.25 && ratio <= 16) {
+                  inferredMult = ratio;
                 }
               }
             }
@@ -3032,7 +3043,7 @@ export default function App() {
             : item.kind === 'uploaded' && item.fps && item.fps > 0
               ? item.fps
               : 30;
-      const multiplier: 2 | 4 | 8 = item.multiplier ?? 2;
+      const multiplier: number = item.multiplier ?? 2;
 
       const createPayload: CreateJobPayload = {
         ...DEFAULT_DRAFT_CONFIG,
@@ -3534,7 +3545,7 @@ export default function App() {
                         </h1>
                         <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
                           <span>
-                            {displayedJob.sourceFps} → {displayedJob.targetFps} fps ({displayedJob.multiplier}x)
+                            {displayedJob.sourceFps} → {displayedJob.targetFps} fps ({formatMultiplierLabel(displayedJob.multiplier)})
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>{displayedJob.engine}</span>

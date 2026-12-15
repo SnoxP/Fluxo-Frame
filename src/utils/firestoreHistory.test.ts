@@ -224,6 +224,28 @@ test('fromFirestoreJobDoc and sanitizeJobForFirestore normalize stale 2% running
   assert.equal(sanitized.progressPercent, 100);
 });
 
+test('sanitizeJobForFirestore and buildFirestoreUpdatePatch persist custom decimal multiplier and targetMode', () => {
+  const customRateJob: VideoJob = {
+    ...baseJob,
+    sourceFps: 24,
+    multiplier: 2.5,
+    targetFps: 60,
+    targetMode: 'fps',
+  };
+  const sanitized = sanitizeJobForFirestore('uid_firebase_1', customRateJob, {
+    createdAt: 'TS1',
+    updatedAt: 'TS2',
+  });
+  assert.equal(sanitized.multiplier, 2.5);
+  assert.equal(sanitized.targetFps, 60);
+  assert.equal(sanitized.targetMode, 'fps');
 
+  const restored = fromFirestoreJobDoc(sanitized, customRateJob.id);
+  assert.equal(restored.multiplier, 2.5);
+  assert.equal(restored.targetFps, 60);
+  assert.equal(restored.targetMode, 'fps');
 
-
+  const sentinel = { __deleteField: true };
+  const patchCleared = buildFirestoreUpdatePatch('uid_firebase_1', baseJob, 'TS3', sentinel);
+  assert.deepEqual(patchCleared.targetMode, sentinel);
+});

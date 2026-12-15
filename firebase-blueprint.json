@@ -113,11 +113,14 @@
           "type": "number"
         },
         "multiplier": {
-          "type": "integer",
-          "enum": [2, 4, 8]
+          "type": "number"
         },
         "targetFps": {
           "type": "number"
+        },
+        "targetMode": {
+          "type": "string",
+          "enum": ["multiplier", "fps"]
         },
         "engine": {
           "type": "string",

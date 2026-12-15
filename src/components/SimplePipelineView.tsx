@@ -22,6 +22,7 @@ import type {
   CreateJobPayload,
   GoogleUserInfo,
   InterpolationEngine,
+  InterpolationTargetMode,
   JobStatus,
   OutputCodec,
   PipelineStage,
@@ -29,6 +30,7 @@ import type {
   WorkerStatus,
 } from '../types/interpolation';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { InterpolationRateControl, type InterpolationRateCommit } from './InterpolationRateControl';
 import { VideoMonitor } from './VideoMonitor';
 import { VideoTrimEditor } from './VideoTrimEditor';
 import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
@@ -49,6 +51,8 @@ import {
   formatBytes,
   formatDuration,
   formatEta,
+  formatFpsLabel,
+  formatMultiplierLabel,
   formatTrimTimestamp,
   getDefaultCodecForFileName,
   getStageLabel,
@@ -63,8 +67,9 @@ import {
 
 export interface UploadSourceOptions {
   targetFps?: number;
+  targetMode?: InterpolationTargetMode;
   codec?: OutputCodec;
-  multiplier?: 2 | 4 | 8;
+  multiplier?: number;
   seamlessLoop?: boolean;
   durationSec?: number;
   trimStartSec?: number | null;
@@ -376,6 +381,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       const effectiveSpecs = calculateTargetSpecs({
         sourceFps: effectiveSourceFps,
         multiplier: job.multiplier,
+        targetFps: job.targetFps,
+        targetMode: job.targetMode,
         durationSec: info.durationSec,
         width: info.width,
         height: info.height,
@@ -406,8 +413,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
       const uploadHints: UploadSourceOptions = {
         targetFps: effectiveSpecs.targetFps,
+        targetMode: effectiveSpecs.resolvedMode,
         codec: matchedCodec,
-        multiplier: job.multiplier,
+        multiplier: effectiveSpecs.resolvedMultiplier,
         seamlessLoop: Boolean(job.seamlessLoop),
         durationSec: info.durationSec,
         trimStartSec: null,
@@ -429,7 +437,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             height: info.height,
             durationSec: info.durationSec,
             sourceFps: effectiveSourceFps,
-            multiplier: job.multiplier,
+            multiplier: effectiveSpecs.resolvedMultiplier,
+            targetFps: effectiveSpecs.targetFps,
+            targetMode: effectiveSpecs.resolvedMode,
             engine: job.engine,
             uhdMode: job.uhdMode || info.width >= 3840 || info.height >= 2160,
             sceneDetection: job.sceneDetection,
@@ -486,14 +496,23 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     }
   };
 
-  const handleMultiplierChange = async (mult: 2 | 4 | 8) => {
-    if (job.status === 'running' || job.multiplier === mult) return;
+  const handleRateChange = async (next: InterpolationRateCommit) => {
+    if (job.status === 'running') return;
+    if (
+      Math.abs(job.multiplier - next.multiplier) < 0.005 &&
+      Math.abs(job.targetFps - next.targetFps) < 0.01 &&
+      (job.targetMode ?? 'multiplier') === next.targetMode
+    ) {
+      return;
+    }
     const currentTitle = titleDraft.trim() || job.title;
     const shouldSyncAutoTitle =
       !isDraft && isAutoVideoTitleForFile(currentTitle, job.fileName, job.targetFps);
     const nextTargetFps = calculateTargetSpecs({
       sourceFps: job.sourceFps,
-      multiplier: mult,
+      multiplier: next.multiplier,
+      targetFps: next.targetFps,
+      targetMode: next.targetMode,
       durationSec: job.durationSec,
       width: job.width,
       height: job.height,
@@ -510,7 +529,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       setTitleDraft(nextTitle);
     }
     await runSaveConfig({
-      multiplier: mult,
+      multiplier: next.multiplier,
+      targetFps: nextTargetFps,
+      targetMode: next.targetMode,
       ...(nextTitle ? { title: nextTitle } : {}),
     });
   };
@@ -910,83 +931,71 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
             </p>
           )}
 
-          {/* Multiplier + Primary Action Row */}
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div
-                role="group"
-                aria-label="Multiplicador de FPS"
-                className="flex items-center gap-1 rounded-xl border border-indigo-300/[0.12] bg-[#060917]/85 p-1"
-              >
-                {([2, 4, 8] as const).map((mult) => (
-                  <button
-                    key={mult}
-                    type="button"
-                    disabled={isEffectiveRunning}
-                    onClick={() => handleMultiplierChange(mult)}
-                    className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold tabular-nums transition-all whitespace-nowrap disabled:opacity-50 ${
-                      job.multiplier === mult
-                        ? 'btn-cyan-glow text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {mult}x
-                  </button>
-                ))}
-              </div>
-              <span className="rounded-lg border border-indigo-300/[0.12] bg-[#0A1022]/90 px-3 py-1.5 font-mono text-xs text-slate-200 tabular-nums whitespace-nowrap">
-                {job.sourceFps} → {job.targetFps} fps
-              </span>
-            </div>
+          {/* Draggable Horizontal Interpolation Rate Control + Primary Action */}
+          <div className="mt-4 space-y-3">
+            <InterpolationRateControl
+              sourceFps={job.sourceFps}
+              multiplier={job.multiplier}
+              targetFps={job.targetFps}
+              targetMode={job.targetMode}
+              disabled={isEffectiveRunning}
+              onChangeCommit={handleRateChange}
+            />
 
-            {effectiveQueuedForWorker || isEffectiveRunning ? (
-              <button
-                type="button"
-                disabled={canceling}
-                onClick={handleCancelColab}
-                className="btn-danger-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <X className="h-3.5 w-3.5" />
-                {canceling ? 'Cancelando...' : 'Cancelar'}
-              </button>
-            ) : (() => {
-              const alreadyInterpolated = Boolean(effectivelyCompleted || job.hasUploadedResult);
-              return (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="rounded-lg border border-indigo-300/[0.12] bg-[#0A1022]/90 px-3 py-1.5 font-mono text-xs text-slate-200 tabular-nums whitespace-nowrap">
+                {formatFpsLabel(job.sourceFps)} → {formatFpsLabel(job.targetFps)} fps ({formatMultiplierLabel(job.multiplier)})
+              </span>
+
+              {effectiveQueuedForWorker || isEffectiveRunning ? (
                 <button
                   type="button"
-                  data-testid="interpolate-submit-btn"
-                  disabled={!isLoggedIn || starting || savingConfig || uploading || (isColabActive && !job.hasUploadedSource)}
-                  title={
-                    !isLoggedIn
-                      ? 'Entre com sua conta Google antes de interpolar'
-                      : !isColabActive
-                        ? 'Conectar GPU no Colab Auto antes de interpolar'
-                        : !job.hasUploadedSource
-                          ? alreadyInterpolated
-                            ? 'Envie ou vincule o vídeo original para interpolar novamente'
-                            : 'Envie um vídeo primeiro para iniciar'
-                          : alreadyInterpolated
-                            ? 'Interpolar novamente usando o vídeo original'
-                            : undefined
-                  }
-                  onClick={handleStartColab}
-                  className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"
+                  disabled={canceling}
+                  onClick={handleCancelColab}
+                  className="btn-danger-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  {alreadyInterpolated ? (
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  ) : (
-                    <Play className="h-3.5 w-3.5" />
-                  )}
-                  {starting
-                    ? 'Iniciando...'
-                    : savingConfig
-                      ? 'Salvando...'
-                      : alreadyInterpolated
-                        ? 'Interpolar novamente'
-                        : 'Interpolar no Colab'}
+                  <X className="h-3.5 w-3.5" />
+                  {canceling ? 'Cancelando...' : 'Cancelar'}
                 </button>
-              );
-            })()}
+              ) : (() => {
+                const alreadyInterpolated = Boolean(effectivelyCompleted || job.hasUploadedResult);
+                return (
+                  <button
+                    type="button"
+                    data-testid="interpolate-submit-btn"
+                    disabled={!isLoggedIn || starting || savingConfig || uploading || (isColabActive && !job.hasUploadedSource)}
+                    title={
+                      !isLoggedIn
+                        ? 'Entre com sua conta Google antes de interpolar'
+                        : !isColabActive
+                          ? 'Conectar GPU no Colab Auto antes de interpolar'
+                          : !job.hasUploadedSource
+                            ? alreadyInterpolated
+                              ? 'Envie ou vincule o vídeo original para interpolar novamente'
+                              : 'Envie um vídeo primeiro para iniciar'
+                            : alreadyInterpolated
+                              ? 'Interpolar novamente usando o vídeo original'
+                              : undefined
+                    }
+                    onClick={handleStartColab}
+                    className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"
+                  >
+                    {alreadyInterpolated ? (
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    )}
+                    {starting
+                      ? 'Iniciando...'
+                      : savingConfig
+                        ? 'Salvando...'
+                        : alreadyInterpolated
+                          ? 'Interpolar novamente'
+                          : 'Interpolar no Colab'}
+                  </button>
+                );
+              })()}
+            </div>
           </div>
 
           {/* Seamless Loop Interpolation Toggle */}

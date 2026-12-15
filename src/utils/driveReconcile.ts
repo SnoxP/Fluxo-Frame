@@ -125,16 +125,16 @@ export function shouldKeepLocalJobOverCloudSnapshot(
 export function inferMultiplierForTargetFps(params: {
   parsedFps: number;
   sourceFps?: number;
-  fallbackMultiplier?: 2 | 4 | 8;
-}): 2 | 4 | 8 | undefined {
+  fallbackMultiplier?: number;
+}): number | undefined {
   const { parsedFps, sourceFps, fallbackMultiplier } = params;
   if (!Number.isFinite(parsedFps) || parsedFps <= 0) {
     return fallbackMultiplier;
   }
 
-  const validMults: Array<2 | 4 | 8> = [2, 4, 8];
+  const validMults = [2, 4, 8];
   if (typeof sourceFps === 'number' && Number.isFinite(sourceFps) && sourceFps > 0) {
-    let bestMult: 2 | 4 | 8 | undefined;
+    let bestMult: number | undefined;
     let bestErr = Infinity;
     for (const m of validMults) {
       const expected = sourceFps * m;
@@ -145,6 +145,10 @@ export function inferMultiplierForTargetFps(params: {
       }
     }
     if (bestMult) return bestMult;
+    const ratio = Math.round((parsedFps / sourceFps) * 100) / 100;
+    if (ratio >= 0.25 && ratio <= 16) {
+      return ratio;
+    }
   }
 
   return fallbackMultiplier;
@@ -187,7 +191,7 @@ export function isDriveMatchFreshForActiveRun(params: {
 export interface CachedDriveJobMatch {
   sourceMatch: DriveExistingFileMatch | null;
   interpolatedMatch: DriveInterpolatedFileMatch;
-  inferredMultiplier: 2 | 4 | 8;
+  inferredMultiplier: number;
   folderId?: string;
 }
 

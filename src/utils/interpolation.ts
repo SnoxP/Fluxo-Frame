@@ -1,18 +1,158 @@
 import type {
   InterpolationEngine,
   InterpolationStepProgress,
+  InterpolationTargetMode,
   JobStatus,
   OutputCodec,
   PipelineStage,
   VideoJob,
 } from '../types/interpolation';
 
+export const MIN_INTERPOLATION_MULTIPLIER = 0.25;
+export const MAX_INTERPOLATION_MULTIPLIER = 16;
+export const MIN_EXACT_TARGET_FPS = 1;
+export const MAX_EXACT_TARGET_FPS = 3840;
+
 export interface TargetSpecs {
   targetFps: number;
+  resolvedMultiplier: number;
+  resolvedMode: InterpolationTargetMode;
   inputFrames: number;
   outputFrames: number;
   estimatedT4Seconds: number;
   estimatedOutputBytes: number;
+}
+
+export function roundRateValue(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.round(val * 100) / 100;
+}
+
+export function formatMultiplierLabel(multiplier: number): string {
+  const safe = roundRateValue(Math.max(0.01, Number.isFinite(multiplier) ? multiplier : 2));
+  const txt = Number.isInteger(safe) ? String(safe) : String(Number(safe.toFixed(2)));
+  return `${txt}x`;
+}
+
+export function formatFpsLabel(fps: number): string {
+  const safe = roundRateValue(Math.max(0.01, Number.isFinite(fps) ? fps : 30));
+  return Number.isInteger(safe) ? String(safe) : String(Number(safe.toFixed(2)));
+}
+
+export function normalizeInterpolationMultiplier(raw: unknown, fallback = 2): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  const clamped = Math.max(MIN_INTERPOLATION_MULTIPLIER, Math.min(MAX_INTERPOLATION_MULTIPLIER, raw));
+  return roundRateValue(clamped);
+}
+
+export function computeRifeExpForMultiplier(multiplier: number): number {
+  if (!Number.isFinite(multiplier) || multiplier <= 1.001) {
+    return 0;
+  }
+  return Math.max(1, Math.min(4, Math.ceil(Math.log2(multiplier))));
+}
+
+export type ParsedInterpolationTarget =
+  | {
+      valid: true;
+      mode: InterpolationTargetMode;
+      multiplier: number;
+      targetFps: number;
+    }
+  | {
+      valid: false;
+      error: string;
+    };
+
+export function parseInterpolationTargetInput(
+  raw: string,
+  sourceFps: number
+): ParsedInterpolationTarget {
+  const safeSourceFps = Math.max(1, Math.min(480, Number.isFinite(sourceFps) ? sourceFps : 30));
+  const cleaned = raw.trim().replace(',', '.');
+  if (!cleaned) {
+    return {
+      valid: false,
+      error: 'Digite um valor, ex.: x3 (multiplicador) ou 60 (FPS exato).',
+    };
+  }
+
+  const prefixMultMatch = cleaned.match(/^[x×]\s*([0-9]+(?:\.[0-9]+)?)$/i);
+  const suffixMultMatch = cleaned.match(/^([0-9]+(?:\.[0-9]+)?)\s*[x×]$/i);
+  const multStr = prefixMultMatch?.[1] ?? suffixMultMatch?.[1];
+  if (multStr !== undefined) {
+    const multVal = Number(multStr);
+    if (!Number.isFinite(multVal) || multVal < MIN_INTERPOLATION_MULTIPLIER || multVal > MAX_INTERPOLATION_MULTIPLIER) {
+      return {
+        valid: false,
+        error: `Use um multiplicador entre x${MIN_INTERPOLATION_MULTIPLIER} e x${MAX_INTERPOLATION_MULTIPLIER} (ex.: x2,5 ou x4).`,
+      };
+    }
+    const multiplier = roundRateValue(multVal);
+    const targetFps = roundRateValue(
+      Math.max(MIN_EXACT_TARGET_FPS, Math.min(MAX_EXACT_TARGET_FPS, safeSourceFps * multiplier))
+    );
+    return {
+      valid: true,
+      mode: 'multiplier',
+      multiplier,
+      targetFps,
+    };
+  }
+
+  if (/[x×]/i.test(cleaned)) {
+    return {
+      valid: false,
+      error: 'Formato inválido. Para multiplicador use "x" e um número (ex.: x3 ou x2.5).',
+    };
+  }
+
+  const fpsMatch = cleaned.match(/^([0-9]+(?:\.[0-9]+)?)\s*(?:fps)?$/i);
+  if (!fpsMatch) {
+    return {
+      valid: false,
+      error: 'Use número puro para FPS exato (ex.: 60) ou com "x" na frente para multiplicar (ex.: x3).',
+    };
+  }
+
+  const fpsVal = Number(fpsMatch[1]);
+  if (!Number.isFinite(fpsVal) || fpsVal < MIN_EXACT_TARGET_FPS || fpsVal > MAX_EXACT_TARGET_FPS) {
+    return {
+      valid: false,
+      error: `Informe um FPS exato entre ${MIN_EXACT_TARGET_FPS} e ${MAX_EXACT_TARGET_FPS}.`,
+    };
+  }
+
+  const maxAllowedFps = roundRateValue(
+    Math.min(MAX_EXACT_TARGET_FPS, safeSourceFps * MAX_INTERPOLATION_MULTIPLIER)
+  );
+  if (fpsVal > maxAllowedFps + 0.01) {
+    return {
+      valid: false,
+      error: `Para este vídeo (${formatFpsLabel(safeSourceFps)} fps), o máximo suportado é ${formatFpsLabel(maxAllowedFps)} fps (${MAX_INTERPOLATION_MULTIPLIER}x).`,
+    };
+  }
+
+  const minAllowedFps = roundRateValue(
+    Math.max(MIN_EXACT_TARGET_FPS, safeSourceFps * MIN_INTERPOLATION_MULTIPLIER)
+  );
+  if (fpsVal < minAllowedFps - 0.01) {
+    return {
+      valid: false,
+      error: `Para este vídeo (${formatFpsLabel(safeSourceFps)} fps), o mínimo suportado é ${formatFpsLabel(minAllowedFps)} fps (${MIN_INTERPOLATION_MULTIPLIER}x).`,
+    };
+  }
+
+  const targetFps = roundRateValue(fpsVal);
+  const multiplier = normalizeInterpolationMultiplier(targetFps / safeSourceFps, 2);
+  return {
+    valid: true,
+    mode: 'fps',
+    multiplier,
+    targetFps,
+  };
 }
 
 export interface TrimRangeInfo {
@@ -104,7 +244,9 @@ export function formatTrimTag(trim: Pick<TrimRangeInfo, 'enabled' | 'startSec' |
 
 export function calculateTargetSpecs(params: {
   sourceFps: number;
-  multiplier: 2 | 4 | 8;
+  multiplier: number;
+  targetFps?: number | null;
+  targetMode?: InterpolationTargetMode;
   durationSec: number;
   width: number;
   height: number;
@@ -114,12 +256,31 @@ export function calculateTargetSpecs(params: {
   trimStartSec?: number | null;
   trimEndSec?: number | null;
 }): TargetSpecs {
-  const safeFps = Math.max(1, params.sourceFps);
+  const safeFps = Math.max(1, Math.min(480, Number.isFinite(params.sourceFps) ? params.sourceFps : 30));
   const trim = normalizeTrimRange(params.durationSec, params.trimStartSec, params.trimEndSec);
   const safeDuration = trim.enabled
     ? Math.max(0.1, trim.effectiveDurationSec)
     : Math.max(0.5, params.durationSec);
-  const targetFps = Math.round(safeFps * params.multiplier * 100) / 100;
+
+  const hasExplicitFps =
+    params.targetMode === 'fps' &&
+    typeof params.targetFps === 'number' &&
+    Number.isFinite(params.targetFps) &&
+    params.targetFps >= MIN_EXACT_TARGET_FPS;
+
+  const targetFps = hasExplicitFps
+    ? roundRateValue(Math.max(MIN_EXACT_TARGET_FPS, Math.min(MAX_EXACT_TARGET_FPS, params.targetFps!)))
+    : roundRateValue(
+        Math.max(
+          MIN_EXACT_TARGET_FPS,
+          Math.min(MAX_EXACT_TARGET_FPS, safeFps * normalizeInterpolationMultiplier(params.multiplier, 2))
+        )
+      );
+  const resolvedMultiplier = hasExplicitFps
+    ? normalizeInterpolationMultiplier(targetFps / safeFps, 2)
+    : normalizeInterpolationMultiplier(params.multiplier, 2);
+  const resolvedMode: InterpolationTargetMode = hasExplicitFps ? 'fps' : 'multiplier';
+
   const inputFrames = Math.max(1, Math.round(safeFps * safeDuration));
   const outputFrames = Math.max(1, Math.round(targetFps * safeDuration));
 
@@ -154,6 +315,8 @@ export function calculateTargetSpecs(params: {
 
   return {
     targetFps,
+    resolvedMultiplier,
+    resolvedMode,
     inputFrames,
     outputFrames,
     estimatedT4Seconds,
@@ -1155,11 +1318,13 @@ export function buildColabSnippet(
 ): string {
   const rawBase = appBaseUrl.trim().replace(/\/+$/, '');
   const cleanBase = !rawBase || isAiStudioUrl(rawBase) ? DEFAULT_PRODUCTION_URL : rawBase;
-  const exp = job.multiplier === 2 ? 1 : job.multiplier === 4 ? 2 : 3;
+  const safeMult = normalizeInterpolationMultiplier(job.multiplier, 2);
+  const exp = computeRifeExpForMultiplier(safeMult);
   const chunkSec = job.chunkDurationSec > 0 ? job.chunkDurationSec : 0;
   const outputExt = getOutputExtensionForCodec(job.codec);
   const targetCodec = job.codec;
   const targetCrf = job.crf;
+  const targetMode = job.targetMode === 'fps' ? 'fps' : 'multiplier';
 
   const escapedTitle = job.title.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const escapedFileName = job.fileName.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -1198,7 +1363,7 @@ os.replace(local_name, RAW_INPUT)`;
 
   return `# ==============================================================================
 # FluxoFrame Worker — Google Colab GPU Runner (Processamento em Partes)
-# Tarefa: ${job.title} (${job.sourceFps} fps -> ${job.targetFps} fps · ${job.multiplier}x)
+# Tarefa: ${job.title} (${job.sourceFps} fps -> ${job.targetFps} fps · ${formatMultiplierLabel(safeMult)})
 # ==============================================================================
 import concurrent.futures, gc, glob, importlib.util, json, math, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, zipfile, requests
 try:
@@ -1215,8 +1380,10 @@ SOURCE_DRIVE_FILE_ID = "${escapedSourceDriveId}"
 DRIVE_FOLDER_ID = "${escapedDriveFolderId}"
 DRIVE_ACCESS_TOKEN = "${escapedDriveToken}"
 FALLBACK_FPS = ${job.sourceFps}
+TARGET_MODE = "${targetMode}"
+MULTIPLIER_VAL = ${safeMult}
 TARGET_FPS = ${job.targetFps}
-EXP_FACTOR = ${exp}  # 2^${exp} = ${job.multiplier}x
+EXP_FACTOR = ${exp}  # 2^${exp} >= ${safeMult}x
 CHUNK_SECONDS = ${chunkSec}  # 0 = vídeo inteiro; >0 = divide em partes de N segundos
 UPLOAD_CHUNK_BYTES = ${UPLOAD_CHUNK_BYTES}  # 15 MB por envio para respeitar limite de RAM/proxy
 UHD_ENABLED = ${job.uhdMode ? 'True' : 'False'}
@@ -1632,13 +1799,21 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
         def __init__(self, filename, fourcc, fps, frame_size, *args, **kwargs):
             self.filename = filename
             env_fps_raw = os.environ.get("FLUXO_TARGET_FPS", "").strip()
+            env_in_fps_raw = os.environ.get("FLUXO_PIPE_IN_FPS", "").strip()
             env_fps = 0.0
+            env_in_fps = 0.0
             if env_fps_raw:
                 try:
                     env_fps = float(env_fps_raw)
                 except Exception:
                     env_fps = 0.0
+            if env_in_fps_raw:
+                try:
+                    env_in_fps = float(env_in_fps_raw)
+                except Exception:
+                    env_in_fps = 0.0
             self.fps = env_fps if env_fps >= 1.0 else (float(fps) if fps and float(fps) > 0 else 60.0)
+            self.in_fps = env_in_fps if env_in_fps >= 1.0 else self.fps
             self.w = int(frame_size[0])
             self.h = int(frame_size[1])
             self._fallback = None
@@ -1647,21 +1822,22 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             self._error = None
             self._closed = False
             if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
-                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.in_fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
             gop_str = str(max(12, min(60, int(round(self.fps * 0.5)))))
+            vf_args = ["-vf", f"fps={self.fps:.6f}"] if abs(self.in_fps - self.fps) > 0.01 else []
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
+                    enc_candidates.append(vf_args + ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
+                enc_candidates.append(vf_args + ["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
             else:
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
+                    enc_candidates.append(vf_args + ["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
+                enc_candidates.append(vf_args + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
             for enc_args in enc_candidates:
                 err_fh = None
                 proc = None
@@ -1671,7 +1847,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                         "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
                         "-f", "rawvideo", "-vcodec", "rawvideo",
                         "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
-                        "-r", f"{self.fps:.6f}", "-i", "pipe:0",
+                        "-r", f"{self.in_fps:.6f}", "-i", "pipe:0",
                     ] + enc_args + [self.filename]
                     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_fh)
                     if proc.poll() is None:
@@ -1691,7 +1867,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                         except Exception:
                             pass
             if self._proc is None:
-                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.in_fps, frame_size, *args, **kwargs)
 
         def _read_stderr_tail(self):
             if self._stderr_file is None:
@@ -2440,7 +2616,14 @@ try:
     base_fps = meta["avg_fps"] or r_fps_safe or float(FALLBACK_FPS)
     detected_fps = round(base_fps, 2)
     fps_str = f"{base_fps:.3f}".rstrip("0").rstrip(".")
-    target_fps_calc = base_fps * (2 ** EXP_FACTOR)
+    if TARGET_MODE == "fps" and float(TARGET_FPS) >= 1.0:
+        target_fps_calc = float(TARGET_FPS)
+        desired_mult = max(0.1, target_fps_calc / max(0.1, base_fps))
+    else:
+        desired_mult = max(0.1, float(MULTIPLIER_VAL))
+        target_fps_calc = base_fps * desired_mult
+    exp_calc = 0 if desired_mult <= 1.001 else max(1, min(4, int(math.ceil(math.log2(desired_mult)))))
+    rife_in_fps = base_fps * (2 ** exp_calc)
     target_fps_str = f"{target_fps_calc:.6f}".rstrip("0").rstrip(".")
     scene_cut_ssim = round(max(0.05, min(0.18, 0.24 - float(SCENE_THRESHOLD) * 0.35)), 3) if SCENE_DETECTION else 0.0
     is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
@@ -2456,7 +2639,7 @@ try:
     is_trimmed = (eff_start > 0.02) or (raw_dur > 0 and eff_end > 0 and eff_end < raw_dur - 0.05)
     norm_dur = max(0.1, round(eff_end - eff_start, 3)) if is_trimmed else raw_dur
     est_norm_frames = max(1, int(round(norm_dur * base_fps)))
-    est_out_frames = max(1, est_norm_frames * (2 ** EXP_FACTOR))
+    est_out_frames = max(1, int(round(est_norm_frames * desired_mult)))
 
     if not UHD_FLAG and (meta["width"] * meta["height"] >= int(3840 * 2160 * 0.85)):
         UHD_FLAG = detect_uhd_flag()
@@ -2582,7 +2765,7 @@ try:
 
     part_frame_counts = [max(1, count_video_frames(p)) for p in parts]
     total_in_frames = sum(part_frame_counts)
-    total_out_frames = total_in_frames * (2 ** EXP_FACTOR)
+    total_out_frames = max(1, int(round(total_in_frames * desired_mult)))
     total_parts = max(1, len(parts))
     gpu_workers = compute_gpu_workers(torch_cuda_ok, vram_total_mb, meta["width"], meta["height"], total_parts)
     part_done_in = [0] * total_parts
@@ -2607,13 +2790,13 @@ try:
         part_out = f"parts_out/interp_{idx:04d}.mp4"
         part_in_frames = part_frame_counts[idx - 1]
 
-        if part_in_frames < 2:
+        if part_in_frames < 2 or exp_calc == 0:
             run_ffmpeg([
                 "ffmpeg", "-y", "-i", part_path, "-an",
                 "-vf", f"fps={target_fps_str}",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", str(TARGET_CRF),
                 "-pix_fmt", "yuv420p", "-bf", "0", part_out
-            ], f"ajustar trecho curto {idx}")
+            ], f"ajustar trecho {idx} para {target_fps_str} fps")
             with part_progress_lock:
                 part_done_in[idx - 1] = part_in_frames
             return
@@ -2627,8 +2810,8 @@ try:
         for attempt in range(3):
             cmd = [
                 sys.executable, "_fluxo_rife_runner.py",
-                f"--exp={EXP_FACTOR}",
-                f"--fps={max(1, int(round(target_fps_calc)))}",
+                f"--exp={exp_calc}",
+                f"--fps={max(1, int(round(rife_in_fps)))}",
                 f"--model={abs_model_dir}",
                 f"--video={abs_part_in}",
                 f"--output={abs_part_out}",
@@ -2642,6 +2825,7 @@ try:
             sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
             sub_env["FLUXO_TARGET_CODEC"] = OUTPUT_CODEC
             sub_env["FLUXO_TARGET_CRF"] = str(TARGET_CRF)
+            sub_env["FLUXO_PIPE_IN_FPS"] = f"{rife_in_fps:.6f}"
             sub_env["FLUXO_TARGET_FPS"] = f"{target_fps_calc:.6f}"
             sub_env["FLUXO_SCENE_CUT_SSIM"] = str(scene_cut_ssim)
             if disable_pipe:
@@ -2683,7 +2867,7 @@ try:
                         with part_progress_lock:
                             total_done_in = sum(part_done_in)
                             overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
-                        cur_out = min(total_out_frames, total_done_in * (2 ** EXP_FACTOR))
+                        cur_out = min(total_out_frames, int(round(total_done_in * desired_mult)))
                         elapsed = max(0.1, now_loop - start_ts)
                         fps_now = cur_out / elapsed
                         eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
@@ -2704,7 +2888,7 @@ try:
                         part_done_in[idx - 1] = min(part_in_frames, int(round((done_in / tot_in) * part_in_frames)))
                         total_done_in = sum(part_done_in)
                         overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
-                    cur_out = min(total_out_frames, total_done_in * (2 ** EXP_FACTOR))
+                    cur_out = min(total_out_frames, int(round(total_done_in * desired_mult)))
                     elapsed = max(0.1, time.time() - start_ts)
                     fps_now = cur_out / elapsed
                     eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
@@ -2725,6 +2909,18 @@ try:
 
             out_ok = (not stalled) and proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
             if out_ok:
+                if disable_pipe and abs(float(max(1, int(round(rife_in_fps)))) - target_fps_calc) > 0.01:
+                    raw_fallback = abs_part_out + ".rife_raw.mp4"
+                    os.replace(abs_part_out, raw_fallback)
+                    pts_scale = float(max(1, int(round(rife_in_fps)))) / max(0.1, rife_in_fps)
+                    run_ffmpeg([
+                        "ffmpeg", "-y", "-i", raw_fallback, "-an",
+                        "-vf", f"setpts=PTS*{pts_scale:.6f},fps={target_fps_str}",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(TARGET_CRF),
+                        "-pix_fmt", "yuv420p", "-bf", "0", abs_part_out
+                    ], f"ajustar fps da parte {idx}")
+                    if os.path.exists(raw_fallback):
+                        os.remove(raw_fallback)
                 with part_progress_lock:
                     part_done_in[idx - 1] = part_in_frames
                 return
@@ -2734,15 +2930,15 @@ try:
             if attempt < 2:
                 if not local_uhd and ("out of memory" in lower_tail or "cuda error" in lower_tail):
                     local_uhd = detect_uhd_flag()
-                    report("interpolating", 28, sum(part_done_in) * (2 ** EXP_FACTOR), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                    report("interpolating", 28, int(round(sum(part_done_in) * desired_mult)), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                     continue
                 if ("pipe writer" in lower_tail or stalled) and not disable_pipe:
                     disable_pipe = True
-                    report("interpolating", 28, sum(part_done_in) * (2 ** EXP_FACTOR), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Parte {idx}/{total_parts}: alternando gravador para modo compatível...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                    report("interpolating", 28, int(round(sum(part_done_in) * desired_mult)), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Parte {idx}/{total_parts}: alternando gravador para modo compatível...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                     continue
                 if local_fp16:
                     local_fp16 = ""
-                    report("interpolating", 28, sum(part_done_in) * (2 ** EXP_FACTOR), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Parte {idx}/{total_parts}: alternando para FP32 padrão por compatibilidade...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                    report("interpolating", 28, int(round(sum(part_done_in) * desired_mult)), total_out_frames, log=f"[{JOB_TITLE} · {ORIG_FILENAME}] Parte {idx}/{total_parts}: alternando para FP32 padrão por compatibilidade...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                     continue
 
             print(joined_tail)
@@ -2769,7 +2965,7 @@ try:
         except Exception:
             loop_timescale = None
         extra_loop_frames = create_seamless_loop_bridge_part(
-            parts, fps_str, EXP_FACTOR, target_fps_calc, abs_model_dir, fp16_flag, UHD_FLAG,
+            parts, fps_str, max(1, exp_calc), target_fps_calc, abs_model_dir, fp16_flag, UHD_FLAG,
             OUTPUT_CODEC, TARGET_CRF, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log, target_timescale=loop_timescale
         )
         if extra_loop_frames > 0:
@@ -2801,6 +2997,7 @@ try:
                     and m["height"] == first_m["height"]
                     and m["time_base"] == first_m["time_base"]
                     and (m["avg_fps"] or 0.0) >= target_fps_calc * 0.90
+                    and (m["avg_fps"] or 0.0) <= target_fps_calc * 1.10
                     for m in ip_metas
                 )
             )
@@ -2854,7 +3051,7 @@ try:
         _stem = re.sub(r"[_\\-\\s]+\\d+(?:[.,]\\d+)?\\s*fps$", "", os.path.splitext(ORIG_FILENAME)[0], flags=re.IGNORECASE).strip() or os.path.splitext(ORIG_FILENAME)[0]
         _stem = re.sub(r"[_\\-\\s]+loop$", "", _stem, flags=re.IGNORECASE).strip() or _stem
         _stem = re.sub(r"[_\\-\\s]+cut_\\d+(?:\\.\\d+)?s-\\d+(?:\\.\\d+)?s$", "", _stem, flags=re.IGNORECASE).strip() or _stem
-        _fps_val = round(detected_fps * (2 ** EXP_FACTOR), 2)
+        _fps_val = round(target_fps_calc, 2)
         _fps_lbl = str(int(_fps_val)) if float(_fps_val).is_integer() else str(_fps_val)
         _fmt_s = lambda v: str(int(round(v, 2))) if float(round(v, 2)).is_integer() else str(round(v, 2))
         _trim_tag = f"_cut_{_fmt_s(eff_start)}s-{_fmt_s(eff_end)}s" if is_trimmed else ""
@@ -2940,7 +3137,7 @@ export function buildColabNotebook(job: VideoJob, appBaseUrl: string): string {
           '\n',
           `Este notebook conecta a GPU do seu **Google Colab** diretamente ao painel **FluxoFrame** para:\n`,
           `1. Verificar sua GPU NVIDIA (T4 / L4 / A100)\n`,
-          `2. Baixar o vídeo configurado (**${job.sourceFps} fps → ${job.targetFps} fps**, **${job.multiplier}x** via **${job.engine}**)\n`,
+          `2. Baixar o vídeo configurado (**${job.sourceFps} fps → ${job.targetFps} fps**, **${formatMultiplierLabel(normalizeInterpolationMultiplier(job.multiplier, 2))}** via **${job.engine}**)\n`,
           `3. Enviar progresso frame a frame ao vivo para o site\n`,
           `4. Devolver o vídeo final pronto para comparação e download\n`,
           '\n',
@@ -3291,13 +3488,21 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
         def __init__(self, filename, fourcc, fps, frame_size, *args, **kwargs):
             self.filename = filename
             env_fps_raw = os.environ.get("FLUXO_TARGET_FPS", "").strip()
+            env_in_fps_raw = os.environ.get("FLUXO_PIPE_IN_FPS", "").strip()
             env_fps = 0.0
+            env_in_fps = 0.0
             if env_fps_raw:
                 try:
                     env_fps = float(env_fps_raw)
                 except Exception:
                     env_fps = 0.0
+            if env_in_fps_raw:
+                try:
+                    env_in_fps = float(env_in_fps_raw)
+                except Exception:
+                    env_in_fps = 0.0
             self.fps = env_fps if env_fps >= 1.0 else (float(fps) if fps and float(fps) > 0 else 60.0)
+            self.in_fps = env_in_fps if env_in_fps >= 1.0 else self.fps
             self.w = int(frame_size[0])
             self.h = int(frame_size[1])
             self._fallback = None
@@ -3306,21 +3511,22 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
             self._error = None
             self._closed = False
             if not str(filename).lower().endswith((".mp4", ".mov", ".mkv")) or self.w <= 0 or self.h <= 0:
-                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.in_fps, frame_size, *args, **kwargs)
                 return
             use_nvenc = os.environ.get("FLUXO_USE_NVENC", "0") == "1"
             target_codec = os.environ.get("FLUXO_TARGET_CODEC", "h264")
             target_crf_str = os.environ.get("FLUXO_TARGET_CRF", "16")
             enc_candidates = []
             gop_str = str(max(12, min(60, int(round(self.fps * 0.5)))))
+            vf_args = ["-vf", f"fps={self.fps:.6f}"] if abs(self.in_fps - self.fps) > 0.01 else []
             if target_codec in ("h264", "mov"):
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
+                    enc_candidates.append(vf_args + ["-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", target_crf_str, "-b:v", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
+                enc_candidates.append(vf_args + ["-c:v", "libx264", "-preset", "veryfast", "-crf", target_crf_str, "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str, "-bf", "0", "-maxrate", "45M", "-bufsize", "90M"])
             else:
                 if use_nvenc:
-                    enc_candidates.append(["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
-                enc_candidates.append(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
+                    enc_candidates.append(vf_args + ["-c:v", "h264_nvenc", "-preset", "p1", "-bf", "0", "-rc", "constqp", "-qp", "12", "-pix_fmt", "yuv420p", "-g", gop_str])
+                enc_candidates.append(vf_args + ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "10", "-threads", "0", "-pix_fmt", "yuv420p", "-g", gop_str])
             for enc_args in enc_candidates:
                 err_fh = None
                 proc = None
@@ -3330,7 +3536,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                         "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
                         "-f", "rawvideo", "-vcodec", "rawvideo",
                         "-pix_fmt", "bgr24", "-s", f"{self.w}x{self.h}",
-                        "-r", f"{self.fps:.6f}", "-i", "pipe:0",
+                        "-r", f"{self.in_fps:.6f}", "-i", "pipe:0",
                     ] + enc_args + [self.filename]
                     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_fh)
                     if proc.poll() is None:
@@ -3350,7 +3556,7 @@ if os.environ.get("FLUXO_DISABLE_PIPE_WRITER") != "1":
                         except Exception:
                             pass
             if self._proc is None:
-                self._fallback = _ORIG_WRITER(filename, fourcc, self.fps, frame_size, *args, **kwargs)
+                self._fallback = _ORIG_WRITER(filename, fourcc, self.in_fps, frame_size, *args, **kwargs)
 
         def _read_stderr_tail(self):
             if self._stderr_file is None:
@@ -4112,8 +4318,9 @@ def process_job(job, api_base=API_BASE):
     token = job["token"]
     video_title = job.get("title", "Vídeo")
     orig_name = job.get("fileName", "video.mp4")
-    mult = int(job.get("multiplier", 2))
-    exp = 1 if mult == 2 else 2 if mult == 4 else 3
+    target_mode = job.get("targetMode") or "multiplier"
+    mult_val = max(0.25, min(16.0, float(job.get("multiplier") or 2)))
+    explicit_target_fps = float(job.get("targetFps") or 0)
     chunk_sec = int(job.get("chunkDurationSec", 0))
     codec = job.get("codec", "h264")
     crf = int(job.get("crf", 16))
@@ -4196,7 +4403,14 @@ def process_job(job, api_base=API_BASE):
         base_fps = meta["avg_fps"] or r_fps_safe or fallback_fps
         detected_fps = round(base_fps, 2)
         fps_str = f"{base_fps:.3f}".rstrip("0").rstrip(".")
-        target_fps_calc = base_fps * (2 ** exp)
+        if target_mode == "fps" and explicit_target_fps >= 1.0:
+            target_fps_calc = explicit_target_fps
+            desired_mult = max(0.1, target_fps_calc / max(0.1, base_fps))
+        else:
+            desired_mult = max(0.1, mult_val)
+            target_fps_calc = base_fps * desired_mult
+        exp = 0 if desired_mult <= 1.001 else max(1, min(4, int(math.ceil(math.log2(desired_mult)))))
+        rife_in_fps = base_fps * (2 ** exp)
         target_fps_str = f"{target_fps_calc:.6f}".rstrip("0").rstrip(".")
         scene_cut_ssim = round(max(0.05, min(0.18, 0.24 - scene_threshold * 0.35)), 3) if scene_detection else 0.0
         is_cfr = not (meta["r_fps"] and meta["avg_fps"] and abs(meta["r_fps"] - meta["avg_fps"]) > 0.25)
@@ -4211,9 +4425,9 @@ def process_job(job, api_base=API_BASE):
             eff_end = raw_dur if raw_dur > eff_start + 0.05 else eff_start + 0.5
         is_trimmed = (eff_start > 0.02) or (raw_dur > 0 and eff_end > 0 and eff_end < raw_dur - 0.05)
         norm_dur = max(0.1, round(eff_end - eff_start, 3)) if is_trimmed else raw_dur
-        est_norm_frames = max(1, int(round(norm_dur * base_fps))) if norm_dur > 0 else max(1, total_out_est // (2 ** exp))
+        est_norm_frames = max(1, int(round(norm_dur * base_fps))) if norm_dur > 0 else max(1, int(round(total_out_est / max(0.1, desired_mult))))
         if norm_dur > 0:
-            total_out_est = max(1, est_norm_frames * (2 ** exp))
+            total_out_est = max(1, int(round(est_norm_frames * desired_mult)))
 
         if not uhd_flag and (meta["width"] * meta["height"] >= int(3840 * 2160 * 0.85)):
             uhd_flag = detect_uhd_flag()
@@ -4339,7 +4553,7 @@ def process_job(job, api_base=API_BASE):
 
         part_frame_counts = [max(1, count_video_frames(p)) for p in parts]
         total_in_frames = sum(part_frame_counts)
-        total_out_frames = total_in_frames * (2 ** exp)
+        total_out_frames = max(1, int(round(total_in_frames * desired_mult)))
         total_parts = max(1, len(parts))
         gpu_workers = compute_gpu_workers(torch_cuda_ok, vram_total_mb, meta["width"], meta["height"], total_parts)
         part_done_in = [0] * total_parts
@@ -4364,13 +4578,13 @@ def process_job(job, api_base=API_BASE):
             part_out = f"parts_out/interp_{idx:04d}.mp4"
             part_in_frames = part_frame_counts[idx - 1]
 
-            if part_in_frames < 2:
+            if part_in_frames < 2 or exp == 0:
                 run_ffmpeg([
                     "ffmpeg", "-y", "-i", part_path, "-an",
                     "-vf", f"fps={target_fps_str}",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
                     "-pix_fmt", "yuv420p", "-bf", "0", part_out
-                ], f"ajustar trecho curto {idx}")
+                ], f"ajustar trecho {idx} para {target_fps_str} fps")
                 with part_progress_lock:
                     part_done_in[idx - 1] = part_in_frames
                 return
@@ -4385,7 +4599,7 @@ def process_job(job, api_base=API_BASE):
                 cmd = [
                     sys.executable, "_fluxo_rife_runner.py",
                     f"--exp={exp}",
-                    f"--fps={max(1, int(round(target_fps_calc)))}",
+                    f"--fps={max(1, int(round(rife_in_fps)))}",
                     f"--model={abs_model_dir}",
                     f"--video={abs_part_in}",
                     f"--output={abs_part_out}",
@@ -4399,6 +4613,7 @@ def process_job(job, api_base=API_BASE):
                 sub_env["FLUXO_USE_NVENC"] = "1" if nvenc_ok else "0"
                 sub_env["FLUXO_TARGET_CODEC"] = codec
                 sub_env["FLUXO_TARGET_CRF"] = str(crf)
+                sub_env["FLUXO_PIPE_IN_FPS"] = f"{rife_in_fps:.6f}"
                 sub_env["FLUXO_TARGET_FPS"] = f"{target_fps_calc:.6f}"
                 sub_env["FLUXO_SCENE_CUT_SSIM"] = str(scene_cut_ssim)
                 if disable_pipe:
@@ -4440,7 +4655,7 @@ def process_job(job, api_base=API_BASE):
                             with part_progress_lock:
                                 total_done_in = sum(part_done_in)
                                 overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
-                            cur_out = min(total_out_frames, total_done_in * (2 ** exp))
+                            cur_out = min(total_out_frames, int(round(total_done_in * desired_mult)))
                             elapsed = max(0.1, now_loop - start_ts)
                             fps_now = cur_out / elapsed
                             eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
@@ -4461,7 +4676,7 @@ def process_job(job, api_base=API_BASE):
                             part_done_in[idx - 1] = min(part_in_frames, int(round((done_in / tot_in) * part_in_frames)))
                             total_done_in = sum(part_done_in)
                             overall_frac = sum(part_done_in[i] / max(1, part_frame_counts[i]) for i in range(total_parts)) / total_parts
-                        cur_out = min(total_out_frames, total_done_in * (2 ** exp))
+                        cur_out = min(total_out_frames, int(round(total_done_in * desired_mult)))
                         elapsed = max(0.1, time.time() - start_ts)
                         fps_now = cur_out / elapsed
                         eta_sec = int(max(0, (total_out_frames - cur_out) / max(0.1, fps_now)))
@@ -4482,6 +4697,18 @@ def process_job(job, api_base=API_BASE):
 
                 out_ok = (not stalled) and proc.returncode == 0 and os.path.exists(abs_part_out) and os.path.getsize(abs_part_out) > 0
                 if out_ok:
+                    if disable_pipe and abs(float(max(1, int(round(rife_in_fps)))) - target_fps_calc) > 0.01:
+                        raw_fallback = abs_part_out + ".rife_raw.mp4"
+                        os.replace(abs_part_out, raw_fallback)
+                        pts_scale = float(max(1, int(round(rife_in_fps)))) / max(0.1, rife_in_fps)
+                        run_ffmpeg([
+                            "ffmpeg", "-y", "-i", raw_fallback, "-an",
+                            "-vf", f"setpts=PTS*{pts_scale:.6f},fps={target_fps_str}",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+                            "-pix_fmt", "yuv420p", "-bf", "0", abs_part_out
+                        ], f"ajustar fps da parte {idx}")
+                        if os.path.exists(raw_fallback):
+                            os.remove(raw_fallback)
                     with part_progress_lock:
                         part_done_in[idx - 1] = part_in_frames
                     return
@@ -4491,15 +4718,15 @@ def process_job(job, api_base=API_BASE):
                 if attempt < 2:
                     if not local_uhd and ("out of memory" in lower_tail or "cuda error" in lower_tail):
                         local_uhd = detect_uhd_flag()
-                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, sum(part_done_in) * (2 ** exp), total_out_frames, log=f"[{video_title} · {orig_name}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, int(round(sum(part_done_in) * desired_mult)), total_out_frames, log=f"[{video_title} · {orig_name}] Memória GPU apertada na parte {idx}/{total_parts} — tentando novamente com {local_uhd}...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                         continue
                     if ("pipe writer" in lower_tail or stalled) and not disable_pipe:
                         disable_pipe = True
-                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, sum(part_done_in) * (2 ** exp), total_out_frames, log=f"[{video_title} · {orig_name}] Parte {idx}/{total_parts}: alternando gravador para modo compatível...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, int(round(sum(part_done_in) * desired_mult)), total_out_frames, log=f"[{video_title} · {orig_name}] Parte {idx}/{total_parts}: alternando gravador para modo compatível...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                         continue
                     if local_fp16:
                         local_fp16 = ""
-                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, sum(part_done_in) * (2 ** exp), total_out_frames, log=f"[{video_title} · {orig_name}] Parte {idx}/{total_parts}: alternando para FP32 padrão por compatibilidade...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
+                        report(api_base, job_id, token, video_title, orig_name, "interpolating", 28, int(round(sum(part_done_in) * desired_mult)), total_out_frames, log=f"[{video_title} · {orig_name}] Parte {idx}/{total_parts}: alternando para FP32 padrão por compatibilidade...", level="warn", cur_part=idx, tot_parts=total_parts, force_ui=True)
                         continue
 
                 print(joined_tail)
@@ -4526,7 +4753,7 @@ def process_job(job, api_base=API_BASE):
             except Exception:
                 loop_timescale = None
             extra_loop_frames = create_seamless_loop_bridge_part_w(
-                parts, fps_str, exp, target_fps_calc, abs_model_dir, fp16_flag, uhd_flag,
+                parts, fps_str, max(1, exp), target_fps_calc, abs_model_dir, fp16_flag, uhd_flag,
                 codec, crf, nvenc_ok, meta["width"], meta["height"], log_cb=_loop_log_w, target_timescale=loop_timescale
             )
             if extra_loop_frames > 0:
@@ -4558,6 +4785,7 @@ def process_job(job, api_base=API_BASE):
                         and m["height"] == first_m["height"]
                         and m["time_base"] == first_m["time_base"]
                         and (m["avg_fps"] or 0.0) >= target_fps_calc * 0.90
+                        and (m["avg_fps"] or 0.0) <= target_fps_calc * 1.10
                         for m in ip_metas
                     )
                 )

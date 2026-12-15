@@ -19,6 +19,7 @@ import {
   calculateTargetSpecs,
   clampPlaybackSpeed,
   cleanVideoTitleBase,
+  computeRifeExpForMultiplier,
   computeVideoSyncAction,
   describeFormatConversion,
   detectMp4FpsFromBuffer,
@@ -26,6 +27,8 @@ import {
   formatBytes,
   formatDuration,
   formatEta,
+  formatFpsLabel,
+  formatMultiplierLabel,
   formatPlaybackSpeedLabel,
   formatTrimTag,
   formatTrimTimestamp,
@@ -40,9 +43,11 @@ import {
   isGenericOrAutoVideoTitle,
   isGifFileName,
   isInterpolationInProgress,
+  normalizeInterpolationMultiplier,
   normalizePickedVideoFileName,
   normalizeTrimRange,
   normalizeWorkerBaseUrls,
+  parseInterpolationTargetInput,
   resolveCompareEndAction,
 } from './interpolation';
 import {
@@ -938,8 +943,9 @@ test('Colab snippets patch Practical-RIFE frame-skip/FP16 bugs, sanitize zips, e
 
   for (const py of [singlePy, workerPy]) {
     assert.match(py, /FLUXO_TARGET_FPS/);
+    assert.match(py, /FLUXO_PIPE_IN_FPS/);
     assert.match(py, /FLUXO_SCENE_CUT_SSIM/);
-    assert.match(py, /f"--fps=\{max\(1, int\(round\(target_fps_calc\)\)\)\}"/);
+    assert.match(py, /f"--fps=\{max\(1, int\(round\(rife_in_fps\)\)\)\}"/);
     assert.match(py, /"__MACOSX\/"/);
     assert.match(py, /fname\.startswith\("\._"\)/);
     assert.match(py, /"-avoid_negative_ts", "make_zero"/);
@@ -1614,7 +1620,141 @@ test('parseMp4VideoSamples demuxes real 48fps and 266fps H.264 MP4 containers ac
   }
 });
 
+test('parseInterpolationTargetInput distinguishes "x" multipliers from exact target FPS inputs', () => {
+  const prefixMult = parseInterpolationTargetInput('x3', 24);
+  assert.equal(prefixMult.valid, true);
+  if (prefixMult.valid) {
+    assert.equal(prefixMult.mode, 'multiplier');
+    assert.equal(prefixMult.multiplier, 3);
+    assert.equal(prefixMult.targetFps, 72);
+  }
 
+  const decimalCommaMult = parseInterpolationTargetInput('x2,5', 24);
+  assert.equal(decimalCommaMult.valid, true);
+  if (decimalCommaMult.valid) {
+    assert.equal(decimalCommaMult.mode, 'multiplier');
+    assert.equal(decimalCommaMult.multiplier, 2.5);
+    assert.equal(decimalCommaMult.targetFps, 60);
+  }
 
+  const suffixMult = parseInterpolationTargetInput('3.5x', 20);
+  assert.equal(suffixMult.valid, true);
+  if (suffixMult.valid) {
+    assert.equal(suffixMult.mode, 'multiplier');
+    assert.equal(suffixMult.multiplier, 3.5);
+    assert.equal(suffixMult.targetFps, 70);
+  }
 
+  const exactFps = parseInterpolationTargetInput('60', 24);
+  assert.equal(exactFps.valid, true);
+  if (exactFps.valid) {
+    assert.equal(exactFps.mode, 'fps');
+    assert.equal(exactFps.targetFps, 60);
+    assert.equal(exactFps.multiplier, 2.5);
+  }
 
+  const exactFpsWithUnit = parseInterpolationTargetInput('144 fps', 30);
+  assert.equal(exactFpsWithUnit.valid, true);
+  if (exactFpsWithUnit.valid) {
+    assert.equal(exactFpsWithUnit.mode, 'fps');
+    assert.equal(exactFpsWithUnit.targetFps, 144);
+    assert.equal(exactFpsWithUnit.multiplier, 4.8);
+  }
+
+  const invalidOutOfRange = parseInterpolationTargetInput('900', 30);
+  assert.equal(invalidOutOfRange.valid, false);
+
+  const invalidEmpty = parseInterpolationTargetInput('   ', 30);
+  assert.equal(invalidEmpty.valid, false);
+
+  const invalidX = parseInterpolationTargetInput('x', 30);
+  assert.equal(invalidX.valid, false);
+});
+
+test('calculateTargetSpecs honors exact FPS mode and non-power-of-2 multipliers cleanly', () => {
+  const exactSpecs = calculateTargetSpecs({
+    sourceFps: 24,
+    multiplier: 2,
+    targetFps: 60,
+    targetMode: 'fps',
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    engine: 'rife-v4.25',
+    codec: 'h264',
+    crf: 16,
+  });
+
+  assert.equal(exactSpecs.resolvedMode, 'fps');
+  assert.equal(exactSpecs.targetFps, 60);
+  assert.equal(exactSpecs.resolvedMultiplier, 2.5);
+  assert.equal(exactSpecs.outputFrames, 600);
+
+  const multSpecs = calculateTargetSpecs({
+    sourceFps: 30,
+    multiplier: 3,
+    targetMode: 'multiplier',
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    engine: 'rife-v4.25',
+    codec: 'h264',
+    crf: 16,
+  });
+
+  assert.equal(multSpecs.resolvedMode, 'multiplier');
+  assert.equal(multSpecs.resolvedMultiplier, 3);
+  assert.equal(multSpecs.targetFps, 90);
+  assert.equal(multSpecs.outputFrames, 900);
+
+  assert.equal(computeRifeExpForMultiplier(0.5), 0);
+  assert.equal(computeRifeExpForMultiplier(1), 0);
+  assert.equal(computeRifeExpForMultiplier(2.5), 2);
+  assert.equal(computeRifeExpForMultiplier(3), 2);
+  assert.equal(computeRifeExpForMultiplier(5), 3);
+  assert.equal(formatMultiplierLabel(2), '2x');
+  assert.equal(formatMultiplierLabel(2.5), '2.5x');
+  assert.equal(formatFpsLabel(60), '60');
+  assert.equal(normalizeInterpolationMultiplier(99, 2), 16);
+});
+
+test('buildColabSnippet and buildColabWorkerSnippet emit valid Python with FLUXO_PIPE_IN_FPS and exact FPS support', () => {
+  const customJob: VideoJob = {
+    ...sampleJob,
+    sourceFps: 24,
+    multiplier: 2.5,
+    targetFps: 60,
+    targetMode: 'fps',
+    seamlessLoop: true,
+  };
+
+  const singlePy = buildColabSnippet(customJob, 'https://example.com');
+  const workerPy = buildColabWorkerSnippet('https://example.com', 'tok_user_123');
+
+  assert.match(singlePy, /TARGET_MODE = "fps"/);
+  assert.match(singlePy, /TARGET_FPS = 60/);
+  assert.match(singlePy, /FLUXO_PIPE_IN_FPS/);
+  assert.match(singlePy, /log_cb=_loop_log/);
+
+  assert.match(workerPy, /FLUXO_PIPE_IN_FPS/);
+  assert.match(workerPy, /target_mode == "fps"/);
+  assert.match(workerPy, /log_cb=_loop_log_w/);
+  assert.doesNotMatch(workerPy, /log_cb=_loop_log[,)]/);
+
+  const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+  if (pyCheck.status === 0) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fluxo-pycheck-'));
+    try {
+      const fSingle = path.join(tmpDir, 'single.py');
+      const fWorker = path.join(tmpDir, 'worker.py');
+      fs.writeFileSync(fSingle, singlePy, 'utf8');
+      fs.writeFileSync(fWorker, workerPy, 'utf8');
+      const res = spawnSync('python3', ['-m', 'py_compile', fSingle, fWorker], {
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});

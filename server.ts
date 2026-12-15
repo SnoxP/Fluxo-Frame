@@ -7,6 +7,7 @@ import type {
   ColabInspectResult,
   ColabRuntimeInfo,
   CreateJobPayload,
+  InterpolationTargetMode,
   LogEntry,
   OutputCodec,
   PipelineStage,
@@ -23,9 +24,12 @@ import {
   buildOutputFileNameWithFps,
   buildVideoTitleWithFps,
   calculateTargetSpecs,
+  formatMultiplierLabel,
   isAutoVideoTitleForFile,
+  normalizeInterpolationMultiplier,
   normalizeTrimRange,
   normalizeWorkerBaseUrls,
+  roundRateValue,
 } from './src/utils/interpolation.ts';
 import {
   COLAB_GPU_INSPECT_PYTHON,
@@ -608,8 +612,15 @@ function applyProgressUpdate(job: VideoJob, body: ProgressWebhookPayload): Video
   }
   if (typeof body.sourceFps === 'number' && Number.isFinite(body.sourceFps) && body.sourceFps >= 1 && body.sourceFps <= 240) {
     const prevTargetFps = updated.targetFps;
-    updated.sourceFps = Math.round(body.sourceFps * 100) / 100;
-    updated.targetFps = Math.round(updated.sourceFps * updated.multiplier * 100) / 100;
+    updated.sourceFps = roundRateValue(body.sourceFps);
+    if (updated.targetMode === 'fps') {
+      updated.multiplier = normalizeInterpolationMultiplier(
+        updated.targetFps / Math.max(1, updated.sourceFps),
+        updated.multiplier
+      );
+    } else {
+      updated.targetFps = roundRateValue(updated.sourceFps * updated.multiplier);
+    }
     if (isAutoVideoTitleForFile(job.title, job.fileName, prevTargetFps)) {
       updated.title = buildVideoTitleWithFps(job.fileName, updated.targetFps);
     }
@@ -1309,9 +1320,12 @@ async function startServer() {
     const nextCodec =
       body.codec && allowedCodecs.includes(body.codec) ? body.codec : job.codec;
 
-    const nextMultiplier: 2 | 4 | 8 =
-      typeof body.multiplier === 'number' && (body.multiplier === 2 || body.multiplier === 4 || body.multiplier === 8)
-        ? body.multiplier
+    const nextMultiplier =
+      typeof body.multiplier === 'number' &&
+      Number.isFinite(body.multiplier) &&
+      body.multiplier >= 0.25 &&
+      body.multiplier <= 16
+        ? normalizeInterpolationMultiplier(body.multiplier, job.multiplier)
         : job.multiplier;
 
     const nextTargetFps =
@@ -2739,7 +2753,13 @@ async function startServer() {
         ? raw.token.trim()
         : `tok_${crypto.randomBytes(8).toString('hex')}`;
     const sourceFps = Math.max(1, Math.min(480, Number(raw.sourceFps) || 30));
-    const multiplier = raw.multiplier === 4 || raw.multiplier === 8 ? raw.multiplier : 2;
+    const multiplier = normalizeInterpolationMultiplier(raw.multiplier, 2);
+    const targetMode: InterpolationTargetMode =
+      raw.targetMode === 'fps' ? 'fps' : 'multiplier';
+    const rawTargetFps =
+      typeof raw.targetFps === 'number' && Number.isFinite(raw.targetFps) && raw.targetFps > 0
+        ? raw.targetFps
+        : undefined;
     const durationSec = Math.max(1, Math.min(86400, Number(raw.durationSec) || 12));
     const width = Math.max(128, Math.min(16384, Number(raw.width) || 1920));
     const height = Math.max(128, Math.min(16384, Number(raw.height) || 1080));
@@ -2758,6 +2778,8 @@ async function startServer() {
     const specs = calculateTargetSpecs({
       sourceFps,
       multiplier,
+      targetFps: rawTargetFps,
+      targetMode,
       durationSec,
       width,
       height,
@@ -2803,8 +2825,9 @@ async function startServer() {
       trimStartSec: hydrateTrim.enabled ? hydrateTrim.startSec : undefined,
       trimEndSec: hydrateTrim.enabled ? hydrateTrim.endSec : undefined,
       sourceFps,
-      multiplier,
-      targetFps: typeof raw.targetFps === 'number' && raw.targetFps > 0 ? raw.targetFps : specs.targetFps,
+      multiplier: specs.resolvedMultiplier,
+      targetFps: rawTargetFps ?? specs.targetFps,
+      targetMode: specs.resolvedMode,
       engine,
       uhdMode: Boolean(raw.uhdMode),
       sceneDetection: raw.sceneDetection !== false,
@@ -2866,7 +2889,13 @@ async function startServer() {
       return res.status(400).json({ error: 'O título do vídeo é obrigatório.' });
     }
     const sourceFps = Math.max(1, Math.min(240, Number(body.sourceFps) || 30));
-    const multiplier = body.multiplier === 4 || body.multiplier === 8 ? body.multiplier : 2;
+    const multiplier = normalizeInterpolationMultiplier(body.multiplier, 2);
+    const targetMode: InterpolationTargetMode =
+      body.targetMode === 'fps' ? 'fps' : 'multiplier';
+    const requestedTargetFps =
+      typeof body.targetFps === 'number' && Number.isFinite(body.targetFps) && body.targetFps > 0
+        ? body.targetFps
+        : undefined;
     const durationSec = Math.max(1, Math.min(36000, Number(body.durationSec) || 12));
     const width = Math.max(128, Math.min(7680, Number(body.width) || 1920));
     const height = Math.max(128, Math.min(4320, Number(body.height) || 1080));
@@ -2882,6 +2911,8 @@ async function startServer() {
     const specs = calculateTargetSpecs({
       sourceFps,
       multiplier,
+      targetFps: requestedTargetFps,
+      targetMode,
       durationSec,
       width,
       height,
@@ -2914,8 +2945,9 @@ async function startServer() {
       trimStartSec: createTrim.enabled ? createTrim.startSec : undefined,
       trimEndSec: createTrim.enabled ? createTrim.endSec : undefined,
       sourceFps,
-      multiplier,
+      multiplier: specs.resolvedMultiplier,
       targetFps: specs.targetFps,
+      targetMode: specs.resolvedMode,
       engine,
       uhdMode: Boolean(body.uhdMode),
       sceneDetection: body.sceneDetection !== false,
@@ -2939,7 +2971,7 @@ async function startServer() {
       logs: [
         createLog(
           'info',
-          `[${title} · ${fileName}] Tarefa criada (${width}x${height} · ${sourceFps} fps → ${specs.targetFps} fps, ${multiplier}x${createTrim.enabled ? ` · corte ${createTrim.startSec}s–${createTrim.endSec}s` : ''}${body.seamlessLoop ? ' · loop contínuo' : ''}).`,
+          `[${title} · ${fileName}] Tarefa criada (${width}x${height} · ${sourceFps} fps → ${specs.targetFps} fps, ${formatMultiplierLabel(specs.resolvedMultiplier)}${createTrim.enabled ? ` · corte ${createTrim.startSec}s–${createTrim.endSec}s` : ''}${body.seamlessLoop ? ' · loop contínuo' : ''}).`,
           now
         ),
       ],
@@ -2975,9 +3007,21 @@ async function startServer() {
     };
     const sourceFps = patch.sourceFps ? Math.max(1, Math.min(240, Number(patch.sourceFps))) : existing.sourceFps;
     const multiplier =
-      patch.multiplier === 2 || patch.multiplier === 4 || patch.multiplier === 8
-        ? patch.multiplier
+      typeof patch.multiplier === 'number' && Number.isFinite(patch.multiplier)
+        ? normalizeInterpolationMultiplier(patch.multiplier, existing.multiplier)
         : existing.multiplier;
+    const targetMode: InterpolationTargetMode =
+      patch.targetMode === 'fps' || patch.targetMode === 'multiplier'
+        ? patch.targetMode
+        : existing.targetMode === 'fps'
+          ? 'fps'
+          : 'multiplier';
+    const requestedTargetFps =
+      typeof patch.targetFps === 'number' && Number.isFinite(patch.targetFps) && patch.targetFps > 0
+        ? patch.targetFps
+        : targetMode === 'fps'
+          ? existing.targetFps
+          : undefined;
     const durationSec = patch.durationSec
       ? Math.max(1, Math.min(36000, Number(patch.durationSec)))
       : existing.durationSec;
@@ -3004,6 +3048,8 @@ async function startServer() {
     const specs = calculateTargetSpecs({
       sourceFps,
       multiplier,
+      targetFps: requestedTargetFps,
+      targetMode,
       durationSec,
       width,
       height,
@@ -3024,8 +3070,9 @@ async function startServer() {
           ? patch.fileSizeBytes
           : existing.fileSizeBytes,
       sourceFps,
-      multiplier,
+      multiplier: specs.resolvedMultiplier,
       targetFps: specs.targetFps,
+      targetMode: specs.resolvedMode,
       durationSec,
       trimStartSec: patchTrim.enabled ? patchTrim.startSec : undefined,
       trimEndSec: patchTrim.enabled ? patchTrim.endSec : undefined,
@@ -3423,7 +3470,7 @@ async function startServer() {
         fps: 36.8,
         vram: 3890,
         curPart: 1,
-        log: `${prefix} Interpolando parte 1/${totalParts} (${job.multiplier}x → ${job.targetFps} fps)...`,
+        log: `${prefix} Interpolando parte 1/${totalParts} (${formatMultiplierLabel(job.multiplier)} → ${job.targetFps} fps)...`,
       },
       {
         stage: 'interpolating',
