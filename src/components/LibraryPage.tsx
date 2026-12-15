@@ -72,6 +72,7 @@ interface LibraryPageProps {
   isLoggedIn: boolean;
   authResolved: boolean;
   googleAccessToken: string | null;
+  restoringGoogleOAuth?: boolean;
   colabBusy: boolean;
   onRefreshDrive: () => Promise<void>;
   onUpgradeDriveScope: () => Promise<void>;
@@ -150,6 +151,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   isLoggedIn,
   authResolved,
   googleAccessToken,
+  restoringGoogleOAuth = false,
   colabBusy,
   onRefreshDrive,
   onUpgradeDriveScope,
@@ -859,6 +861,28 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       </div>
 
       {/* Notices */}
+      {isLoggedIn && !googleAccessToken && !restoringGoogleOAuth && (
+        <div
+          role="status"
+          data-testid="library-google-reconnect-banner"
+          className="flex flex-col gap-3 rounded-2xl border border-amber-400/30 bg-amber-950/25 p-4 text-xs text-amber-100 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <p className="leading-relaxed text-amber-100/90">
+            Sua conta Google continua logada, mas a permissão temporária do Google Drive expirou.
+            Reconecte em 1 clique para sincronizar a pasta <strong className="text-white">FluxoFrame</strong> e reproduzir vídeos salvos apenas no Drive.
+          </p>
+          <button
+            type="button"
+            data-testid="library-google-reconnect-btn"
+            disabled={colabBusy}
+            onClick={onGoogleConnect}
+            className="inline-flex min-h-[40px] shrink-0 items-center justify-center rounded-xl border border-amber-300/40 bg-amber-500/20 px-3.5 py-2 text-xs font-semibold text-amber-100 transition-colors hover:bg-amber-500/30 hover:text-white disabled:cursor-not-allowed disabled:opacity-55 whitespace-nowrap"
+          >
+            {colabBusy ? 'Reconectando...' : 'Reconectar Google Drive'}
+          </button>
+        </div>
+      )}
+
       {isLoggedIn && driveScopeLimited && (
         <div
           role="status"

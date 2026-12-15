@@ -38,6 +38,8 @@ import {
 } from './utils/interpolation';
 import {
   cancelGoogleColabSignIn,
+  clearGoogleOAuthTokenOnly,
+  getFreshFirebaseIdToken,
   googleColabSignIn,
   googleColabSignOut,
   initGoogleAuth,
@@ -196,6 +198,7 @@ export default function App() {
   const activeBearerTokenRef = useRef<string | null>(null);
   const handleInspectColabRef = useRef<((tokenOverride?: string) => Promise<void>) | null>(null);
   const handleGoogleDisconnectRef = useRef<(() => Promise<void>) | null>(null);
+  const expireGoogleOAuthTokenOnlyRef = useRef<(() => void) | null>(null);
   const googleConnectAttemptRef = useRef(0);
   const googleUserRef = useRef<GoogleUserInfo | null>(null);
   googleUserRef.current = googleUser;
@@ -361,6 +364,16 @@ export default function App() {
     [activeBearerToken, googleAccessToken]
   );
 
+  const expireGoogleOAuthTokenOnly = useCallback(() => {
+    setInMemoryGoogleAccessToken(null);
+    setGoogleAccessToken(null);
+    setGoogleLoginExpiresAt(null);
+    setColabInspect(null);
+    setColabGpuDetails(null);
+    void clearGoogleOAuthTokenOnly();
+  }, []);
+  expireGoogleOAuthTokenOnlyRef.current = expireGoogleOAuthTokenOnly;
+
   const syncGoogleServerSession = useCallback(
     async (
       idToken: string,
@@ -373,21 +386,59 @@ export default function App() {
       const ctrl = new AbortController();
       const timeoutId = setTimeout(() => ctrl.abort(), 12000);
       try {
-        const prevBearer = activeBearerTokenRef.current;
-        const res = await fetch('/api/auth/google-session', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'FluxoFrame',
-            ...(prevBearer ? { Authorization: `Bearer ${prevBearer}` } : {}),
-          },
-          body: JSON.stringify({ idToken, accessToken }),
-          signal: ctrl.signal,
-        });
-        if (!res.ok) {
-          if (res.status === 401) {
-            void handleGoogleDisconnectRef.current?.();
+        const ensureGuestFallback = async () => {
+          if (activeBearerTokenRef.current) return;
+          try {
+            const gRes = await fetch('/api/auth/guest', {
+              method: 'POST',
+              headers: { 'X-Requested-With': 'FluxoFrame' },
+            });
+            if (gRes.ok) {
+              const gData = (await gRes.json()) as { token?: string; workerToken?: string };
+              if (gData.token) {
+                setGuestSession((prev) =>
+                  prev ?? { token: gData.token!, workerToken: gData.workerToken ?? '' }
+                );
+              }
+            }
+          } catch {
+            // Will let retry button handle offline state
+            setLoading(false);
           }
+        };
+
+        let tokenToVerify = idToken.trim();
+        if (!tokenToVerify) {
+          tokenToVerify = (await getFreshFirebaseIdToken(true)) || '';
+        }
+        if (!tokenToVerify) {
+          await ensureGuestFallback();
+          return;
+        }
+
+        const postSession = (candidateIdToken: string) => {
+          const prevBearer = activeBearerTokenRef.current;
+          return fetch('/api/auth/google-session', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'FluxoFrame',
+              ...(prevBearer ? { Authorization: `Bearer ${prevBearer}` } : {}),
+            },
+            body: JSON.stringify({ idToken: candidateIdToken, accessToken }),
+            signal: ctrl.signal,
+          });
+        };
+
+        let res = await postSession(tokenToVerify);
+        if (res.status === 401) {
+          const refreshedIdToken = await getFreshFirebaseIdToken(true);
+          if (refreshedIdToken && refreshedIdToken !== tokenToVerify) {
+            res = await postSession(refreshedIdToken);
+          }
+        }
+        if (!res.ok) {
+          await ensureGuestFallback();
           return;
         }
         const data = (await res.json()) as {
@@ -400,34 +451,51 @@ export default function App() {
         if (data.token) {
           setGuestSession({ token: data.token, workerToken: data.workerToken ?? '' });
         }
-        const effectiveExpiresAt =
-          typeof data.oauthExpiresAt === 'number'
-            ? data.oauthExpiresAt
-            : typeof data.expiresAt === 'number'
-              ? data.expiresAt
-              : null;
-        if (effectiveExpiresAt !== null) {
-          setGoogleLoginExpiresAt(effectiveExpiresAt);
+        const effectiveOauthExpiresAt =
+          typeof data.oauthExpiresAt === 'number' ? data.oauthExpiresAt : null;
+        if (effectiveOauthExpiresAt !== null) {
+          setGoogleLoginExpiresAt(effectiveOauthExpiresAt);
         }
         if (!accessToken) {
           if (data.googleAccessToken) {
             setInMemoryGoogleAccessToken(data.googleAccessToken);
             setGoogleAccessToken(data.googleAccessToken);
-            if (userMeta && effectiveExpiresAt) {
+            if (userMeta && effectiveOauthExpiresAt) {
               void saveGoogleOAuthSessionMeta({
                 uid: userMeta.uid,
                 email: userMeta.email,
                 accessToken: data.googleAccessToken,
-                expiresAt: effectiveExpiresAt,
+                expiresAt: effectiveOauthExpiresAt,
               });
             }
             void handleInspectColabRef.current?.(data.googleAccessToken);
           } else {
-            void handleGoogleDisconnectRef.current?.();
+            // Keep the Google/Firebase account logged in; only Drive/Colab OAuth token awaits renewal
+            setInMemoryGoogleAccessToken(null);
+            setGoogleAccessToken(null);
+            setGoogleLoginExpiresAt(null);
           }
         }
       } catch {
-        // Silent fallback; client auth state stays intact and can retry on next action
+        // Silent fallback; client Firebase auth state stays intact across reloads
+        if (!activeBearerTokenRef.current) {
+          try {
+            const gRes = await fetch('/api/auth/guest', {
+              method: 'POST',
+              headers: { 'X-Requested-With': 'FluxoFrame' },
+            });
+            if (gRes.ok) {
+              const gData = (await gRes.json()) as { token?: string; workerToken?: string };
+              if (gData.token) {
+                setGuestSession((prev) =>
+                  prev ?? { token: gData.token!, workerToken: gData.workerToken ?? '' }
+                );
+              }
+            }
+          } catch {
+            setLoading(false);
+          }
+        }
       } finally {
         clearTimeout(timeoutId);
         setRestoringGoogleOAuth(false);
@@ -576,6 +644,8 @@ export default function App() {
         if (restored.accessToken) {
           setGoogleAccessToken(restored.accessToken);
           void handleInspectColabRef.current?.(restored.accessToken);
+        } else {
+          setGoogleAccessToken(null);
         }
         void syncGoogleServerSession(restored.idToken, restored.accessToken, {
           uid: restored.user.uid,
@@ -620,19 +690,20 @@ export default function App() {
     );
   }, [syncGoogleServerSession]);
 
-  // Automatically log out cleanly when the Google OAuth session lifetime expires
+  // Expire only the short-lived Google Drive/Colab OAuth token when its 55-minute window ends,
+  // keeping the user account signed in across reloads and tabs.
   useEffect(() => {
-    if (!googleUser || !googleLoginExpiresAt) return;
+    if (!googleUser || !googleAccessToken || !googleLoginExpiresAt) return;
     const remainingMs = getRemainingGoogleSessionMs(googleLoginExpiresAt);
     if (remainingMs <= 0) {
-      void handleGoogleDisconnectRef.current?.();
+      expireGoogleOAuthTokenOnly();
       return;
     }
     const timer = setTimeout(() => {
-      void handleGoogleDisconnectRef.current?.();
+      expireGoogleOAuthTokenOnly();
     }, remainingMs);
     return () => clearTimeout(timer);
-  }, [googleUser, googleLoginExpiresAt]);
+  }, [googleUser, googleAccessToken, googleLoginExpiresAt, expireGoogleOAuthTokenOnly]);
 
   // Live Firestore subscription strictly for the logged-in Google user
   useEffect(() => {
@@ -1595,7 +1666,7 @@ export default function App() {
         return { job: updated, reusedFromDrive: false };
       } catch (err) {
         if (err instanceof GoogleDriveError && err.status === 401) {
-          void handleGoogleDisconnectRef.current?.();
+          expireGoogleOAuthTokenOnlyRef.current?.();
         } else if (err instanceof GoogleDriveError && err.status === 403) {
           setDriveDuplicateWarning({
             jobId,
@@ -1947,7 +2018,7 @@ export default function App() {
         const data = (await res.json().catch(() => ({}))) as ColabInspectResult & { error?: string };
         if (!res.ok) {
           if (res.status === 401) {
-            void handleGoogleDisconnectRef.current?.();
+            expireGoogleOAuthTokenOnlyRef.current?.();
           }
           throw new Error(data.error || 'Não foi possível verificar sua conta Google Colab.');
         }
@@ -1995,7 +2066,7 @@ export default function App() {
         headers: colabHeaders(googleAccessToken),
       });
       if (res.status === 401) {
-        void handleGoogleDisconnectRef.current?.();
+        expireGoogleOAuthTokenOnlyRef.current?.();
         return;
       }
       if (!res.ok) return;
@@ -2124,7 +2195,7 @@ export default function App() {
       };
       if (!res.ok) {
         if (res.status === 401) {
-          void handleGoogleDisconnectRef.current?.();
+          expireGoogleOAuthTokenOnlyRef.current?.();
         }
         throw new Error(data.error || 'Não foi possível inspecionar a GPU ativa no Google Colab.');
       }
@@ -2281,7 +2352,7 @@ export default function App() {
           }
         } catch (driveCheckErr) {
           if (driveCheckErr instanceof GoogleDriveError && driveCheckErr.status === 401) {
-            void handleGoogleDisconnectRef.current?.();
+            expireGoogleOAuthTokenOnlyRef.current?.();
             throw driveCheckErr;
           }
           // Non-fatal pre-check error (including 403 / drive_file_only or alternate FPS); proceed to Colab
@@ -2425,7 +2496,7 @@ export default function App() {
             folderId = await ensureFluxoFrameDriveFolder(tokenToUse);
           } catch (folderErr) {
             if (folderErr instanceof GoogleDriveError && folderErr.status === 401) {
-              void handleGoogleDisconnectRef.current?.();
+              expireGoogleOAuthTokenOnlyRef.current?.();
               return false;
             }
             if (folderErr instanceof GoogleDriveError && folderErr.status === 403) {
@@ -2610,7 +2681,7 @@ export default function App() {
         return false;
       } catch (err) {
         if (err instanceof GoogleDriveError && err.status === 401) {
-          void handleGoogleDisconnectRef.current?.();
+          expireGoogleOAuthTokenOnlyRef.current?.();
           return false;
         }
         if (err instanceof GoogleDriveError && err.status === 403) {
@@ -2842,7 +2913,7 @@ export default function App() {
         driveLibraryLastFetchedRef.current = Date.now();
       } catch (err) {
         if (err instanceof GoogleDriveError && err.status === 401) {
-          void handleGoogleDisconnectRef.current?.();
+          expireGoogleOAuthTokenOnlyRef.current?.();
           return;
         }
         if (err instanceof GoogleDriveError && err.status === 403) {
@@ -3312,16 +3383,23 @@ export default function App() {
                   data-testid="header-google-user-badge"
                   onClick={() => openColabModal('auto')}
                   title={`Logado como ${googleUser.email}${
-                    googleLoginExpiresAt
-                      ? ` · sessão ativa até ${new Date(googleLoginExpiresAt).toLocaleTimeString('pt-BR', {
+                    googleAccessToken && googleLoginExpiresAt
+                      ? ` · Drive e Colab ativos até ${new Date(googleLoginExpiresAt).toLocaleTimeString('pt-BR', {
                           hour: '2-digit',
                           minute: '2-digit',
                         })}`
-                      : ''
+                      : !googleAccessToken && !restoringGoogleOAuth
+                        ? ' · clique para reconectar Drive e Colab'
+                        : ''
                   }`}
                   className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.04] hover:text-white whitespace-nowrap shrink-0"
                 >
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      googleAccessToken || restoringGoogleOAuth ? 'bg-emerald-400' : 'bg-amber-400'
+                    }`}
+                    aria-hidden="true"
+                  />
                   <span className="max-w-[160px] truncate">{googleUser.name.split(' ')[0]}</span>
                 </button>
                 <button
@@ -3390,6 +3468,7 @@ export default function App() {
                 isLoggedIn={Boolean(googleUser)}
                 authResolved={authResolved}
                 googleAccessToken={googleAccessToken}
+                restoringGoogleOAuth={restoringGoogleOAuth}
                 colabBusy={colabAuthBusy}
                 onRefreshDrive={async () => {
                   await refreshDriveLibrary(true);

@@ -589,7 +589,9 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-400">
                   {googleUser
-                    ? 'Envio, Colab e download direto pelo seu Google Drive (sem gastar banda do servidor).'
+                    ? googleAccessToken
+                      ? 'Envio, Colab e download direto pelo seu Google Drive (sem gastar banda do servidor).'
+                      : 'Conta Google conectada — renove a permissão do Drive e Colab abaixo para enviar direto ao Google Drive.'
                     : 'Conecte sua conta Google para enviar vídeos ao seu Drive e interpolar no Colab.'}
                 </p>
               </div>
@@ -633,8 +635,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           </div>
 
           {/* Zero-bandwidth Google Drive Mode Bar */}
-          <div className="mt-4">
-            {googleUser && !restoringGoogleOAuth ? (
+          <div className="mt-4 space-y-2.5">
+            {googleUser && googleAccessToken && !restoringGoogleOAuth ? (
               <div
                 data-testid="drive-mode-active"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-950/25 px-3.5 py-2.5 text-xs"
@@ -666,49 +668,69 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   </span>
                 </div>
               </div>
-            ) : (
-              <div className="space-y-2.5">
-                <div
-                  data-testid="drive-mode-prompt"
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/25 bg-[#081126] px-3.5 py-2.5 text-xs text-slate-300"
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Cloud className="h-4 w-4 shrink-0 text-sky-400" />
-                    <span>
-                      Conecte com o Google antes de enviar para usar seu <strong className="text-white">Google Drive</strong> e economizar 100% da banda do servidor.
-                    </span>
-                  </div>
-                  {onGoogleConnect && (
-                    <GoogleSignInButton
-                      onClick={() => void onGoogleConnect()}
-                      disabled={colabBusy}
-                      isConnecting={colabBusy}
-                      onCancel={onCancelGoogleConnect}
-                      label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
-                    />
-                  )}
+            ) : googleUser ? (
+              <div
+                data-testid="drive-mode-reconnect"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/30 bg-amber-950/25 px-3.5 py-2.5 text-xs text-amber-100"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Cloud className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    Logado como <strong className="text-white">{googleUser.email}</strong> · a permissão temporária do Drive e Colab expirou.
+                  </span>
                 </div>
-                {colabError && (
-                  <div
-                    role="alert"
-                    data-testid="google-auth-error-banner"
-                    className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/35 px-3.5 py-2.5 text-xs text-rose-200"
+                {onGoogleConnect && (
+                  <GoogleSignInButton
+                    onClick={() => void onGoogleConnect()}
+                    disabled={colabBusy}
+                    isConnecting={colabBusy}
+                    onCancel={onCancelGoogleConnect}
+                    label={colabBusy ? 'Reconectando...' : 'Reconectar Drive e Colab'}
+                  />
+                )}
+              </div>
+            ) : (
+              <div
+                data-testid="drive-mode-prompt"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/25 bg-[#081126] px-3.5 py-2.5 text-xs text-slate-300"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Cloud className="h-4 w-4 shrink-0 text-sky-400" />
+                  <span>
+                    Conecte com o Google antes de enviar para usar seu <strong className="text-white">Google Drive</strong> e economizar 100% da banda do servidor.
+                  </span>
+                </div>
+                {onGoogleConnect && (
+                  <GoogleSignInButton
+                    onClick={() => void onGoogleConnect()}
+                    disabled={colabBusy}
+                    isConnecting={colabBusy}
+                    onCancel={onCancelGoogleConnect}
+                    label={colabBusy ? 'Conectando...' : 'Conectar com Google'}
+                  />
+                )}
+              </div>
+            )}
+
+            {colabError && (
+              <div
+                role="alert"
+                data-testid="google-auth-error-banner"
+                className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/35 px-3.5 py-2.5 text-xs text-rose-200"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+                  <span className="leading-relaxed">{colabError}</span>
+                </div>
+                {onDismissColabError && (
+                  <button
+                    type="button"
+                    onClick={onDismissColabError}
+                    aria-label="Fechar erro de login"
+                    className="rounded-md p-0.5 text-rose-300/80 transition-colors hover:bg-rose-400/15 hover:text-rose-100 shrink-0"
                   >
-                    <div className="flex items-start gap-2 min-w-0">
-                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
-                      <span className="leading-relaxed">{colabError}</span>
-                    </div>
-                    {onDismissColabError && (
-                      <button
-                        type="button"
-                        onClick={onDismissColabError}
-                        aria-label="Fechar erro de login"
-                        className="rounded-md p-0.5 text-rose-300/80 transition-colors hover:bg-rose-400/15 hover:text-rose-100 shrink-0"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 )}
               </div>
             )}
@@ -1115,7 +1137,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
           {!workerStatus.connected && job.hasUploadedSource && effectiveStatus === 'waiting_colab' && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.08] pt-3.5 text-xs text-slate-300">
-              {googleUser ? (
+              {googleUser && googleAccessToken ? (
                 <>
                   <span className="text-emerald-300">
                     Google conectado ({googleUser.email}). Clique em <strong className="text-white">Interpolar no Colab</strong> para iniciar automaticamente na GPU.
@@ -1127,6 +1149,30 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   >
                     Gerenciar Colab →
                   </button>
+                </>
+              ) : googleUser && !googleAccessToken ? (
+                <>
+                  <span className="text-amber-200">
+                    Conta logada ({googleUser.email}), mas a permissão temporária do Drive e Colab expirou.
+                  </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {onGoogleConnect && (
+                      <GoogleSignInButton
+                        onClick={() => void onGoogleConnect()}
+                        disabled={colabBusy}
+                        isConnecting={colabBusy}
+                        onCancel={onCancelGoogleConnect}
+                        label={colabBusy ? 'Reconectando...' : 'Reconectar Drive e Colab'}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenColabModal('manual')}
+                      className="font-semibold text-sky-400 transition-colors hover:text-sky-300 whitespace-nowrap"
+                    >
+                      Conectar manualmente →
+                    </button>
+                  </div>
                 </>
               ) : (
                 <>

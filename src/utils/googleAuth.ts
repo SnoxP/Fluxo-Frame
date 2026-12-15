@@ -2,9 +2,12 @@ import { getApp, getApps, initializeApp, type FirebaseOptions } from 'firebase/a
 import {
   GoogleAuthProvider,
   browserLocalPersistence,
+  browserPopupRedirectResolver,
   getAuth,
+  indexedDBLocalPersistence,
+  inMemoryPersistence,
+  initializeAuth,
   onAuthStateChanged,
-  setPersistence,
   signInWithPopup,
   type Auth,
   type User,
@@ -176,9 +179,14 @@ function getFirebaseAuthInstance(): Auth | null {
   if (cachedAuth) return cachedAuth;
   const app = getSharedFirebaseApp();
   if (!app) return null;
-  const auth = getAuth(app);
-  void setPersistence(auth, browserLocalPersistence).catch(() => {});
-  cachedAuth = auth;
+  try {
+    cachedAuth = initializeAuth(app, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence, inMemoryPersistence],
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    cachedAuth = getAuth(app);
+  }
   return cachedAuth;
 }
 
@@ -212,7 +220,6 @@ function buildColabProvider(opts?: string | GoogleSignInOptions): GoogleAuthProv
 let isSigningIn = false;
 let currentAttemptId = 0;
 let activeAbortReject: ((err: Error) => void) | null = null;
-let persistenceApplied = false;
 // Access token is kept strictly in memory (never in localStorage or sessionStorage)
 let cachedGoogleAccessToken: string | null = null;
 
@@ -246,7 +253,7 @@ export interface RestoredGoogleAuth {
   user: GoogleUserInfo;
   idToken: string;
   accessToken: string | null;
-  expiresAt: number;
+  expiresAt: number | null;
 }
 
 export function initGoogleAuth(
@@ -273,64 +280,56 @@ export function initGoogleAuth(
 
       const now = Date.now();
       const existingMeta = await readLoginMeta();
-      let expiresAt: number;
-      let restoredAccessToken: string | null = cachedGoogleAccessToken;
+      let expiresAt: number | null = null;
+      let restoredAccessToken: string | null = null;
 
-      if (existingMeta && existingMeta.uid === fbUser.uid) {
+      if (existingMeta && existingMeta.uid === fbUser.uid && isGoogleSessionActive(existingMeta.expiresAt, now)) {
         expiresAt = existingMeta.expiresAt;
-        if (
-          !restoredAccessToken &&
+        if (cachedGoogleAccessToken) {
+          restoredAccessToken = cachedGoogleAccessToken;
+        } else if (
           typeof existingMeta.accessToken === 'string' &&
           existingMeta.accessToken.trim().length > 20
         ) {
           restoredAccessToken = existingMeta.accessToken;
         }
-      } else {
-        const lastSignInMs = fbUser.metadata.lastSignInTime
-          ? Date.parse(fbUser.metadata.lastSignInTime)
-          : NaN;
-        const baseTs = Number.isFinite(lastSignInMs) ? lastSignInMs : now;
-        expiresAt = baseTs + OAUTH_SESSION_TTL_MS;
-        await writeLoginMeta({
-          uid: fbUser.uid,
-          email: fbUser.email || '',
-          loginAt: baseTs,
-          expiresAt,
-          accessToken: restoredAccessToken,
-        });
-      }
-
-      if (!isGoogleSessionActive(expiresAt, now)) {
-        cachedGoogleAccessToken = null;
+      } else if (existingMeta && existingMeta.uid === fbUser.uid && existingMeta.accessToken) {
+        // Clear stale OAuth token metadata while keeping Firebase Auth signed in
         await clearLoginMeta();
-        try {
-          await auth.signOut();
-        } catch {
-          // Ignore signOut error during auto-expiry
-        }
-        if (!cancelled) onAuthCleared();
-        return;
       }
 
       if (restoredAccessToken) {
         cachedGoogleAccessToken = restoredAccessToken;
+      } else {
+        cachedGoogleAccessToken = null;
+        expiresAt = null;
       }
 
+      let idToken = '';
       try {
-        const idToken = await fbUser.getIdToken();
-        if (!cancelled) {
-          onAuthRestored({
-            user: mapFirebaseUser(fbUser),
-            idToken,
-            accessToken: restoredAccessToken,
-            expiresAt,
-          });
+        idToken = await fbUser.getIdToken();
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (code === 'auth/user-token-expired' || code === 'auth/user-disabled') {
+          if (!cancelled && !isSigningIn) {
+            cachedGoogleAccessToken = null;
+            await clearLoginMeta();
+            onAuthCleared();
+          }
+          return;
         }
-      } catch {
-        if (!cancelled && !isSigningIn) {
-          cachedGoogleAccessToken = null;
-          onAuthCleared();
-        }
+      }
+
+      if (!cancelled) {
+        onAuthRestored({
+          user: mapFirebaseUser(fbUser),
+          idToken,
+          accessToken: restoredAccessToken,
+          expiresAt,
+        });
       }
     })();
   });
@@ -403,11 +402,6 @@ export async function googleColabSignIn(
   };
 
   try {
-    if (!persistenceApplied) {
-      await setPersistence(auth, browserLocalPersistence).catch(() => {});
-      persistenceApplied = true;
-    }
-
     if (attemptId !== currentAttemptId) {
       throw new GoogleSignInCancelledError();
     }
@@ -541,6 +535,21 @@ export async function saveGoogleOAuthSessionMeta(opts: {
     expiresAt: opts.expiresAt,
     accessToken: opts.accessToken,
   });
+}
+
+export async function clearGoogleOAuthTokenOnly(): Promise<void> {
+  cachedGoogleAccessToken = null;
+  await clearLoginMeta();
+}
+
+export async function getFreshFirebaseIdToken(forceRefresh = false): Promise<string | null> {
+  const auth = getFirebaseAuthInstance();
+  if (!auth?.currentUser) return null;
+  try {
+    return await auth.currentUser.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
 }
 
 export async function googleColabSignOut(): Promise<void> {

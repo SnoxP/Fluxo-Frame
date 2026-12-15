@@ -1581,8 +1581,7 @@ async function startServer() {
         }
       }
 
-      const exp = activeOauthExpiresAt ?? nowMs + OAUTH_COOKIE_TTL_MS;
-      const sessionTtlSec = Math.max(60, Math.ceil((exp - nowMs) / 1000));
+      const exp = nowMs + TWO_WEEKS_MS;
       const token = signToken({
         type: 'session',
         sub: googleOwnerId,
@@ -1591,13 +1590,13 @@ async function startServer() {
         exp,
       });
       const workerToken = signToken({ type: 'worker', sub: googleOwnerId, exp });
-      setAuthCookie(res, SESSION_COOKIE_NAME, token, sessionTtlSec);
+      setAuthCookie(res, SESSION_COOKIE_NAME, token, TWO_WEEKS_SEC);
 
       return res.json({
         token,
         workerToken,
         ownerId: googleOwnerId,
-        expiresAt: activeOauthExpiresAt,
+        expiresAt: exp,
         oauthExpiresAt: activeOauthExpiresAt,
         googleAccessToken: activeGoogleAccessToken,
       });

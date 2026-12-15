@@ -303,8 +303,18 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                   <div className="space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-emerald-400/35 bg-emerald-500/15 text-emerald-300">
-                          <CheckCircle2 className="h-4 w-4" />
+                        <span
+                          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border ${
+                            hasGoogleAccessToken
+                              ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+                              : 'border-amber-400/35 bg-amber-500/15 text-amber-300'
+                          }`}
+                        >
+                          {hasGoogleAccessToken ? (
+                            <CheckCircle2 className="h-4 w-4" />
+                          ) : (
+                            <AlertCircle className="h-4 w-4" />
+                          )}
                         </span>
                         <div className="min-w-0">
                           <p className="truncate text-xs font-semibold text-white">
@@ -313,7 +323,7 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                           <p className="truncate text-[11px] text-slate-400">
                             {googleUser.email}
                           </p>
-                          {googleLoginExpiresAt && (
+                          {hasGoogleAccessToken && googleLoginExpiresAt ? (
                             <p
                               data-testid="google-login-validity"
                               className="mt-0.5 text-[11px] text-emerald-300/90"
@@ -324,7 +334,14 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                                 minute: '2-digit',
                               })}
                             </p>
-                          )}
+                          ) : !hasGoogleAccessToken ? (
+                            <p
+                              data-testid="google-oauth-reconnect-status"
+                              className="mt-0.5 text-[11px] text-amber-300/95"
+                            >
+                              Login salvo · permissão temporária do Drive e Colab expirada
+                            </p>
+                          ) : null}
                         </div>
                       </div>
 
@@ -340,11 +357,26 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2.5 border-t border-indigo-300/[0.08] pt-3.5">
+                      {!hasGoogleAccessToken && (
+                        <GoogleSignInButton
+                          onClick={() => void onGoogleConnect()}
+                          disabled={colabBusy}
+                          isConnecting={colabBusy}
+                          onCancel={onCancelGoogleConnect}
+                          label={colabBusy ? 'Reconectando...' : 'Reconectar Drive e Colab'}
+                        />
+                      )}
+
                       <button
                         type="button"
-                        disabled={colabBusy}
+                        disabled={colabBusy || !hasGoogleAccessToken}
+                        title={
+                          !hasGoogleAccessToken
+                            ? 'Reconecte o Google Drive e Colab para verificar GPUs'
+                            : undefined
+                        }
                         onClick={() => void onInspectColab()}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-slate-100 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <RefreshCw className={`h-3.5 w-3.5 text-sky-400 ${colabBusy ? 'animate-spin' : ''}`} />
                         Verificar GPUs
@@ -352,9 +384,14 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
 
                       <button
                         type="button"
-                        disabled={colabBusy}
+                        disabled={colabBusy || !hasGoogleAccessToken}
+                        title={
+                          !hasGoogleAccessToken
+                            ? 'Reconecte o Google Drive e Colab para ativar uma GPU'
+                            : undefined
+                        }
                         onClick={() => void onProvisionRuntime()}
-                        className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50"
+                        className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <Cpu className="h-3.5 w-3.5" />
                         {activeRuntime ? 'Atualizar / Reutilizar GPU' : 'Ativar GPU Agora'}
