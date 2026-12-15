@@ -237,6 +237,18 @@ test('filterAndSortLibraryItems supports filtering by kind, search query, and so
   assert.equal(onlyUploadedAlpha.length, 1);
   assert.equal(onlyUploadedAlpha[0].kind, 'uploaded');
   assert.equal(onlyUploadedAlpha[0].fileName, 'alpha.mp4');
+
+  const customOrder = [onlyInterp[1].id, onlyInterp[0].id];
+  const customSorted = filterAndSortLibraryItems(items, {
+    filter: 'interpolated',
+    query: '',
+    sort: 'custom',
+    customOrderIds: customOrder,
+  });
+  assert.deepEqual(
+    customSorted.map((i) => i.id),
+    customOrder
+  );
 });
 
 test('normalizeCanonicalLibraryStemKey strips FPS and copy suffixes and formats interpolation counts cleanly', () => {

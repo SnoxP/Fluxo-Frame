@@ -5,6 +5,7 @@ import {
   buildAutoDriveReconcileKey,
   findInterpolatedMatchFromDriveCache,
   inferMultiplierForTargetFps,
+  isDriveMatchFreshForActiveRun,
   shouldAutoReconcileJobFromDrive,
   shouldKeepLocalJobOverCloudSnapshot,
 } from './driveReconcile';
@@ -489,6 +490,99 @@ test('extractStemAndFpsFromFileName and pickBestInterpolatedDriveMatch handle Dr
   });
 
   assert.equal(matched.bestMatch?.id, 'drv_out_loop');
+});
+
+test('pickBestInterpolatedDriveMatch prefers newest output on duplicate names and re-run freshness blocks old Drive results', () => {
+  const runStartedAtMs = Date.parse('2026-12-15T12:20:00.000Z');
+  const oldOutput: DriveLibraryFileEntry = {
+    id: 'drv_old_60',
+    name: 'clip_demo_60fps.mp4',
+    sizeBytes: 12_000_000,
+    mimeType: 'video/mp4',
+    folderId: 'folder_1',
+    createdTime: '2026-12-10T10:00:00.000Z',
+    modifiedTime: '2026-12-10T10:00:00.000Z',
+  };
+  const newOutput: DriveLibraryFileEntry = {
+    id: 'drv_new_60',
+    name: 'clip_demo_60fps.mp4',
+    sizeBytes: 12_500_000,
+    mimeType: 'video/mp4',
+    folderId: 'folder_1',
+    createdTime: '2026-12-15T12:21:10.000Z',
+    modifiedTime: '2026-12-15T12:21:10.000Z',
+  };
+
+  // Newest match wins when both exist
+  const picked = pickBestInterpolatedDriveMatch({
+    files: [
+      {
+        id: oldOutput.id,
+        name: oldOutput.name,
+        size: oldOutput.sizeBytes,
+        mimeType: oldOutput.mimeType,
+        createdTime: oldOutput.createdTime,
+        modifiedTime: oldOutput.modifiedTime,
+      },
+      {
+        id: newOutput.id,
+        name: newOutput.name,
+        size: newOutput.sizeBytes,
+        mimeType: newOutput.mimeType,
+        createdTime: newOutput.createdTime,
+        modifiedTime: newOutput.modifiedTime,
+      },
+    ],
+    sourceFileName: 'clip_demo.mp4',
+    targetFps: 60,
+    codec: 'h264',
+    multiplier: 2,
+    sourceFps: 30,
+    sourceFpsKnown: true,
+  });
+  assert.equal(picked.bestMatch?.id, 'drv_new_60');
+
+  const rerunJob = makeJob({
+    id: 'job_rerun_1',
+    fileName: 'clip_demo.mp4',
+    sourceFps: 30,
+    multiplier: 2,
+    targetFps: 60,
+    codec: 'h264',
+    status: 'running',
+    progressPercent: 2,
+    queuedForWorker: true,
+    hasUploadedResult: false,
+    resultDriveFileId: undefined,
+  });
+
+  // While re-running, excluded or pre-run Drive file must NOT snap back prematurely
+  const excluded = new Set(['drv_old_60']);
+  assert.equal(
+    isDriveMatchFreshForActiveRun({
+      match: oldOutput,
+      runStartedAtMs,
+    }),
+    false
+  );
+  assert.equal(
+    findInterpolatedMatchFromDriveCache({
+      job: rerunJob,
+      driveFiles: [oldOutput],
+      runStartedAtMs,
+      excludedDriveIds: excluded,
+    }),
+    null
+  );
+
+  // Once Colab uploads the new output after runStartedAtMs, cache reconcile picks it up
+  const finished = findInterpolatedMatchFromDriveCache({
+    job: rerunJob,
+    driveFiles: [oldOutput, newOutput],
+    runStartedAtMs,
+    excludedDriveIds: excluded,
+  });
+  assert.equal(finished?.interpolatedMatch.id, 'drv_new_60');
 });
 
 

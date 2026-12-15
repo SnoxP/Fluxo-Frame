@@ -32,6 +32,7 @@ import { GoogleSignInButton } from './GoogleSignInButton';
 import { VideoMonitor } from './VideoMonitor';
 import { VideoTrimEditor } from './VideoTrimEditor';
 import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
+import { getCachedDriveVideoBlob } from '../utils/driveVideoCache';
 import { isJobEffectivelyCompleted } from '../utils/firestoreDocHelpers';
 import {
   getBrowserNotificationPermission,
@@ -51,6 +52,7 @@ import {
   formatTrimTimestamp,
   getDefaultCodecForFileName,
   getStageLabel,
+  inferVideoMimeType,
   inspectVideoFile,
   isAutoVideoTitleForFile,
   isGenericOrAutoVideoTitle,
@@ -222,7 +224,23 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       return null;
     });
     setDrivePreviewLoading(false);
-  }, [job.id, job.sourceDriveFileId]);
+
+    if (!job.sourceDriveFileId || job.sourceUrl) return;
+    let active = true;
+    const targetFileId = job.sourceDriveFileId;
+    const fallbackMime = inferVideoMimeType(job.fileName);
+    void getCachedDriveVideoBlob(targetFileId, fallbackMime).then((cachedBlob) => {
+      if (!active || !cachedBlob) return;
+      const url = URL.createObjectURL(cachedBlob);
+      setDrivePreviewBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return url;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [job.id, job.sourceDriveFileId, job.sourceUrl, job.fileName]);
 
   useEffect(() => {
     return () => {
@@ -278,7 +296,11 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     if (!googleAccessToken || !job.sourceDriveFileId || drivePreviewLoading) return;
     setDrivePreviewLoading(true);
     try {
-      const url = await fetchDriveFileBlobUrl(job.sourceDriveFileId, googleAccessToken);
+      const url = await fetchDriveFileBlobUrl(
+        job.sourceDriveFileId,
+        googleAccessToken,
+        inferVideoMimeType(job.fileName)
+      );
       setDrivePreviewBlobUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
         return url;
@@ -905,26 +927,44 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 <X className="h-3.5 w-3.5" />
                 {canceling ? 'Cancelando...' : 'Cancelar'}
               </button>
-            ) : (
-              <button
-                type="button"
-                disabled={!isLoggedIn || starting || savingConfig || uploading || (isColabActive && !job.hasUploadedSource)}
-                title={
-                  !isLoggedIn
-                    ? 'Entre com sua conta Google antes de interpolar'
-                    : !isColabActive
-                      ? 'Conectar GPU no Colab Auto antes de interpolar'
-                      : !job.hasUploadedSource
-                        ? 'Envie um vídeo primeiro para iniciar'
-                        : undefined
-                }
-                onClick={handleStartColab}
-                className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"
-              >
-                <Play className="h-3.5 w-3.5" />
-                {starting ? 'Iniciando...' : savingConfig ? 'Salvando...' : 'Interpolar no Colab'}
-              </button>
-            )}
+            ) : (() => {
+              const alreadyInterpolated = Boolean(effectivelyCompleted || job.hasUploadedResult);
+              return (
+                <button
+                  type="button"
+                  data-testid="interpolate-submit-btn"
+                  disabled={!isLoggedIn || starting || savingConfig || uploading || (isColabActive && !job.hasUploadedSource)}
+                  title={
+                    !isLoggedIn
+                      ? 'Entre com sua conta Google antes de interpolar'
+                      : !isColabActive
+                        ? 'Conectar GPU no Colab Auto antes de interpolar'
+                        : !job.hasUploadedSource
+                          ? alreadyInterpolated
+                            ? 'Envie ou vincule o vídeo original para interpolar novamente'
+                            : 'Envie um vídeo primeiro para iniciar'
+                          : alreadyInterpolated
+                            ? 'Interpolar novamente usando o vídeo original'
+                            : undefined
+                  }
+                  onClick={handleStartColab}
+                  className="btn-emerald-glow inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all disabled:opacity-45 disabled:shadow-none whitespace-nowrap shrink-0"
+                >
+                  {alreadyInterpolated ? (
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                  {starting
+                    ? 'Iniciando...'
+                    : savingConfig
+                      ? 'Salvando...'
+                      : alreadyInterpolated
+                        ? 'Interpolar novamente'
+                        : 'Interpolar no Colab'}
+                </button>
+              );
+            })()}
           </div>
 
           {/* Seamless Loop Interpolation Toggle */}

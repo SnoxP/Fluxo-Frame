@@ -26,6 +26,11 @@ import type {
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
+  getCachedDriveVideoBlob,
+  getCachedDriveVideoBlobSync,
+  hasCachedDriveVideo,
+} from '../utils/driveVideoCache';
+import {
   captureAndCacheFirstFrameFromVideoUrl,
   captureFirstFrameFromVideoElement,
   getCachedJobThumbnailBlob,
@@ -1482,8 +1487,11 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   const [driveResultBlobUrl, setDriveResultBlobUrl] = useState<string | null>(null);
   const [driveResultLoading, setDriveResultLoading] = useState(false);
   const [driveSourceLoading, setDriveSourceLoading] = useState(false);
+  const [sourceCachedLocally, setSourceCachedLocally] = useState(false);
   const [driveMediaError, setDriveMediaError] = useState<string | null>(null);
   const [driveReloadTick, setDriveReloadTick] = useState(0);
+  const lastResultReloadTickRef = useRef(0);
+  const lastSourceReloadTickRef = useRef(0);
 
   // Reset compare state when switching jobs
   useEffect(() => {
@@ -1529,10 +1537,13 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   );
   const sourceMimeFallback = useMemo(() => inferVideoMimeType(fileName), [fileName]);
 
-  // Fetch output video from Google Drive independently so opening a completed video never blocks on or doubles with source video
+  // Fetch output video from persistent local cache first, falling back to Google Drive once and saving locally
   useEffect(() => {
     let active = true;
     let createdResultUrl: string | null = null;
+    const bypassCache = driveReloadTick !== lastResultReloadTickRef.current;
+    lastResultReloadTickRef.current = driveReloadTick;
+
     const needsResultDrive = Boolean(
       !isInterpolating &&
         effectiveHasUploadedResult &&
@@ -1540,21 +1551,56 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
         !securedResultUrl
     );
 
-    if (!googleAccessToken || !needsResultDrive || !effectiveResultDriveFileId) {
+    if (!needsResultDrive || !effectiveResultDriveFileId) {
       setDriveResultBlobUrl(null);
       setDriveResultLoading(false);
       return () => {};
     }
 
-    setDriveResultLoading(true);
+    if (!bypassCache) {
+      const syncBlob = getCachedDriveVideoBlobSync(effectiveResultDriveFileId, resultMimeFallback);
+      if (syncBlob) {
+        createdResultUrl = URL.createObjectURL(syncBlob);
+        setDriveResultBlobUrl(createdResultUrl);
+        setDriveResultLoading(false);
+        setDriveMediaError(null);
+        return () => {
+          active = false;
+          if (createdResultUrl) URL.revokeObjectURL(createdResultUrl);
+        };
+      }
+    }
+
+    setDriveResultBlobUrl(null);
     setDriveMediaError(null);
 
     (async () => {
       try {
+        if (!bypassCache) {
+          const cachedBlob = await getCachedDriveVideoBlob(
+            effectiveResultDriveFileId,
+            resultMimeFallback
+          );
+          if (!active) return;
+          if (cachedBlob) {
+            createdResultUrl = URL.createObjectURL(cachedBlob);
+            setDriveResultBlobUrl(createdResultUrl);
+            setDriveResultLoading(false);
+            return;
+          }
+        }
+
+        if (!googleAccessToken) {
+          if (active) setDriveResultLoading(false);
+          return;
+        }
+
+        setDriveResultLoading(true);
         const resUrl = await fetchDriveFileBlobUrl(
           effectiveResultDriveFileId,
           googleAccessToken,
-          resultMimeFallback
+          resultMimeFallback,
+          { bypassCache }
         );
         if (!active) {
           URL.revokeObjectURL(resUrl);
@@ -1594,9 +1640,9 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   ]);
 
   // Lazy-load original Drive video ONLY when there is no output yet (or interpolating) OR user opens Compare Mode
+  // Checks persistent local cache first so previously loaded or uploaded originals play instantly.
   const shouldFetchDriveSource = Boolean(
-    googleAccessToken &&
-      sourceDriveFileId &&
+    sourceDriveFileId &&
       !securedSourceUrl &&
       (compareMode || !effectiveHasUploadedResult)
   );
@@ -1604,22 +1650,56 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   useEffect(() => {
     let active = true;
     let createdSourceUrl: string | null = null;
+    const bypassCache = driveReloadTick !== lastSourceReloadTickRef.current;
+    lastSourceReloadTickRef.current = driveReloadTick;
 
-    if (!shouldFetchDriveSource || !googleAccessToken || !sourceDriveFileId) {
+    if (!shouldFetchDriveSource || !sourceDriveFileId) {
       setDriveSourceBlobUrl(null);
       setDriveSourceLoading(false);
       return () => {};
     }
 
-    setDriveSourceLoading(true);
+    if (!bypassCache) {
+      const syncBlob = getCachedDriveVideoBlobSync(sourceDriveFileId, sourceMimeFallback);
+      if (syncBlob) {
+        createdSourceUrl = URL.createObjectURL(syncBlob);
+        setDriveSourceBlobUrl(createdSourceUrl);
+        setDriveSourceLoading(false);
+        setDriveMediaError(null);
+        return () => {
+          active = false;
+          if (createdSourceUrl) URL.revokeObjectURL(createdSourceUrl);
+        };
+      }
+    }
+
+    setDriveSourceBlobUrl(null);
     setDriveMediaError(null);
 
     (async () => {
       try {
+        if (!bypassCache) {
+          const cachedBlob = await getCachedDriveVideoBlob(sourceDriveFileId, sourceMimeFallback);
+          if (!active) return;
+          if (cachedBlob) {
+            createdSourceUrl = URL.createObjectURL(cachedBlob);
+            setDriveSourceBlobUrl(createdSourceUrl);
+            setDriveSourceLoading(false);
+            return;
+          }
+        }
+
+        if (!googleAccessToken) {
+          if (active) setDriveSourceLoading(false);
+          return;
+        }
+
+        setDriveSourceLoading(true);
         const srcUrl = await fetchDriveFileBlobUrl(
           sourceDriveFileId,
           googleAccessToken,
-          sourceMimeFallback
+          sourceMimeFallback,
+          { bypassCache }
         );
         if (!active) {
           URL.revokeObjectURL(srcUrl);
@@ -1656,6 +1736,22 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     onReportError,
   ]);
 
+  useEffect(() => {
+    let active = true;
+    if (!sourceDriveFileId || securedSourceUrl || googleAccessToken) {
+      setSourceCachedLocally(false);
+      return () => {
+        active = false;
+      };
+    }
+    void hasCachedDriveVideo(sourceDriveFileId).then((cached) => {
+      if (active) setSourceCachedLocally(cached);
+    });
+    return () => {
+      active = false;
+    };
+  }, [sourceDriveFileId, securedSourceUrl, googleAccessToken]);
+
   const effectiveResultUrl = isInterpolating ? undefined : (securedResultUrl ?? driveResultBlobUrl ?? undefined);
   const effectiveSourceUrl = securedSourceUrl ?? driveSourceBlobUrl ?? undefined;
   const driveMediaLoading =
@@ -1665,6 +1761,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   const hasRealResult = Boolean(!isInterpolating && effectiveHasUploadedResult && effectiveResultUrl);
   const hasPendingDriveAuth = Boolean(
     !googleAccessToken &&
+      !driveResultLoading &&
+      !driveSourceLoading &&
       ((effectiveHasUploadedResult && effectiveResultDriveFileId && !effectiveResultUrl) ||
         (hasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !effectiveHasUploadedResult))
   );
@@ -1677,7 +1775,9 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     });
   const sourceIsGif = isGifFileName(fileName);
   const resultIsGif = codec === 'gif';
-  const hasAvailableSource = Boolean(effectiveSourceUrl || (sourceDriveFileId && googleAccessToken));
+  const hasAvailableSource = Boolean(
+    effectiveSourceUrl || (sourceDriveFileId && (googleAccessToken || sourceCachedLocally))
+  );
   const canCompareVideos = Boolean(
     hasRealResult && hasUploadedSource && hasAvailableSource && !sourceIsGif && !resultIsGif
   );

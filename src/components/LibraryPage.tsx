@@ -6,6 +6,7 @@ import {
   Download,
   Film,
   Gauge,
+  GripVertical,
   History,
   LayoutGrid,
   Loader2,
@@ -20,6 +21,15 @@ import {
   X,
 } from 'lucide-react';
 import type { VideoJob } from '../types/interpolation';
+import { usePointerGridDrag } from '../hooks/usePointerGridDrag';
+import {
+  mergeOrderedIds,
+  moveItemByOffset,
+  readOrderFromStorage,
+  reorderSubsetIds,
+  writeOrderToStorage,
+} from '../utils/reorderOrder';
+import { DragPreviewOverlay } from './DragPreviewOverlay';
 import {
   PLAYBACK_SPEED_OPTIONS,
   clampPlaybackSpeed,
@@ -27,6 +37,10 @@ import {
   formatPlaybackSpeedLabel,
 } from '../utils/interpolation';
 import { type DriveLibraryFileEntry, fetchDriveFileBlobUrl } from '../utils/googleDrive';
+import {
+  getCachedDriveVideoBlob,
+  getCachedDriveVideoBlobSync,
+} from '../utils/driveVideoCache';
 import {
   type LibraryFilterMode,
   type LibrarySortMode,
@@ -102,6 +116,31 @@ function scheduleRevokeUrl(url: string): void {
   }, 1500);
 }
 
+const LIBRARY_ORDER_STORAGE_KEY = 'fluxoframe_library_order';
+const LIBRARY_SORT_STORAGE_KEY = 'fluxoframe_library_sort';
+
+function readStoredLibrarySort(): LibrarySortMode {
+  if (typeof window === 'undefined') return 'newest';
+  try {
+    const raw = window.localStorage.getItem(LIBRARY_SORT_STORAGE_KEY);
+    if (raw === 'newest' || raw === 'fps_desc' || raw === 'name_asc' || raw === 'custom') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return 'newest';
+}
+
+function writeStoredLibrarySort(mode: LibrarySortMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LIBRARY_SORT_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export const LibraryPage: React.FC<LibraryPageProps> = ({
   jobs,
   driveFiles,
@@ -123,7 +162,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   onDeleteItem,
 }) => {
   const [filter, setFilter] = useState<LibraryFilterMode>('all');
-  const [sort, setSort] = useState<LibrarySortMode>('newest');
+  const [sort, setSort] = useState<LibrarySortMode>(readStoredLibrarySort);
+  const [customOrderIds, setCustomOrderIds] = useState<string[]>(() =>
+    readOrderFromStorage(LIBRARY_ORDER_STORAGE_KEY)
+  );
   const [query, setQuery] = useState('');
   const [openingItemId, setOpeningItemId] = useState<string | null>(null);
   const [downloadingItemId, setDownloadingItemId] = useState<string | null>(null);
@@ -167,10 +209,73 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
   const summary = useMemo(() => computeLibrarySummary(catalogItems), [catalogItems]);
 
+  const mergedCustomOrderIds = useMemo(() => {
+    const currentIds = catalogItems.map((i) => i.id);
+    if (customOrderIds.length === 0) return currentIds;
+    return mergeOrderedIds(currentIds, customOrderIds);
+  }, [catalogItems, customOrderIds]);
+
   const filteredItems = useMemo(
-    () => filterAndSortLibraryItems(catalogItems, { filter, query, sort }),
-    [catalogItems, filter, query, sort]
+    () =>
+      filterAndSortLibraryItems(catalogItems, {
+        filter,
+        query,
+        sort,
+        customOrderIds: mergedCustomOrderIds,
+      }),
+    [catalogItems, filter, query, sort, mergedCustomOrderIds]
   );
+
+  const fullSortedIdsRef = useRef<string[]>([]);
+  fullSortedIdsRef.current =
+    sort === 'custom'
+      ? mergedCustomOrderIds
+      : filterAndSortLibraryItems(catalogItems, {
+          filter: 'all',
+          query: '',
+          sort,
+          customOrderIds: mergedCustomOrderIds,
+        }).map((i) => i.id);
+
+  const visibleIdsRef = useRef<string[]>([]);
+  visibleIdsRef.current = filteredItems.map((i) => i.id);
+
+  const sortRef = useRef<LibrarySortMode>(sort);
+  sortRef.current = sort;
+
+  const handleSortChange = useCallback((nextSort: LibrarySortMode) => {
+    setSort(nextSort);
+    writeStoredLibrarySort(nextSort);
+  }, []);
+
+  const handleReorderLibrary = useCallback((fromId: string, toId: string) => {
+    const baseIds = fullSortedIdsRef.current;
+    const nextIds = reorderSubsetIds(baseIds, visibleIdsRef.current, fromId, toId);
+    if (nextIds === baseIds) return;
+    setCustomOrderIds(nextIds);
+    writeOrderToStorage(LIBRARY_ORDER_STORAGE_KEY, nextIds);
+    if (sortRef.current !== 'custom') {
+      setSort('custom');
+      writeStoredLibrarySort('custom');
+    }
+  }, []);
+
+  const handleStepMoveLibrary = useCallback((itemId: string, delta: -1 | 1) => {
+    const baseIds = fullSortedIdsRef.current;
+    const nextIds = moveItemByOffset(baseIds, visibleIdsRef.current, itemId, delta);
+    if (nextIds === baseIds) return;
+    setCustomOrderIds(nextIds);
+    writeOrderToStorage(LIBRARY_ORDER_STORAGE_KEY, nextIds);
+    if (sortRef.current !== 'custom') {
+      setSort('custom');
+      writeStoredLibrarySort('custom');
+    }
+  }, []);
+
+  const { draggingId, dragPreview, getHandleProps } = usePointerGridDrag({
+    onReorder: handleReorderLibrary,
+    onStepMove: handleStepMoveLibrary,
+  });
 
   const missingHistoryItems = useMemo(
     () => getLibraryItemsMissingFromHistory(catalogItems, jobs),
@@ -393,35 +498,63 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     setPreviewError(null);
 
     if (previewItem.driveFileId) {
-      if (!googleAccessToken) {
-        setPreviewMediaUrl(null);
+      const targetDriveId = previewItem.driveFileId;
+      const syncBlob = getCachedDriveVideoBlobSync(targetDriveId, previewItem.mimeType);
+      if (syncBlob) {
+        const syncUrl = URL.createObjectURL(syncBlob);
+        blobUrlToRevoke = syncUrl;
+        setPreviewMediaUrl(syncUrl);
         setPreviewLoading(false);
-        setPreviewError('Conecte sua conta Google para reproduzir este vídeo direto do Google Drive.');
-        return;
-      }
-      setPreviewLoading(true);
-      setPreviewMediaUrl(null);
-      fetchDriveFileBlobUrl(previewItem.driveFileId, googleAccessToken, previewItem.mimeType)
-        .then((url) => {
-          if (cancelled) {
-            URL.revokeObjectURL(url);
-            return;
-          }
-          blobUrlToRevoke = url;
-          setPreviewMediaUrl(url);
-        })
-        .catch((err) => {
-          if (!cancelled) {
-            setPreviewError(
-              err instanceof Error
-                ? err.message
-                : 'Não foi possível carregar o vídeo do Google Drive.'
+      } else {
+        setPreviewMediaUrl(null);
+        setPreviewLoading(Boolean(googleAccessToken));
+        void getCachedDriveVideoBlob(targetDriveId, previewItem.mimeType)
+          .then(async (cachedBlob) => {
+            if (cancelled) return;
+            if (cachedBlob) {
+              const url = URL.createObjectURL(cachedBlob);
+              if (cancelled) {
+                URL.revokeObjectURL(url);
+                return;
+              }
+              blobUrlToRevoke = url;
+              setPreviewMediaUrl(url);
+              setPreviewLoading(false);
+              return;
+            }
+            if (!googleAccessToken) {
+              setPreviewLoading(false);
+              setPreviewError(
+                'Conecte sua conta Google para reproduzir este vídeo direto do Google Drive.'
+              );
+              return;
+            }
+            setPreviewLoading(true);
+            const url = await fetchDriveFileBlobUrl(
+              targetDriveId,
+              googleAccessToken,
+              previewItem.mimeType
             );
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setPreviewLoading(false);
-        });
+            if (cancelled) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            blobUrlToRevoke = url;
+            setPreviewMediaUrl(url);
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              setPreviewError(
+                err instanceof Error
+                  ? err.message
+                  : 'Não foi possível carregar o vídeo do Google Drive.'
+              );
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setPreviewLoading(false);
+          });
+      }
     } else if (previewItem.serverUrl) {
       const sep = previewItem.serverUrl.includes('?') ? '&' : '?';
       const url = previewItem.jobToken
@@ -583,10 +716,15 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       let href = '';
       let shouldRevoke = false;
       if (item.driveFileId) {
-        if (!googleAccessToken) {
-          throw new Error('Conecte sua conta Google para baixar arquivos do Google Drive.');
+        const cachedBlob = await getCachedDriveVideoBlob(item.driveFileId, item.mimeType);
+        if (cachedBlob) {
+          href = URL.createObjectURL(cachedBlob);
+        } else {
+          if (!googleAccessToken) {
+            throw new Error('Conecte sua conta Google para baixar arquivos do Google Drive.');
+          }
+          href = await fetchDriveFileBlobUrl(item.driveFileId, googleAccessToken, item.mimeType);
         }
-        href = await fetchDriveFileBlobUrl(item.driveFileId, googleAccessToken, item.mimeType);
         shouldRevoke = true;
       } else if (item.serverUrl) {
         const sep = item.serverUrl.includes('?') ? '&' : '?';
@@ -872,10 +1010,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                 id="library-sort-select"
                 data-testid="library-sort-select"
                 value={sort}
-                onChange={(e) => setSort(e.target.value as LibrarySortMode)}
+                onChange={(e) => handleSortChange(e.target.value as LibrarySortMode)}
                 className="min-h-[40px] rounded-xl border border-indigo-300/[0.14] bg-[#0B1022]/90 px-3 py-2 text-xs font-medium text-slate-200 transition-colors focus:border-indigo-400/70 focus:outline-none"
               >
                 <option value="newest">Mais recentes</option>
+                <option value="custom">Ordem personalizada</option>
                 <option value="fps_desc">Maior FPS</option>
                 <option value="name_asc">Nome (A–Z)</option>
               </select>
@@ -940,11 +1079,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           ) : (
             <div
               data-testid="library-grid"
-              className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3"
+              data-drag-container="library"
+              className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 touch-pan-y"
             >
               {filteredItems.map((item) => {
                 const thumbUrl = thumbMap[item.id];
                 const isInterp = item.kind === 'interpolated';
+                const isDragging = draggingId === item.id;
                 const dateLabel = formatLibraryDate(item.updatedAt || item.createdAt, item.timestampMs);
                 const specParts = [
                   item.fps ? `${item.fps} fps` : null,
@@ -962,8 +1103,13 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   <article
                     key={item.id}
                     data-testid="library-card"
+                    data-drag-item-id={item.id}
                     data-kind={item.kind}
-                    className="studio-surface group flex flex-col overflow-hidden rounded-2xl transition-colors hover:border-indigo-400/35"
+                    className={`studio-surface group flex flex-col overflow-hidden rounded-2xl transition-all ${
+                      isDragging
+                        ? 'border-dashed border-indigo-400/75 bg-indigo-500/10 opacity-45 scale-[0.985]'
+                        : 'hover:border-indigo-400/35'
+                    }`}
                   >
                     <button
                       type="button"
@@ -1016,10 +1162,22 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                         >
                           {formatInterpolatedStatusLabel(item)}
                         </span>
-                        <span className="shrink-0 text-slate-500">
-                          {item.isDuplicate ? 'Repetido · ' : ''}
-                          {item.driveFileId ? 'Google Drive' : 'Servidor'}
-                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-slate-500">
+                            {item.isDuplicate ? 'Repetido · ' : ''}
+                            {item.driveFileId ? 'Google Drive' : 'Servidor'}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="library-drag-handle"
+                            aria-label={`Mover ${item.title}`}
+                            title="Arrastar para reordenar (você também pode usar o scroll ao mesmo tempo)"
+                            {...getHandleProps({ id: item.id, label: item.title, thumbUrl })}
+                            className="-my-1.5 -mr-1 inline-flex h-8 w-8 items-center justify-center rounded-lg border border-indigo-300/[0.14] bg-[#0B1022]/90 text-slate-400 transition-colors hover:border-indigo-400/55 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-400 touch-none cursor-grab active:cursor-grabbing active:border-indigo-400 active:text-indigo-200"
+                          >
+                            <GripVertical className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        </div>
                       </div>
 
                       <h2
@@ -1497,6 +1655,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           </div>
         </div>
       )}
+      <DragPreviewOverlay preview={dragPreview} />
     </div>
   );
 };

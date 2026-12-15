@@ -167,6 +167,23 @@ export function isTimestampCompatibleAlternateMatch(
   return driveTs >= runStartTs - 5_000;
 }
 
+export function isDriveMatchFreshForActiveRun(params: {
+  match: Pick<DriveInterpolatedFileMatch, 'id' | 'createdTime' | 'modifiedTime'>;
+  runStartedAtMs?: number;
+  excludedDriveIds?: ReadonlySet<string>;
+}): boolean {
+  const { match, runStartedAtMs, excludedDriveIds } = params;
+  if (!match || !match.id) return false;
+  if (excludedDriveIds && excludedDriveIds.has(match.id)) return false;
+  if (typeof runStartedAtMs === 'number' && Number.isFinite(runStartedAtMs) && runStartedAtMs > 0) {
+    const driveTs = Date.parse(match.createdTime || match.modifiedTime || '');
+    if (Number.isFinite(driveTs) && driveTs > 0) {
+      return driveTs >= runStartedAtMs - 5_000;
+    }
+  }
+  return true;
+}
+
 export interface CachedDriveJobMatch {
   sourceMatch: DriveExistingFileMatch | null;
   interpolatedMatch: DriveInterpolatedFileMatch;
@@ -178,8 +195,16 @@ export function findInterpolatedMatchFromDriveCache(params: {
   job: VideoJob;
   driveFiles: DriveLibraryFileEntry[];
   allowTimestampFallback?: boolean;
+  runStartedAtMs?: number;
+  excludedDriveIds?: ReadonlySet<string>;
 }): CachedDriveJobMatch | null {
-  const { job, driveFiles, allowTimestampFallback = false } = params;
+  const {
+    job,
+    driveFiles,
+    allowTimestampFallback = false,
+    runStartedAtMs,
+    excludedDriveIds,
+  } = params;
   if (!job || job.isDemo || isJobEffectivelyCompleted(job) || !job.fileName.trim()) {
     return null;
   }
@@ -187,15 +212,17 @@ export function findInterpolatedMatchFromDriveCache(params: {
     return null;
   }
 
-  const rawEntries: DriveRawFileEntry[] = driveFiles.map((f) => ({
-    id: f.id,
-    name: f.name,
-    size: f.sizeBytes,
-    mimeType: f.mimeType,
-    parents: f.folderId ? [f.folderId] : undefined,
-    createdTime: f.createdTime,
-    modifiedTime: f.modifiedTime,
-  }));
+  const rawEntries: DriveRawFileEntry[] = driveFiles
+    .filter((f) => !excludedDriveIds?.has(f.id))
+    .map((f) => ({
+      id: f.id,
+      name: f.name,
+      size: f.sizeBytes,
+      mimeType: f.mimeType,
+      parents: f.folderId ? [f.folderId] : undefined,
+      createdTime: f.createdTime,
+      modifiedTime: f.modifiedTime,
+    }));
 
   const sourceMatch = pickBestDriveDuplicateMatch(rawEntries, job.fileName);
   const interp = pickBestInterpolatedDriveMatch({
@@ -214,7 +241,15 @@ export function findInterpolatedMatchFromDriveCache(params: {
   });
 
   const requireNonEmpty = job.status === 'running';
-  if (interp.bestMatch && (!requireNonEmpty || interp.bestMatch.sizeBytes > 0)) {
+  if (
+    interp.bestMatch &&
+    (!requireNonEmpty || interp.bestMatch.sizeBytes > 0) &&
+    isDriveMatchFreshForActiveRun({
+      match: interp.bestMatch,
+      runStartedAtMs,
+      excludedDriveIds,
+    })
+  ) {
     return {
       sourceMatch,
       interpolatedMatch: interp.bestMatch,
@@ -226,8 +261,14 @@ export function findInterpolatedMatchFromDriveCache(params: {
   if (allowTimestampFallback) {
     const alternateCandidates =
       interp.alternateMatches ?? (interp.alternateMatch ? [interp.alternateMatch] : []);
-    const alt = alternateCandidates.find((candidate) =>
-      isTimestampCompatibleAlternateMatch(job, candidate)
+    const alt = alternateCandidates.find(
+      (candidate) =>
+        isTimestampCompatibleAlternateMatch(job, candidate) &&
+        isDriveMatchFreshForActiveRun({
+          match: candidate,
+          runStartedAtMs,
+          excludedDriveIds,
+        })
     );
     if (alt) {
       return {

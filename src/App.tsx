@@ -29,6 +29,7 @@ import {
   getDefaultCodecForFileName,
   getOutputExtensionForCodec,
   getStatusLabel,
+  inferVideoMimeType,
   isAiStudioUrl,
   isGenericOrAutoVideoTitle,
   normalizePickedVideoFileName,
@@ -65,10 +66,15 @@ import {
   uploadVideoToDrive,
 } from './utils/googleDrive';
 import {
+  deleteCachedDriveVideo,
+  saveDriveVideoBlobToCache,
+} from './utils/driveVideoCache';
+import {
   AI_STUDIO_RUNNING_RECONCILE_MS,
   buildAutoDriveReconcileKey,
   findInterpolatedMatchFromDriveCache,
   inferMultiplierForTargetFps,
+  isDriveMatchFreshForActiveRun,
   isTimestampCompatibleAlternateMatch,
   shouldAutoReconcileJobFromDrive,
   shouldKeepLocalJobOverCloudSnapshot,
@@ -204,6 +210,8 @@ export default function App() {
   const uploadingJobIdsRef = useRef<Set<string>>(new Set());
   const hydratedServerIdsRef = useRef<Set<string>>(new Set());
   const sessionColabStartedIdsRef = useRef<Set<string>>(new Set());
+  const sessionColabStartedAtRef = useRef<Map<string, number>>(new Map());
+  const excludedReconcileDriveIdsRef = useRef<Map<string, Set<string>>>(new Map());
   const autoDriveCheckRef = useRef<Map<string, number>>(new Map());
   const autoDriveInFlightIdsRef = useRef<Set<string>>(new Set());
   const firestoreSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -588,6 +596,8 @@ export default function App() {
         recentlyCreatedIdsRef.current.clear();
         hydratedServerIdsRef.current.clear();
         sessionColabStartedIdsRef.current.clear();
+        sessionColabStartedAtRef.current.clear();
+        excludedReconcileDriveIdsRef.current.clear();
         autoDriveCheckRef.current.clear();
         autoDriveInFlightIdsRef.current.clear();
         knownCompletedJobIdsRef.current.clear();
@@ -1456,6 +1466,16 @@ export default function App() {
             title: options?.title,
             fallbackCodec: effectiveCodec,
           });
+          if (
+            matchedSourceId &&
+            (!assets.sourceMatch?.sizeBytes || assets.sourceMatch.sizeBytes === file.size)
+          ) {
+            void saveDriveVideoBlobToCache(
+              matchedSourceId,
+              file,
+              inferVideoMimeType(assets.sourceMatch?.name ?? uploadFileName, file.type)
+            );
+          }
           void captureAndCacheFirstFrameFromFile(jobId, file);
           setDriveDuplicateWarning({
             jobId: updated.id,
@@ -1493,6 +1513,13 @@ export default function App() {
           }
           const updated = (await regRes.json()) as VideoJob;
           applyUpdatedJobState(updated);
+          if (!assets.sourceMatch.sizeBytes || assets.sourceMatch.sizeBytes === file.size) {
+            void saveDriveVideoBlobToCache(
+              assets.sourceMatch.id,
+              file,
+              inferVideoMimeType(assets.sourceMatch.name, file.type)
+            );
+          }
           void captureAndCacheFirstFrameFromFile(jobId, file);
           const alternate = assets.alternateInterpolatedMatch ?? undefined;
           setDriveDuplicateWarning({
@@ -1543,6 +1570,11 @@ export default function App() {
         }
         const updated = (await regRes.json()) as VideoJob;
         applyUpdatedJobState(updated);
+        void saveDriveVideoBlobToCache(
+          fileId,
+          file,
+          inferVideoMimeType(uploadFileName, file.type)
+        );
         void captureAndCacheFirstFrameFromFile(jobId, file);
         if (assets.alternateInterpolatedMatch) {
           setDriveDuplicateWarning({
@@ -1829,6 +1861,7 @@ export default function App() {
           setDriveLibraryFiles((prev) => prev.filter((f) => !removedSet.has(f.id)));
           for (const fid of driveIds) {
             void deleteCachedJobThumbnail(`drive_${fid}`);
+            void deleteCachedDriveVideo(fid);
           }
         }
       }
@@ -2046,6 +2079,8 @@ export default function App() {
       recentlyCreatedIdsRef.current.clear();
       hydratedServerIdsRef.current.clear();
       sessionColabStartedIdsRef.current.clear();
+      sessionColabStartedAtRef.current.clear();
+      excludedReconcileDriveIdsRef.current.clear();
       autoDriveCheckRef.current.clear();
       autoDriveInFlightIdsRef.current.clear();
       knownCompletedJobIdsRef.current.clear();
@@ -2170,7 +2205,17 @@ export default function App() {
       await ensureJobHydratedOnServer(jobId);
 
       const jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
-      if (googleAccessToken && jobSnapshot && !jobSnapshot.hasUploadedResult) {
+      const isReinterpolate = Boolean(
+        jobSnapshot && (jobSnapshot.hasUploadedResult || isJobEffectivelyCompleted(jobSnapshot))
+      );
+      if (isReinterpolate && jobSnapshot?.resultDriveFileId) {
+        const excluded = excludedReconcileDriveIdsRef.current.get(jobId) ?? new Set<string>();
+        excluded.add(jobSnapshot.resultDriveFileId);
+        excludedReconcileDriveIdsRef.current.set(jobId, excluded);
+      }
+      knownCompletedJobIdsRef.current.delete(jobId);
+
+      if (googleAccessToken && jobSnapshot && !isReinterpolate) {
         try {
           const folderId =
             jobSnapshot.driveFolderId || (await ensureFluxoFrameDriveFolder(googleAccessToken));
@@ -2245,6 +2290,7 @@ export default function App() {
 
       // Mark locally started BEFORE issuing the request so incoming SSE updates cannot race into auto-reconcile.
       sessionColabStartedIdsRef.current.add(jobId);
+      sessionColabStartedAtRef.current.set(jobId, Date.now());
       addedSessionLock = true;
       if (jobSnapshot) {
         autoDriveCheckRef.current.delete(buildAutoDriveReconcileKey(jobSnapshot));
@@ -2300,6 +2346,7 @@ export default function App() {
     } catch (err) {
       if (addedSessionLock) {
         sessionColabStartedIdsRef.current.delete(jobId);
+        sessionColabStartedAtRef.current.delete(jobId);
       }
       appendErrorToLogs(jobId, err, { context: 'Falha ao iniciar no Colab', syncCloud: false });
       throw err;
@@ -2409,9 +2456,30 @@ export default function App() {
           folderId,
         });
 
+        const runStartedAtMs = opts?.silentIfNone
+          ? sessionColabStartedAtRef.current.get(targetJob.id)
+          : undefined;
+        const excludedDriveIds = opts?.silentIfNone
+          ? excludedReconcileDriveIdsRef.current.get(targetJob.id)
+          : undefined;
+
+        const isFreshMatch = (
+          candidate: Pick<DriveInterpolatedFileMatch, 'id' | 'createdTime' | 'modifiedTime'> | null
+        ): candidate is DriveInterpolatedFileMatch =>
+          Boolean(
+            candidate &&
+              isDriveMatchFreshForActiveRun({
+                match: candidate,
+                runStartedAtMs,
+                excludedDriveIds,
+              })
+          );
+
         const requireNonEmpty = opts?.silentIfNone === true && targetJob.status === 'running';
         let matchedInterpolated =
-          assets.interpolatedMatch && (!requireNonEmpty || assets.interpolatedMatch.sizeBytes > 0)
+          assets.interpolatedMatch &&
+          (!requireNonEmpty || assets.interpolatedMatch.sizeBytes > 0) &&
+          isFreshMatch(assets.interpolatedMatch)
             ? assets.interpolatedMatch
             : null;
         let matchedMultiplier = assets.inferredMultiplier ?? targetJob.multiplier;
@@ -2422,8 +2490,9 @@ export default function App() {
           const alternateCandidates =
             assets.alternateMatches ??
             (assets.alternateInterpolatedMatch ? [assets.alternateInterpolatedMatch] : []);
-          const compatibleAlternate = alternateCandidates.find((candidate) =>
-            isTimestampCompatibleAlternateMatch(targetJob, candidate)
+          const compatibleAlternate = alternateCandidates.find(
+            (candidate) =>
+              isTimestampCompatibleAlternateMatch(targetJob, candidate) && isFreshMatch(candidate)
           );
           if (compatibleAlternate) {
             matchedInterpolated = compatibleAlternate;
@@ -2454,7 +2523,7 @@ export default function App() {
             excludeJobId: targetJob.id,
             accessToken: tokenToUse,
           });
-          if (historyHit) {
+          if (historyHit && isFreshMatch(historyHit.interpolatedMatch)) {
             matchedInterpolated = historyHit.interpolatedMatch;
             matchedMultiplier = historyHit.inferredMultiplier ?? matchedMultiplier;
             matchedSourceId = matchedSourceId ?? historyHit.sourceDriveFileId;
@@ -2599,6 +2668,8 @@ export default function App() {
         job,
         driveFiles: driveLibraryFiles,
         allowTimestampFallback: job.status === 'running',
+        runStartedAtMs: sessionColabStartedAtRef.current.get(job.id),
+        excludedDriveIds: excludedReconcileDriveIdsRef.current.get(job.id),
       });
       if (hit) {
         eligibleMatches.push({ job, hit });
@@ -3055,6 +3126,7 @@ export default function App() {
         const deletedDriveId = item.driveFileId;
         setDriveLibraryFiles((prev) => prev.filter((f) => f.id !== deletedDriveId));
         void deleteCachedJobThumbnail(`drive_${deletedDriveId}`);
+        void deleteCachedDriveVideo(deletedDriveId);
       }
 
       const affectedJobs = jobsRef.current.filter((job) => {

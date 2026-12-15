@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Film,
+  GripVertical,
   History,
   LayoutGrid,
   Lock,
@@ -16,6 +17,15 @@ import {
 import type { JobStatus, VideoJob } from '../types/interpolation';
 import { isJobEffectivelyCompleted } from '../utils/firestoreDocHelpers';
 import { getStatusLabel, isGifFileName } from '../utils/interpolation';
+import { usePointerGridDrag } from '../hooks/usePointerGridDrag';
+import {
+  mergeOrderedIds,
+  moveItemByOffset,
+  readOrderFromStorage,
+  reorderSubsetIds,
+  writeOrderToStorage,
+} from '../utils/reorderOrder';
+import { DragPreviewOverlay } from './DragPreviewOverlay';
 import {
   type DriveFileThumbMeta,
   HISTORY_GRID_MODES,
@@ -55,6 +65,7 @@ interface JobSidebarProps {
 type StatusFilter = 'all' | 'active' | 'completed';
 
 const HISTORY_GRID_STORAGE_KEY = 'fluxoframe_history_grid';
+const HISTORY_ORDER_STORAGE_KEY = 'fluxoframe_history_order';
 
 interface CachedThumbEntry {
   url: string;
@@ -103,6 +114,9 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [gridMode, setGridMode] = useState<HistoryGridMode>(readStoredGridMode);
+  const [customOrderIds, setCustomOrderIds] = useState<string[]>(() =>
+    readOrderFromStorage(HISTORY_ORDER_STORAGE_KEY)
+  );
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
   const [fallbackTick, setFallbackTick] = useState(0);
 
@@ -347,9 +361,19 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
     };
   }, [jobMediaSignature, googleAccessToken, fallbackTick]);
 
+  const orderedJobs = useMemo(() => {
+    if (customOrderIds.length === 0) return jobs;
+    const mergedIds = mergeOrderedIds(
+      jobs.map((j) => j.id),
+      customOrderIds
+    );
+    const byId = new Map(jobs.map((j) => [j.id, j]));
+    return mergedIds.map((id) => byId.get(id)).filter((j): j is VideoJob => Boolean(j));
+  }, [jobs, customOrderIds]);
+
   const filteredJobs = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return jobs.filter((job) => {
+    return orderedJobs.filter((job) => {
       const effectiveStatus: JobStatus = isJobEffectivelyCompleted(job) ? 'completed' : job.status;
       const matchesFilter =
         filter === 'all' ||
@@ -363,7 +387,41 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
         job.engine.toLowerCase().includes(q)
       );
     });
-  }, [jobs, query, filter]);
+  }, [orderedJobs, query, filter]);
+
+  const orderedIdsRef = useRef<string[]>([]);
+  orderedIdsRef.current = orderedJobs.map((j) => j.id);
+  const visibleIdsRef = useRef<string[]>([]);
+  visibleIdsRef.current = filteredJobs.map((j) => j.id);
+
+  const handleReorderHistory = useCallback((fromId: string, toId: string) => {
+    const nextIds = reorderSubsetIds(
+      orderedIdsRef.current,
+      visibleIdsRef.current,
+      fromId,
+      toId
+    );
+    if (nextIds === orderedIdsRef.current) return;
+    setCustomOrderIds(nextIds);
+    writeOrderToStorage(HISTORY_ORDER_STORAGE_KEY, nextIds);
+  }, []);
+
+  const handleStepMoveHistory = useCallback((itemId: string, delta: -1 | 1) => {
+    const nextIds = moveItemByOffset(
+      orderedIdsRef.current,
+      visibleIdsRef.current,
+      itemId,
+      delta
+    );
+    if (nextIds === orderedIdsRef.current) return;
+    setCustomOrderIds(nextIds);
+    writeOrderToStorage(HISTORY_ORDER_STORAGE_KEY, nextIds);
+  }, []);
+
+  const { draggingId, dragPreview, getHandleProps } = usePointerGridDrag({
+    onReorder: handleReorderHistory,
+    onStepMove: handleStepMoveHistory,
+  });
 
   const content = (
     <div className="sidebar-ambient-bg flex h-full flex-col border-r border-indigo-300/[0.1]">
@@ -556,7 +614,7 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
         )}
       </div>
 
-      <nav aria-label="Histórico de vídeos recentes" className="flex-1 overflow-y-auto p-3.5">
+      <nav aria-label="Histórico de vídeos recentes" className="flex-1 overflow-y-auto touch-pan-y p-3.5">
         {!authResolved ? (
           <div className={gridLayout.gridClass}>
             <div className="aspect-video rounded-xl border border-indigo-300/[0.08] bg-[#0B1022]/60 animate-pulse" />
@@ -641,11 +699,13 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
         ) : (
           <div
             data-testid="history-grid"
+            data-drag-container="history"
             data-grid-mode={gridMode}
             className={gridLayout.gridClass}
           >
             {filteredJobs.map((job) => {
               const isActive = job.id === activeJobId;
+              const isDragging = draggingId === job.id;
               const thumbUrl = thumbMap[job.id];
               const isCompact3 = gridMode === '3x3';
               const isGrid2 = gridMode === '2x2';
@@ -666,10 +726,13 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                 <div
                   key={job.id}
                   data-testid="history-card"
+                  data-drag-item-id={job.id}
                   className={`group relative overflow-hidden rounded-xl border transition-all ${
-                    isActive
-                      ? 'border-indigo-400/60 bg-indigo-500/15 text-white shadow-[0_0_22px_-8px_rgba(99,102,241,0.65)]'
-                      : 'border-indigo-300/[0.1] bg-[#0B1022]/75 text-slate-300 hover:border-indigo-300/30 hover:bg-[#101833]/85'
+                    isDragging
+                      ? 'border-dashed border-indigo-400/75 bg-indigo-500/12 opacity-45 scale-[0.98]'
+                      : isActive
+                        ? 'border-indigo-400/60 bg-indigo-500/15 text-white shadow-[0_0_22px_-8px_rgba(99,102,241,0.65)]'
+                        : 'border-indigo-300/[0.1] bg-[#0B1022]/75 text-slate-300 hover:border-indigo-300/30 hover:bg-[#101833]/85'
                   }`}
                 >
                   <button
@@ -678,7 +741,7 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                       onSelectJob(job.id);
                       onCloseMobile();
                     }}
-                    className="block w-full text-left focus-visible:outline-2 focus-visible:outline-indigo-400 rounded-xl"
+                    className="block w-full text-left focus-visible:outline-2 focus-visible:outline-indigo-400 rounded-t-xl"
                   >
                     {/* First-Frame Video Thumbnail (16:9) */}
                     <div className="relative aspect-video w-full overflow-hidden bg-[#060916]">
@@ -738,9 +801,22 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                             : getStatusLabel(effectiveStatus)}
                       </span>
                     </div>
+                  </button>
 
-                    {/* Metadata */}
-                    <div className={isCompact3 ? 'px-1.5 py-1.5' : isGrid2 ? 'px-2.5 py-2' : 'px-3 py-2'}>
+                  {/* Metadata + Drag Handle */}
+                  <div
+                    className={`flex items-center gap-1.5 ${
+                      isCompact3 ? 'px-1.5 py-1.5' : isGrid2 ? 'pl-2.5 pr-1.5 py-1.5' : 'pl-3 pr-2 py-2'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectJob(job.id);
+                        onCloseMobile();
+                      }}
+                      className="min-w-0 flex-1 text-left focus-visible:outline-2 focus-visible:outline-indigo-400 rounded-md"
+                    >
                       <p
                         className={`truncate font-semibold text-inherit ${
                           isCompact3 ? 'text-[10px]' : isGrid2 ? 'text-[11px]' : 'text-xs'
@@ -753,16 +829,35 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
                           {job.sourceFps}→{job.targetFps} fps · {job.multiplier}x
                         </p>
                       )}
-                    </div>
-                  </button>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="history-drag-handle"
+                      aria-label={`Mover ${job.title}`}
+                      title="Arrastar para reordenar (você também pode usar o scroll ao mesmo tempo)"
+                      {...getHandleProps({ id: job.id, label: job.title, thumbUrl })}
+                      className={`shrink-0 inline-flex items-center justify-center rounded-lg border border-indigo-300/[0.12] bg-[#070B1A]/80 text-slate-400 transition-colors hover:border-indigo-400/50 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-400 touch-none cursor-grab active:cursor-grabbing active:border-indigo-400 active:text-indigo-200 ${
+                        isCompact3
+                          ? 'h-6 w-6'
+                          : isGrid2
+                            ? 'h-7 w-7'
+                            : 'h-8 w-8'
+                      }`}
+                    >
+                      <GripVertical className={isCompact3 ? 'h-3 w-3' : 'h-3.5 w-3.5'} aria-hidden="true" />
+                    </button>
+                  </div>
 
                   <button
                     type="button"
                     onClick={() => onDeleteJob(job.id)}
                     aria-label={`Excluir ${job.title}`}
-                    className={`absolute top-1.5 right-1.5 z-10 rounded-lg bg-black/75 text-slate-300 opacity-0 backdrop-blur-sm transition-all hover:bg-rose-500 hover:text-white group-hover:opacity-100 focus:opacity-100 ${
-                      isCompact3 ? 'p-1' : 'p-1.5'
-                    }`}
+                    className={`absolute top-1.5 right-1.5 z-10 rounded-lg bg-black/75 text-slate-300 backdrop-blur-sm transition-all hover:bg-rose-500 hover:text-white ${
+                      draggingId
+                        ? 'pointer-events-none opacity-0'
+                        : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                    } ${isCompact3 ? 'p-1' : 'p-1.5'}`}
                   >
                     <Trash2 className={isCompact3 ? 'h-3 w-3' : 'h-3.5 w-3.5'} />
                   </button>
@@ -803,6 +898,8 @@ export const JobSidebar: React.FC<JobSidebarProps> = ({
           </aside>
         </div>
       )}
+
+      <DragPreviewOverlay preview={dragPreview} />
     </>
   );
 };

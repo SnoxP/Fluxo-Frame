@@ -1,5 +1,11 @@
 import type { OutputCodec } from '../types/interpolation';
 import {
+  deleteCachedDriveVideo,
+  getCachedDriveVideoBlob,
+  normalizeBlobWithFallbackMime,
+  saveDriveVideoBlobToCache,
+} from './driveVideoCache';
+import {
   buildOutputFileNameWithFps,
   formatTrimTag,
   getFileExtension,
@@ -314,6 +320,12 @@ export function pickBestInterpolatedDriveMatch(params: {
     const aDiff = Math.abs(a.parsedFps - targetFps);
     const bDiff = Math.abs(b.parsedFps - targetFps);
     if (Math.abs(aDiff - bDiff) > 0.01) return aDiff - bDiff;
+
+    const aTs = Date.parse(a.modifiedTime || a.createdTime || '');
+    const bTs = Date.parse(b.modifiedTime || b.createdTime || '');
+    const validATs = Number.isFinite(aTs) ? aTs : 0;
+    const validBTs = Number.isFinite(bTs) ? bTs : 0;
+    if (validATs !== validBTs) return validBTs - validATs;
 
     return 0;
   };
@@ -775,24 +787,67 @@ export async function uploadVideoToDrive(opts: {
   return { fileId: uploaded.id, folderId };
 }
 
+const inFlightDriveBlobDownloads = new Map<string, Promise<Blob>>();
+
+export async function fetchDriveFileBlob(
+  fileId: string,
+  accessToken: string,
+  fallbackMimeType?: string,
+  options?: { bypassCache?: boolean }
+): Promise<Blob> {
+  const cleanId = fileId.trim();
+  const bypassCache = Boolean(options?.bypassCache);
+
+  if (!bypassCache) {
+    const cached = await getCachedDriveVideoBlob(cleanId, fallbackMimeType);
+    if (cached) {
+      return cached;
+    }
+  } else {
+    await deleteCachedDriveVideo(cleanId);
+  }
+
+  if (!accessToken) {
+    throw mapDriveError(401, 'Conecte sua conta Google para carregar o vídeo do Google Drive.');
+  }
+
+  const existingDownload = !bypassCache ? inFlightDriveBlobDownloads.get(cleanId) : undefined;
+  if (existingDownload) {
+    const sharedBlob = await existingDownload;
+    return normalizeBlobWithFallbackMime(sharedBlob, fallbackMimeType);
+  }
+
+  const downloadPromise = (async () => {
+    const res = await fetch(`${DRIVE_FILES_API}/${encodeURIComponent(cleanId)}?alt=media`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      throw mapDriveError(res.status, 'Não foi possível carregar o vídeo do seu Google Drive.');
+    }
+    const rawBlob = await res.blob();
+    const effectiveBlob = normalizeBlobWithFallbackMime(rawBlob, fallbackMimeType);
+    await saveDriveVideoBlobToCache(cleanId, effectiveBlob, fallbackMimeType);
+    return effectiveBlob;
+  })();
+
+  inFlightDriveBlobDownloads.set(cleanId, downloadPromise);
+  try {
+    return await downloadPromise;
+  } finally {
+    if (inFlightDriveBlobDownloads.get(cleanId) === downloadPromise) {
+      inFlightDriveBlobDownloads.delete(cleanId);
+    }
+  }
+}
+
 export async function fetchDriveFileBlobUrl(
   fileId: string,
   accessToken: string,
-  fallbackMimeType?: string
+  fallbackMimeType?: string,
+  options?: { bypassCache?: boolean }
 ): Promise<string> {
-  const res = await fetch(`${DRIVE_FILES_API}/${encodeURIComponent(fileId)}?alt=media`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!res.ok) {
-    throw mapDriveError(res.status, 'Não foi possível carregar o vídeo do seu Google Drive.');
-  }
-  const rawBlob = await res.blob();
-  const rawType = (rawBlob.type || '').trim().toLowerCase();
-  const effectiveBlob =
-    fallbackMimeType && (!rawType || rawType === 'application/octet-stream')
-      ? new Blob([rawBlob], { type: fallbackMimeType })
-      : rawBlob;
-  return URL.createObjectURL(effectiveBlob);
+  const blob = await fetchDriveFileBlob(fileId, accessToken, fallbackMimeType, options);
+  return URL.createObjectURL(blob);
 }
 
 export async function deleteDriveFile(fileId: string, accessToken: string): Promise<void> {

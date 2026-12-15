@@ -15,7 +15,7 @@ import {
 
 export type LibraryVideoKind = 'uploaded' | 'interpolated';
 export type LibraryFilterMode = 'all' | 'interpolated' | 'uploaded' | 'duplicates';
-export type LibrarySortMode = 'newest' | 'fps_desc' | 'name_asc';
+export type LibrarySortMode = 'newest' | 'fps_desc' | 'name_asc' | 'custom';
 
 export interface LibraryVideoItem {
   id: string;
@@ -473,6 +473,7 @@ export function filterAndSortLibraryItems(
     filter: LibraryFilterMode;
     query: string;
     sort: LibrarySortMode;
+    customOrderIds?: string[];
   }
 ): LibraryVideoItem[] {
   const q = opts.query.trim().toLowerCase();
@@ -490,7 +491,21 @@ export function filterAndSortLibraryItems(
   });
 
   const sorted = [...filtered];
-  if (opts.sort === 'fps_desc') {
+  if (opts.sort === 'custom' && opts.customOrderIds && opts.customOrderIds.length > 0) {
+    const orderRank = new Map<string, number>();
+    opts.customOrderIds.forEach((id, idx) => {
+      if (!orderRank.has(id)) orderRank.set(id, idx);
+    });
+    sorted.sort((a, b) => {
+      const ra = orderRank.get(a.id);
+      const rb = orderRank.get(b.id);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra === undefined && rb !== undefined) return -1;
+      if (ra !== undefined && rb === undefined) return 1;
+      if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
+      return a.title.localeCompare(b.title, 'pt-BR');
+    });
+  } else if (opts.sort === 'fps_desc') {
     sorted.sort((a, b) => {
       const af = a.fps ?? -1;
       const bf = b.fps ?? -1;
