@@ -1,5 +1,68 @@
 import type { VideoJob } from '../types/interpolation';
+import { isJobEffectivelyCompleted } from './firestoreDocHelpers';
 import { formatTrimTimestamp, normalizeTrimRange } from './interpolation';
+
+export type JobObservedNotifyState = 'in_progress' | 'completed' | 'other';
+
+export function classifyJobNotifyState(
+  job: Pick<
+    VideoJob,
+    'status' | 'stage' | 'hasUploadedResult' | 'resultDriveFileId' | 'resultUrl' | 'queuedForWorker'
+  >
+): JobObservedNotifyState {
+  if (isJobEffectivelyCompleted(job)) {
+    return 'completed';
+  }
+  if (job.status === 'running' || Boolean(job.queuedForWorker)) {
+    return 'in_progress';
+  }
+  return 'other';
+}
+
+/**
+ * Pure opt-in completion detector: only returns jobs that genuinely transitioned
+ * from an active/in-progress state during the current live session into `completed`.
+ *
+ * Jobs that arrive already completed on login, Firestore/server hydration, SSE
+ * snapshots, Library imports, or background Drive reconciliation NEVER trigger
+ * notification sounds or popups.
+ */
+export function evaluateCompletionNotifications<
+  T extends Pick<
+    VideoJob,
+    'id' | 'status' | 'stage' | 'hasUploadedResult' | 'resultDriveFileId' | 'resultUrl' | 'queuedForWorker'
+  >,
+>(params: {
+  jobs: readonly T[];
+  observedStates: Map<string, JobObservedNotifyState>;
+  suppressedIds: Set<string>;
+  sessionStartedIds: ReadonlySet<string>;
+}): T[] {
+  const { jobs, observedStates, suppressedIds, sessionStartedIds } = params;
+  const toNotify: T[] = [];
+
+  for (const job of jobs) {
+    const nextState = classifyJobNotifyState(job);
+    const prevState = observedStates.get(job.id);
+    observedStates.set(job.id, nextState);
+
+    if (nextState === 'completed') {
+      const wasSuppressed = suppressedIds.delete(job.id);
+      if (wasSuppressed) {
+        continue;
+      }
+      if (prevState === 'in_progress') {
+        toNotify.push(job);
+      } else if (prevState === 'other' && sessionStartedIds.has(job.id)) {
+        toNotify.push(job);
+      }
+    } else if (nextState === 'other') {
+      suppressedIds.delete(job.id);
+    }
+  }
+
+  return toNotify;
+}
 
 export interface NotificationPreferences {
   enabled: boolean;
@@ -66,13 +129,21 @@ export async function requestBrowserNotificationPermission(): Promise<Notificati
   }
 }
 
-export function playCompletionChime(): boolean {
+const CHIME_COOLDOWN_MS = 1200;
+let lastChimePlayedAtMs = 0;
+
+export function playCompletionChime(options?: { force?: boolean }): boolean {
   if (typeof window === 'undefined') return false;
+  const nowMs = Date.now();
+  if (!options?.force && nowMs - lastChimePlayedAtMs < CHIME_COOLDOWN_MS) {
+    return false;
+  }
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return false;
   try {
+    lastChimePlayedAtMs = nowMs;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
     const notes = [

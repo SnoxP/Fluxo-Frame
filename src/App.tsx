@@ -110,7 +110,9 @@ import {
   NotificationToastStack,
 } from './components/NotificationCenter';
 import {
+  type JobObservedNotifyState,
   type NotificationPreferences,
+  evaluateCompletionNotifications,
   formatCompletionSummary,
   loadNotificationPreferences,
   playCompletionChime,
@@ -218,10 +220,8 @@ export default function App() {
   const autoDriveCheckRef = useRef<Map<string, number>>(new Map());
   const autoDriveInFlightIdsRef = useRef<Set<string>>(new Set());
   const firestoreSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const knownCompletedJobIdsRef = useRef<Set<string>>(new Set());
+  const observedJobStatesRef = useRef<Map<string, JobObservedNotifyState>>(new Map());
   const suppressCompletionNotifyIdsRef = useRef<Set<string>>(new Set());
-  const firestoreBaselineDoneRef = useRef(false);
-  const serverBaselineDoneRef = useRef(false);
   const baseDocumentTitleRef = useRef<string>(
     typeof document !== 'undefined' ? document.title || 'FluxoFrame' : 'FluxoFrame'
   );
@@ -289,7 +289,7 @@ export default function App() {
       if (!opts?.isTest && !prefs.enabled) return;
 
       if (prefs.soundEnabled) {
-        playCompletionChime();
+        playCompletionChime({ force: Boolean(opts?.isTest) });
       }
 
       const toastId = `toast_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -692,10 +692,8 @@ export default function App() {
         excludedReconcileDriveIdsRef.current.clear();
         autoDriveCheckRef.current.clear();
         autoDriveInFlightIdsRef.current.clear();
-        knownCompletedJobIdsRef.current.clear();
+        observedJobStatesRef.current.clear();
         suppressCompletionNotifyIdsRef.current.clear();
-        firestoreBaselineDoneRef.current = false;
-        serverBaselineDoneRef.current = false;
         for (const timer of firestoreSyncTimersRef.current.values()) {
           clearTimeout(timer);
         }
@@ -750,14 +748,6 @@ export default function App() {
           }
         }
         const now = Date.now();
-        if (!firestoreBaselineDoneRef.current) {
-          for (const cj of visibleCloudJobs) {
-            if (isJobEffectivelyCompleted(cj) && !sessionColabStartedIdsRef.current.has(cj.id)) {
-              knownCompletedJobIdsRef.current.add(cj.id);
-            }
-          }
-          firestoreBaselineDoneRef.current = true;
-        }
         setJobs((prev) => {
           const merged = visibleCloudJobs.map((cloudJob) => {
             const local = prev.find((p) => p.id === cloudJob.id);
@@ -881,14 +871,6 @@ export default function App() {
       if (jobsRes) {
         if (!jobsRes.ok) throw new Error('Falha ao carregar histórico de vídeos.');
         const list = (await jobsRes.json()) as VideoJob[];
-        if (!serverBaselineDoneRef.current) {
-          for (const sj of list) {
-            if (sj.status === 'completed' && !sessionColabStartedIdsRef.current.has(sj.id)) {
-              knownCompletedJobIdsRef.current.add(sj.id);
-            }
-          }
-          serverBaselineDoneRef.current = true;
-        }
         mergeServerJobsIfLoggedIn(list);
       } else {
         setJobs([]);
@@ -930,22 +912,17 @@ export default function App() {
     [jobs]
   );
 
-  // Notify cleanly when any interpolation finishes (SSE, poll, simulation, or Drive recovery)
+  // Notify ONLY when an actively observed in-progress interpolation genuinely finishes in this session
   useEffect(() => {
     if (!googleUser) return;
-    for (const job of jobs) {
-      if (isJobEffectivelyCompleted(job)) {
-        if (knownCompletedJobIdsRef.current.has(job.id)) continue;
-        knownCompletedJobIdsRef.current.add(job.id);
-        if (suppressCompletionNotifyIdsRef.current.has(job.id)) {
-          suppressCompletionNotifyIdsRef.current.delete(job.id);
-          continue;
-        }
-        notifyJobCompleted(job);
-      } else {
-        knownCompletedJobIdsRef.current.delete(job.id);
-        suppressCompletionNotifyIdsRef.current.delete(job.id);
-      }
+    const newlyCompleted = evaluateCompletionNotifications({
+      jobs,
+      observedStates: observedJobStatesRef.current,
+      suppressedIds: suppressCompletionNotifyIdsRef.current,
+      sessionStartedIds: sessionColabStartedIdsRef.current,
+    });
+    for (const job of newlyCompleted) {
+      notifyJobCompleted(job);
     }
   }, [jobs, googleUser, notifyJobCompleted]);
 
@@ -2162,10 +2139,8 @@ export default function App() {
       excludedReconcileDriveIdsRef.current.clear();
       autoDriveCheckRef.current.clear();
       autoDriveInFlightIdsRef.current.clear();
-      knownCompletedJobIdsRef.current.clear();
+      observedJobStatesRef.current.clear();
       suppressCompletionNotifyIdsRef.current.clear();
-      firestoreBaselineDoneRef.current = false;
-      serverBaselineDoneRef.current = false;
       for (const timer of firestoreSyncTimersRef.current.values()) {
         clearTimeout(timer);
       }
@@ -2292,7 +2267,6 @@ export default function App() {
         excluded.add(jobSnapshot.resultDriveFileId);
         excludedReconcileDriveIdsRef.current.set(jobId, excluded);
       }
-      knownCompletedJobIdsRef.current.delete(jobId);
 
       if (googleAccessToken && jobSnapshot && !isReinterpolate) {
         try {
@@ -2370,6 +2344,8 @@ export default function App() {
       // Mark locally started BEFORE issuing the request so incoming SSE updates cannot race into auto-reconcile.
       sessionColabStartedIdsRef.current.add(jobId);
       sessionColabStartedAtRef.current.set(jobId, Date.now());
+      suppressCompletionNotifyIdsRef.current.delete(jobId);
+      observedJobStatesRef.current.set(jobId, 'in_progress');
       addedSessionLock = true;
       if (jobSnapshot) {
         autoDriveCheckRef.current.delete(buildAutoDriveReconcileKey(jobSnapshot));
@@ -2625,14 +2601,7 @@ export default function App() {
         }
 
         if (matchedInterpolated) {
-          const isBackgroundRecover =
-            Boolean(opts?.silentIfNone) &&
-            !sessionColabStartedIdsRef.current.has(targetJob.id) &&
-            targetJob.id !== activeJobIdRef.current;
-          if (
-            isBackgroundRecover ||
-            (targetJob.status !== 'running' && !sessionColabStartedIdsRef.current.has(targetJob.id))
-          ) {
+          if (!sessionColabStartedIdsRef.current.has(targetJob.id)) {
             suppressCompletionNotifyIdsRef.current.add(targetJob.id);
           }
           await applyExistingInterpolatedDriveResult({
@@ -2767,7 +2736,7 @@ export default function App() {
 
         autoDriveInFlightIdsRef.current.add(job.id);
         try {
-          if (!sessionColabStartedIdsRef.current.has(job.id) && job.id !== activeJobIdRef.current) {
+          if (!sessionColabStartedIdsRef.current.has(job.id)) {
             suppressCompletionNotifyIdsRef.current.add(job.id);
           }
           await applyExistingInterpolatedDriveResult({
