@@ -1,127 +1,67 @@
-import assert from 'node:assert/strict';
 import test from 'node:test';
+import assert from 'node:assert/strict';
 import {
-  MAX_SINGLE_CACHED_VIDEO_BYTES,
-  clearMemoryVideoCacheForTests,
-  deleteCachedDriveVideo,
-  getCachedDriveVideoBlob,
-  getCachedDriveVideoBlobSync,
-  hasCachedDriveVideo,
-  isCacheableVideoBlob,
+  LEGACY_DRIVE_VIDEO_CACHE_DB_NAME,
+  __resetLegacyDriveVideoCachePurgeForTests,
   normalizeBlobWithFallbackMime,
-  saveDriveVideoBlobToCache,
-  selectLruEvictionIds,
+  purgeLegacyDriveVideoCache,
 } from './driveVideoCache';
-import { fetchDriveFileBlob } from './googleDrive';
 
-test('isCacheableVideoBlob filters empty, oversized, and non-media error blobs', () => {
-  assert.equal(isCacheableVideoBlob(null), false);
-  assert.equal(isCacheableVideoBlob(new Blob([], { type: 'video/mp4' })), false);
-  assert.equal(isCacheableVideoBlob(new Blob(['<html>err</html>'], { type: 'text/html' })), false);
-  assert.equal(
-    isCacheableVideoBlob(new Blob(['{"error":"x"}'], { type: 'application/json' })),
-    false
-  );
-  assert.equal(
-    isCacheableVideoBlob(new Blob(['fakevideo'], { type: 'video/mp4' }), 4),
-    false
-  );
-  assert.equal(
-    isCacheableVideoBlob(new Blob(['fakevideo'], { type: 'video/mp4' }), MAX_SINGLE_CACHED_VIDEO_BYTES),
-    true
-  );
-  assert.equal(
-    isCacheableVideoBlob(new Blob(['GIF89a'], { type: 'image/gif' })),
-    true
-  );
-  assert.equal(
-    isCacheableVideoBlob(new Blob(['bytes'], { type: 'application/octet-stream' })),
-    true
-  );
+test('normalizeBlobWithFallbackMime replaces generic octet-stream with fallback video MIME', () => {
+  const generic = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'application/octet-stream' });
+  const normalized = normalizeBlobWithFallbackMime(generic, 'video/mp4');
+  assert.equal(normalized.type, 'video/mp4');
+  assert.equal(normalized.size, 4);
+
+  const emptyType = new Blob([new Uint8Array([9, 8])]);
+  const normalizedEmpty = normalizeBlobWithFallbackMime(emptyType, 'video/quicktime');
+  assert.equal(normalizedEmpty.type, 'video/quicktime');
+
+  const alreadyValid = new Blob([new Uint8Array([5, 6])], { type: 'video/webm' });
+  const kept = normalizeBlobWithFallbackMime(alreadyValid, 'video/mp4');
+  assert.equal(kept, alreadyValid);
+  assert.equal(kept.type, 'video/webm');
 });
 
-test('normalizeBlobWithFallbackMime preserves real MIME and upgrades generic octet-stream', () => {
-  const realMp4 = new Blob(['mp4data'], { type: 'video/mp4' });
-  assert.equal(normalizeBlobWithFallbackMime(realMp4, 'video/quicktime').type, 'video/mp4');
-
-  const generic = new Blob(['raw'], { type: 'application/octet-stream' });
-  assert.equal(normalizeBlobWithFallbackMime(generic, 'video/mp4').type, 'video/mp4');
-
-  const untyped = new Blob(['raw']);
-  assert.equal(normalizeBlobWithFallbackMime(untyped, 'image/gif').type, 'image/gif');
-});
-
-test('selectLruEvictionIds removes oldest entries until budget is respected', () => {
-  const entries = [
-    { id: 'drive:a', sizeBytes: 400, lastAccessedAt: 100 },
-    { id: 'drive:b', sizeBytes: 500, lastAccessedAt: 300 },
-    { id: 'drive:c', sizeBytes: 300, lastAccessedAt: 200 },
-  ];
-
-  // Total existing = 1200; incoming = 400 -> 1600 > 1000 -> must evict >= 600 -> drive:a (100, 400B) then drive:c (200, 300B)
-  assert.deepEqual(selectLruEvictionIds(entries, 400, 1000), ['drive:a', 'drive:c']);
-
-  // Updating an existing entry excludes itself from remaining calculation
-  assert.deepEqual(selectLruEvictionIds(entries, 300, 1000, 'drive:b'), []);
-});
-
-test('saveDriveVideoBlobToCache + getCachedDriveVideoBlobSync + deleteCachedDriveVideo work cleanly', async () => {
-  clearMemoryVideoCacheForTests();
-  const sample = new Blob(['video-bytes-123'], { type: '' });
-  await saveDriveVideoBlobToCache('drv_file_1', sample, 'video/mp4');
-
-  assert.equal(await hasCachedDriveVideo('drv_file_1'), true);
-  const syncHit = getCachedDriveVideoBlobSync('drv_file_1', 'video/mp4');
-  assert.ok(syncHit);
-  assert.equal(syncHit.type, 'video/mp4');
-  assert.equal(await syncHit.text(), 'video-bytes-123');
-
-  const asyncHit = await getCachedDriveVideoBlob('drv_file_1', 'video/mp4');
-  assert.ok(asyncHit);
-  assert.equal(await asyncHit.text(), 'video-bytes-123');
-
-  await deleteCachedDriveVideo('drv_file_1');
-  assert.equal(getCachedDriveVideoBlobSync('drv_file_1'), null);
-  assert.equal(await hasCachedDriveVideo('drv_file_1'), false);
-});
-
-test('fetchDriveFileBlob caches Drive downloads, deduplicates concurrent fetches, works offline on hit, and supports bypassCache', async () => {
-  clearMemoryVideoCacheForTests();
-  const originalFetch = globalThis.fetch;
-  let fetchCalls = 0;
-
-  globalThis.fetch = (async () => {
-    fetchCalls += 1;
-    const body = `drive-payload-v${fetchCalls}`;
-    return new Response(new Blob([body], { type: 'application/octet-stream' }), {
-      status: 200,
-    });
-  }) as typeof fetch;
+test('purgeLegacyDriveVideoCache safely deletes legacy IndexedDB database when available', async () => {
+  __resetLegacyDriveVideoCachePurgeForTests();
+  const originalIndexedDb = (globalThis as { indexedDB?: unknown }).indexedDB;
 
   try {
-    // Concurrent first fetches share a single Google Drive request
-    const [b1, b2] = await Promise.all([
-      fetchDriveFileBlob('drv_shared_99', 'tok_abc', 'video/mp4'),
-      fetchDriveFileBlob('drv_shared_99', 'tok_abc', 'video/mp4'),
-    ]);
-    assert.equal(fetchCalls, 1);
-    assert.equal(b1.type, 'video/mp4');
-    assert.equal(await b1.text(), 'drive-payload-v1');
-    assert.equal(await b2.text(), 'drive-payload-v1');
+    let deletedDbName: string | null = null;
+    (globalThis as { indexedDB?: unknown }).indexedDB = {
+      deleteDatabase(name: string) {
+        deletedDbName = name;
+        const req: { onsuccess?: () => void; onerror?: () => void; onblocked?: () => void } = {};
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    };
 
-    // Subsequent fetch hits local cache without calling fetch, even with empty accessToken (offline)
-    const cachedHit = await fetchDriveFileBlob('drv_shared_99', '', 'video/mp4');
-    assert.equal(fetchCalls, 1);
-    assert.equal(await cachedHit.text(), 'drive-payload-v1');
+    const purged = await purgeLegacyDriveVideoCache();
+    assert.equal(purged, true);
+    assert.equal(deletedDbName, LEGACY_DRIVE_VIDEO_CACHE_DB_NAME);
 
-    // bypassCache clears cache and downloads fresh copy
-    const refreshed = await fetchDriveFileBlob('drv_shared_99', 'tok_abc', 'video/mp4', {
-      bypassCache: true,
-    });
-    assert.equal(fetchCalls, 2);
-    assert.equal(await refreshed.text(), 'drive-payload-v2');
+    // Calling again reuses the settled once-per-page-load promise
+    deletedDbName = null;
+    const purgedAgain = await purgeLegacyDriveVideoCache();
+    assert.equal(purgedAgain, true);
+    assert.equal(deletedDbName, null);
   } finally {
-    globalThis.fetch = originalFetch;
-    clearMemoryVideoCacheForTests();
+    (globalThis as { indexedDB?: unknown }).indexedDB = originalIndexedDb;
+    __resetLegacyDriveVideoCachePurgeForTests();
+  }
+});
+
+test('purgeLegacyDriveVideoCache gracefully returns false when indexedDB is unavailable', async () => {
+  __resetLegacyDriveVideoCachePurgeForTests();
+  const originalIndexedDb = (globalThis as { indexedDB?: unknown }).indexedDB;
+  try {
+    (globalThis as { indexedDB?: unknown }).indexedDB = undefined;
+    const purged = await purgeLegacyDriveVideoCache();
+    assert.equal(purged, false);
+  } finally {
+    (globalThis as { indexedDB?: unknown }).indexedDB = originalIndexedDb;
+    __resetLegacyDriveVideoCachePurgeForTests();
   }
 });

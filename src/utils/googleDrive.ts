@@ -1,10 +1,5 @@
 import type { OutputCodec } from '../types/interpolation';
-import {
-  deleteCachedDriveVideo,
-  getCachedDriveVideoBlob,
-  normalizeBlobWithFallbackMime,
-  saveDriveVideoBlobToCache,
-} from './driveVideoCache';
+import { normalizeBlobWithFallbackMime } from './driveVideoCache';
 import {
   buildOutputFileNameWithFps,
   formatTrimTag,
@@ -805,15 +800,6 @@ export async function fetchDriveFileBlob(
   const cleanId = fileId.trim();
   const bypassCache = Boolean(options?.bypassCache);
 
-  if (!bypassCache) {
-    const cached = await getCachedDriveVideoBlob(cleanId, fallbackMimeType);
-    if (cached) {
-      return cached;
-    }
-  } else {
-    await deleteCachedDriveVideo(cleanId);
-  }
-
   if (!accessToken) {
     throw mapDriveError(401, 'Conecte sua conta Google para carregar o vídeo do Google Drive.');
   }
@@ -832,9 +818,7 @@ export async function fetchDriveFileBlob(
       throw mapDriveError(res.status, 'Não foi possível carregar o vídeo do seu Google Drive.');
     }
     const rawBlob = await res.blob();
-    const effectiveBlob = normalizeBlobWithFallbackMime(rawBlob, fallbackMimeType);
-    await saveDriveVideoBlobToCache(cleanId, effectiveBlob, fallbackMimeType);
-    return effectiveBlob;
+    return normalizeBlobWithFallbackMime(rawBlob, fallbackMimeType);
   })();
 
   inFlightDriveBlobDownloads.set(cleanId, downloadPromise);

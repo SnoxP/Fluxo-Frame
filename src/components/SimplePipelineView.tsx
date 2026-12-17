@@ -33,8 +33,7 @@ import { GoogleSignInButton } from './GoogleSignInButton';
 import { InterpolationRateControl, type InterpolationRateCommit } from './InterpolationRateControl';
 import { VideoMonitor } from './VideoMonitor';
 import { VideoTrimEditor } from './VideoTrimEditor';
-import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
-import { getCachedDriveVideoBlob } from '../utils/driveVideoCache';
+import { resolveDriveStreamUrl } from '../utils/driveStream';
 import { isJobEffectivelyCompleted } from '../utils/firestoreDocHelpers';
 import {
   getBrowserNotificationPermission,
@@ -209,7 +208,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [localPreviewUrl, setLocalPreviewUrl] = useState<string | null>(null);
-  const [drivePreviewBlobUrl, setDrivePreviewBlobUrl] = useState<string | null>(null);
+  const [drivePreviewStreamUrl, setDrivePreviewStreamUrl] = useState<string | null>(null);
   const [drivePreviewLoading, setDrivePreviewLoading] = useState(false);
   const [browserNotifPerm, setBrowserNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
     getBrowserNotificationPermission()
@@ -224,27 +223,8 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   }, [job.id, job.title]);
 
   useEffect(() => {
-    setDrivePreviewBlobUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
+    setDrivePreviewStreamUrl(null);
     setDrivePreviewLoading(false);
-
-    if (!job.sourceDriveFileId || job.sourceUrl) return;
-    let active = true;
-    const targetFileId = job.sourceDriveFileId;
-    const fallbackMime = inferVideoMimeType(job.fileName);
-    void getCachedDriveVideoBlob(targetFileId, fallbackMime).then((cachedBlob) => {
-      if (!active || !cachedBlob) return;
-      const url = URL.createObjectURL(cachedBlob);
-      setDrivePreviewBlobUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return url;
-      });
-    });
-    return () => {
-      active = false;
-    };
   }, [job.id, job.sourceDriveFileId, job.sourceUrl, job.fileName]);
 
   useEffect(() => {
@@ -252,12 +232,6 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
       if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
     };
   }, [localPreviewUrl]);
-
-  useEffect(() => {
-    return () => {
-      if (drivePreviewBlobUrl) URL.revokeObjectURL(drivePreviewBlobUrl);
-    };
-  }, [drivePreviewBlobUrl]);
 
   useEffect(() => {
     const isSameJob = prevJobIdRef.current === job.id;
@@ -295,21 +269,16 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
   const serverSourcePreviewUrl = job.sourceUrl
     ? `${job.sourceUrl}?token=${encodeURIComponent(job.token)}&v=${encodeURIComponent(`${job.fileName}:${job.fileSizeBytes || 0}`)}`
     : null;
-  const effectiveTrimPreviewUrl = localPreviewUrl || serverSourcePreviewUrl || drivePreviewBlobUrl;
+  const effectiveTrimPreviewUrl = localPreviewUrl || serverSourcePreviewUrl || drivePreviewStreamUrl;
 
   const handleLoadDrivePreview = async () => {
     if (!googleAccessToken || !job.sourceDriveFileId || drivePreviewLoading) return;
     setDrivePreviewLoading(true);
     try {
-      const url = await fetchDriveFileBlobUrl(
-        job.sourceDriveFileId,
-        googleAccessToken,
-        inferVideoMimeType(job.fileName)
-      );
-      setDrivePreviewBlobUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return url;
+      const url = await resolveDriveStreamUrl(job.sourceDriveFileId, googleAccessToken, {
+        mimeType: inferVideoMimeType(job.fileName),
       });
+      setDrivePreviewStreamUrl(url);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao carregar prévia do Drive.';
       onReportError?.(msg, job.id);

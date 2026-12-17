@@ -36,11 +36,12 @@ import {
   formatBytes,
   formatPlaybackSpeedLabel,
 } from '../utils/interpolation';
-import { type DriveLibraryFileEntry, fetchDriveFileBlobUrl } from '../utils/googleDrive';
+import { type DriveLibraryFileEntry } from '../utils/googleDrive';
 import {
-  getCachedDriveVideoBlob,
-  getCachedDriveVideoBlobSync,
-} from '../utils/driveVideoCache';
+  invalidateDriveStreamTicket,
+  probeDriveStreamError,
+  resolveDriveStreamUrl,
+} from '../utils/driveStream';
 import {
   type LibraryFilterMode,
   type LibrarySortMode,
@@ -476,7 +477,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     };
   }, [mediaSignature, googleAccessToken, fallbackTick]);
 
-  // Load media URL for Preview Modal
+  // Load media URL for Preview Modal (on-demand HTTP Range streaming for Drive files)
+  const previewAutoRetriedUrlRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (!previewItem) {
       setPreviewMediaUrl(null);
@@ -486,11 +489,11 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
       setPreviewStalled(false);
       setPreviewSmoothFailed(false);
       setPreviewNativePlaying(false);
+      previewAutoRetriedUrlRef.current = null;
       return;
     }
 
     let cancelled = false;
-    let blobUrlToRevoke: string | null = null;
     setPreviewLoop(Boolean(previewItem.seamlessLoop));
     setPreviewSpeed(1);
     setPreviewMeasuredDurationSec(previewItem.durationSec ?? 0);
@@ -498,58 +501,33 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     setPreviewSmoothFailed(false);
     setPreviewNativePlaying(false);
     setPreviewError(null);
+    previewAutoRetriedUrlRef.current = null;
 
     if (previewItem.driveFileId) {
       const targetDriveId = previewItem.driveFileId;
-      const syncBlob = getCachedDriveVideoBlobSync(targetDriveId, previewItem.mimeType);
-      if (syncBlob) {
-        const syncUrl = URL.createObjectURL(syncBlob);
-        blobUrlToRevoke = syncUrl;
-        setPreviewMediaUrl(syncUrl);
+      if (!googleAccessToken) {
+        setPreviewMediaUrl(null);
         setPreviewLoading(false);
+        setPreviewError(
+          'Conecte sua conta Google para reproduzir este vídeo direto do Google Drive.'
+        );
       } else {
         setPreviewMediaUrl(null);
-        setPreviewLoading(Boolean(googleAccessToken));
-        void getCachedDriveVideoBlob(targetDriveId, previewItem.mimeType)
-          .then(async (cachedBlob) => {
-            if (cancelled) return;
-            if (cachedBlob) {
-              const url = URL.createObjectURL(cachedBlob);
-              if (cancelled) {
-                URL.revokeObjectURL(url);
-                return;
-              }
-              blobUrlToRevoke = url;
-              setPreviewMediaUrl(url);
-              setPreviewLoading(false);
-              return;
+        setPreviewLoading(true);
+        void resolveDriveStreamUrl(targetDriveId, googleAccessToken, {
+          mimeType: previewItem.mimeType,
+        })
+          .then((streamUrl) => {
+            if (!cancelled) {
+              setPreviewMediaUrl(streamUrl);
             }
-            if (!googleAccessToken) {
-              setPreviewLoading(false);
-              setPreviewError(
-                'Conecte sua conta Google para reproduzir este vídeo direto do Google Drive.'
-              );
-              return;
-            }
-            setPreviewLoading(true);
-            const url = await fetchDriveFileBlobUrl(
-              targetDriveId,
-              googleAccessToken,
-              previewItem.mimeType
-            );
-            if (cancelled) {
-              URL.revokeObjectURL(url);
-              return;
-            }
-            blobUrlToRevoke = url;
-            setPreviewMediaUrl(url);
           })
           .catch((err) => {
             if (!cancelled) {
               setPreviewError(
                 err instanceof Error
                   ? err.message
-                  : 'Não foi possível carregar o vídeo do Google Drive.'
+                  : 'Não foi possível preparar o streaming do Google Drive.'
               );
             }
           })
@@ -570,11 +548,37 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
     return () => {
       cancelled = true;
-      if (blobUrlToRevoke) {
-        URL.revokeObjectURL(blobUrlToRevoke);
-      }
     };
   }, [previewItem, googleAccessToken]);
+
+  const handlePreviewStreamError = useCallback(() => {
+    if (!previewItem?.driveFileId || !previewMediaUrl || !previewMediaUrl.includes('/api/drive/stream/')) {
+      return;
+    }
+    if (previewAutoRetriedUrlRef.current !== previewMediaUrl && googleAccessToken) {
+      previewAutoRetriedUrlRef.current = previewMediaUrl;
+      invalidateDriveStreamTicket();
+      void resolveDriveStreamUrl(previewItem.driveFileId, googleAccessToken, {
+        mimeType: previewItem.mimeType,
+        forceRefresh: true,
+        reloadTick: Date.now(),
+      })
+        .then((freshUrl) => {
+          setPreviewMediaUrl(freshUrl);
+        })
+        .catch((err) => {
+          setPreviewError(
+            err instanceof Error
+              ? err.message
+              : 'Não foi possível transmitir o vídeo do Google Drive.'
+          );
+        });
+      return;
+    }
+    void probeDriveStreamError(previewMediaUrl).then((probe) => {
+      setPreviewError(probe.message);
+    });
+  }, [previewItem, previewMediaUrl, googleAccessToken]);
 
   const effectivePreviewDuration =
     (previewItem?.durationSec && previewItem.durationSec > 0 ? previewItem.durationSec : 0) ||
@@ -715,19 +719,17 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     setActionError(null);
     setDownloadingItemId(item.id);
     try {
+      const downloadName = item.fileName || `${item.title}.mp4`;
       let href = '';
-      let shouldRevoke = false;
       if (item.driveFileId) {
-        const cachedBlob = await getCachedDriveVideoBlob(item.driveFileId, item.mimeType);
-        if (cachedBlob) {
-          href = URL.createObjectURL(cachedBlob);
-        } else {
-          if (!googleAccessToken) {
-            throw new Error('Conecte sua conta Google para baixar arquivos do Google Drive.');
-          }
-          href = await fetchDriveFileBlobUrl(item.driveFileId, googleAccessToken, item.mimeType);
+        if (!googleAccessToken) {
+          throw new Error('Conecte sua conta Google para baixar arquivos do Google Drive.');
         }
-        shouldRevoke = true;
+        href = await resolveDriveStreamUrl(item.driveFileId, googleAccessToken, {
+          mimeType: item.mimeType,
+          download: true,
+          fileName: downloadName,
+        });
       } else if (item.serverUrl) {
         const sep = item.serverUrl.includes('?') ? '&' : '?';
         href = item.jobToken
@@ -739,13 +741,10 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
       const anchor = document.createElement('a');
       anchor.href = href;
-      anchor.download = item.fileName || `${item.title}.mp4`;
+      anchor.download = downloadName;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      if (shouldRevoke) {
-        setTimeout(() => URL.revokeObjectURL(href), 20_000);
-      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Falha ao baixar o vídeo.');
     } finally {
@@ -1372,6 +1371,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   <img
                     src={previewMediaUrl}
                     alt={previewItem.title}
+                    onError={handlePreviewStreamError}
                     className="aspect-video w-full bg-black object-contain"
                   />
                 ) : usePreviewSmooth ? (
@@ -1395,6 +1395,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                     autoPlay
                     loop={previewLoop}
                     playsInline
+                    preload="metadata"
+                    onError={handlePreviewStreamError}
                     onLoadedMetadata={(e) => {
                       const d = e.currentTarget.duration;
                       if (Number.isFinite(d) && d > 0) {

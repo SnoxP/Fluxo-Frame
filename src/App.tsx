@@ -68,10 +68,8 @@ import {
   parseInterpolatedOutputFileName,
   uploadVideoToDrive,
 } from './utils/googleDrive';
-import {
-  deleteCachedDriveVideo,
-  saveDriveVideoBlobToCache,
-} from './utils/driveVideoCache';
+import { purgeLegacyDriveVideoCache } from './utils/driveVideoCache';
+import { setDriveStreamAuthContext } from './utils/driveStream';
 import {
   AI_STUDIO_RUNNING_RECONCILE_MS,
   buildAutoDriveReconcileKey,
@@ -366,12 +364,24 @@ export default function App() {
     [activeBearerToken, googleAccessToken]
   );
 
+  useEffect(() => {
+    void purgeLegacyDriveVideoCache();
+  }, []);
+
+  useEffect(() => {
+    setDriveStreamAuthContext({
+      appSessionToken: activeBearerToken,
+      googleAccessToken,
+    });
+  }, [activeBearerToken, googleAccessToken]);
+
   const expireGoogleOAuthTokenOnly = useCallback(() => {
     setInMemoryGoogleAccessToken(null);
     setGoogleAccessToken(null);
     setGoogleLoginExpiresAt(null);
     setColabInspect(null);
     setColabGpuDetails(null);
+    setDriveStreamAuthContext({ googleAccessToken: null });
     void clearGoogleOAuthTokenOnly();
   }, []);
   expireGoogleOAuthTokenOnlyRef.current = expireGoogleOAuthTokenOnly;
@@ -449,6 +459,8 @@ export default function App() {
           expiresAt?: number | null;
           oauthExpiresAt?: number | null;
           googleAccessToken?: string | null;
+          driveStreamTicket?: string | null;
+          driveStreamTicketExpiresAt?: number | null;
         };
         if (data.token) {
           setGuestSession({ token: data.token, workerToken: data.workerToken ?? '' });
@@ -457,6 +469,14 @@ export default function App() {
           typeof data.oauthExpiresAt === 'number' ? data.oauthExpiresAt : null;
         if (effectiveOauthExpiresAt !== null) {
           setGoogleLoginExpiresAt(effectiveOauthExpiresAt);
+        }
+        if (data.driveStreamTicket && typeof data.driveStreamTicketExpiresAt === 'number') {
+          setDriveStreamAuthContext({
+            appSessionToken: data.token ?? activeBearerTokenRef.current,
+            googleAccessToken: accessToken ?? data.googleAccessToken ?? null,
+            initialTicket: data.driveStreamTicket,
+            initialTicketExpiresAt: data.driveStreamTicketExpiresAt,
+          });
         }
         if (!accessToken) {
           if (data.googleAccessToken) {
@@ -1548,16 +1568,6 @@ export default function App() {
             title: options?.title,
             fallbackCodec: effectiveCodec,
           });
-          if (
-            matchedSourceId &&
-            (!assets.sourceMatch?.sizeBytes || assets.sourceMatch.sizeBytes === file.size)
-          ) {
-            void saveDriveVideoBlobToCache(
-              matchedSourceId,
-              file,
-              inferVideoMimeType(assets.sourceMatch?.name ?? uploadFileName, file.type)
-            );
-          }
           void captureAndCacheFirstFrameFromFile(jobId, file);
           setDriveDuplicateWarning({
             jobId: updated.id,
@@ -1595,13 +1605,6 @@ export default function App() {
           }
           const updated = (await regRes.json()) as VideoJob;
           applyUpdatedJobState(updated);
-          if (!assets.sourceMatch.sizeBytes || assets.sourceMatch.sizeBytes === file.size) {
-            void saveDriveVideoBlobToCache(
-              assets.sourceMatch.id,
-              file,
-              inferVideoMimeType(assets.sourceMatch.name, file.type)
-            );
-          }
           void captureAndCacheFirstFrameFromFile(jobId, file);
           const alternate = assets.alternateInterpolatedMatch ?? undefined;
           setDriveDuplicateWarning({
@@ -1652,11 +1655,6 @@ export default function App() {
         }
         const updated = (await regRes.json()) as VideoJob;
         applyUpdatedJobState(updated);
-        void saveDriveVideoBlobToCache(
-          fileId,
-          file,
-          inferVideoMimeType(uploadFileName, file.type)
-        );
         void captureAndCacheFirstFrameFromFile(jobId, file);
         if (assets.alternateInterpolatedMatch) {
           setDriveDuplicateWarning({
@@ -1943,7 +1941,6 @@ export default function App() {
           setDriveLibraryFiles((prev) => prev.filter((f) => !removedSet.has(f.id)));
           for (const fid of driveIds) {
             void deleteCachedJobThumbnail(`drive_${fid}`);
-            void deleteCachedDriveVideo(fid);
           }
         }
       }
@@ -3208,7 +3205,6 @@ export default function App() {
         const deletedDriveId = item.driveFileId;
         setDriveLibraryFiles((prev) => prev.filter((f) => f.id !== deletedDriveId));
         void deleteCachedJobThumbnail(`drive_${deletedDriveId}`);
-        void deleteCachedDriveVideo(deletedDriveId);
       }
 
       const affectedJobs = jobsRef.current.filter((job) => {

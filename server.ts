@@ -3,6 +3,15 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { Readable } from 'stream';
+import type { ReadableStream as NodeWebReadableStream } from 'stream/web';
+import {
+  buildContentDispositionAttachment,
+  isValidDriveFileId,
+  resolveSafeMediaContentType,
+  sanitizeDownloadFilename,
+  sanitizeHttpRangeHeader,
+} from './src/utils/driveStreamHelpers.ts';
 import type {
   ColabInspectResult,
   ColabRuntimeInfo,
@@ -84,6 +93,7 @@ const TWO_WEEKS_MS = 14 * 24 * 60 * 60 * 1000;
 const TWO_WEEKS_SEC = 14 * 24 * 60 * 60;
 const OAUTH_COOKIE_TTL_MS = 55 * 60 * 1000;
 const OAUTH_COOKIE_TTL_SEC = 55 * 60;
+const DRIVE_STREAM_TICKET_TTL_MS = 50 * 60 * 1000;
 const SESSION_COOKIE_NAME = 'ff_session';
 const OAUTH_COOKIE_NAME = 'ff_oauth';
 
@@ -195,6 +205,33 @@ function verifyCookieRequestCsrf(req: Request): boolean {
 // Short-lived Google OAuth access tokens cached in memory keyed by ownerId
 const googleOAuthMemoryCache = new Map<string, { accessToken: string; expiresAtMs: number }>();
 
+function resolveGoogleOAuthTokenForOwner(req: Request, ownerId: string): string | null {
+  const nowMs = Date.now();
+  const memEntry = googleOAuthMemoryCache.get(ownerId);
+  if (memEntry && memEntry.expiresAtMs > nowMs && memEntry.accessToken) {
+    return memEntry.accessToken;
+  }
+  const oauthCookie = parseCookies(req)[OAUTH_COOKIE_NAME];
+  const decrypted = oauthCookie
+    ? decryptJsonCookie<{ ownerId?: string; accessToken?: string; exp?: number }>(oauthCookie)
+    : null;
+  if (
+    decrypted &&
+    decrypted.ownerId === ownerId &&
+    typeof decrypted.accessToken === 'string' &&
+    decrypted.accessToken.length > 20 &&
+    typeof decrypted.exp === 'number' &&
+    decrypted.exp > nowMs
+  ) {
+    googleOAuthMemoryCache.set(ownerId, {
+      accessToken: decrypted.accessToken,
+      expiresAtMs: decrypted.exp,
+    });
+    return decrypted.accessToken;
+  }
+  return null;
+}
+
 interface StoredUser {
   id: string;
   name: string;
@@ -204,7 +241,7 @@ interface StoredUser {
 }
 
 interface SignedTokenPayload {
-  type: 'session' | 'worker';
+  type: 'session' | 'worker' | 'drive_stream';
   sub: string;
   name?: string;
   email?: string;
@@ -238,7 +275,10 @@ function signToken(payload: SignedTokenPayload): string {
   return `${encoded}.${sig}`;
 }
 
-function verifyToken(token: string, expectedType: 'session' | 'worker'): SignedTokenPayload | null {
+function verifyToken(
+  token: string,
+  expectedType: 'session' | 'worker' | 'drive_stream',
+): SignedTokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
@@ -399,19 +439,30 @@ function extractGoogleBearerToken(req: Request): string {
 function getSessionIdentity(req: Request): SessionIdentity | null {
   const appSessionHeader = req.header('x-app-session');
   const authHeader = req.header('authorization');
-  let token: string | null = null;
+  const candidates: string[] = [];
   if (appSessionHeader && appSessionHeader.trim()) {
-    token = appSessionHeader.startsWith('Bearer ')
-      ? appSessionHeader.slice(7).trim()
-      : appSessionHeader.trim();
-  } else if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice(7).trim();
-  } else {
-    const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME];
-    if (cookieToken) token = cookieToken;
+    candidates.push(
+      appSessionHeader.startsWith('Bearer ')
+        ? appSessionHeader.slice(7).trim()
+        : appSessionHeader.trim(),
+    );
   }
-  if (!token) return null;
-  const payload = verifyToken(token, 'session');
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    candidates.push(authHeader.slice(7).trim());
+  }
+  const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    candidates.push(cookieToken);
+  }
+  let payload: SignedTokenPayload | null = null;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const verified = verifyToken(candidate, 'session');
+    if (verified) {
+      payload = verified;
+      break;
+    }
+  }
   if (!payload) return null;
   if (payload.sub.startsWith('guest_')) {
     return { ownerId: payload.sub, user: null, isGuest: true };
@@ -1606,6 +1657,14 @@ async function startServer() {
       const workerToken = signToken({ type: 'worker', sub: googleOwnerId, exp });
       setAuthCookie(res, SESSION_COOKIE_NAME, token, TWO_WEEKS_SEC);
 
+      const streamTicketExp = Math.min(
+        activeOauthExpiresAt ?? nowMs + DRIVE_STREAM_TICKET_TTL_MS,
+        nowMs + DRIVE_STREAM_TICKET_TTL_MS,
+      );
+      const driveStreamTicket = activeGoogleAccessToken
+        ? signToken({ type: 'drive_stream', sub: googleOwnerId, exp: streamTicketExp })
+        : null;
+
       return res.json({
         token,
         workerToken,
@@ -1613,6 +1672,8 @@ async function startServer() {
         expiresAt: exp,
         oauthExpiresAt: activeOauthExpiresAt,
         googleAccessToken: activeGoogleAccessToken,
+        driveStreamTicket,
+        driveStreamTicketExpiresAt: driveStreamTicket ? streamTicketExp : null,
       });
     } catch (err) {
       return res.status(401).json({
@@ -1637,6 +1698,215 @@ async function startServer() {
   app.post('/api/auth/sse-ticket', (req: Request, res: Response) => {
     const ownerId = resolveOwnerId(req) || 'unauth';
     return res.json({ ticket: issueSseTicket(ownerId) });
+  });
+
+  // Issues a short-lived HMAC-signed streaming ticket (never embeds the Google OAuth token)
+  // so <video src> and native <a download> can stream Google Drive bytes via HTTP Range (206).
+  app.post('/api/drive/stream-ticket', (req: Request, res: Response) => {
+    if (!verifyCookieRequestCsrf(req)) {
+      return res.status(403).json({ error: 'Origem da solicitação inválida.' });
+    }
+    const ownerId = resolveOwnerId(req);
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Sessão do aplicativo não autenticada.' });
+    }
+
+    const nowMs = Date.now();
+    const bearer = extractGoogleBearerToken(req);
+    const incomingGoogleToken =
+      bearer && bearer.length > 20 && !verifyToken(bearer, 'session') ? bearer : null;
+
+    let activeGoogleToken: string | null = null;
+    if (incomingGoogleToken) {
+      activeGoogleToken = incomingGoogleToken;
+      const oauthExpMs = nowMs + OAUTH_COOKIE_TTL_MS;
+      googleOAuthMemoryCache.set(ownerId, {
+        accessToken: incomingGoogleToken,
+        expiresAtMs: oauthExpMs,
+      });
+      const sealed = encryptJsonCookie({
+        ownerId,
+        accessToken: incomingGoogleToken,
+        exp: oauthExpMs,
+      });
+      setAuthCookie(res, OAUTH_COOKIE_NAME, sealed, OAUTH_COOKIE_TTL_SEC);
+    } else {
+      activeGoogleToken = resolveGoogleOAuthTokenForOwner(req, ownerId);
+    }
+
+    if (!activeGoogleToken) {
+      return res.status(401).json({
+        error: 'Token do Google Drive ausente ou expirado. Reconecte sua conta Google.',
+      });
+    }
+
+    const exp = nowMs + DRIVE_STREAM_TICKET_TTL_MS;
+    const ticket = signToken({ type: 'drive_stream', sub: ownerId, exp });
+    return res.json({ ticket, expiresAt: exp });
+  });
+
+  const handleDriveStream = async (req: Request, res: Response, isHead: boolean) => {
+    const rawFileId = req.params.fileId;
+    if (!isValidDriveFileId(rawFileId)) {
+      return res.status(400).json({ error: 'ID de arquivo do Google Drive inválido.' });
+    }
+
+    const ticketParam = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+    const ticketPayload = ticketParam ? verifyToken(ticketParam, 'drive_stream') : null;
+    const sessionOwnerId = resolveOwnerId(req);
+
+    if (ticketParam && !ticketPayload) {
+      return res.status(401).json({ error: 'Ticket de streaming expirado ou inválido.' });
+    }
+    if (ticketPayload && sessionOwnerId && ticketPayload.sub !== sessionOwnerId) {
+      return res.status(403).json({ error: 'Ticket de streaming não pertence à sessão atual.' });
+    }
+
+    const ownerId = ticketPayload?.sub || sessionOwnerId;
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Autenticação necessária para reproduzir este vídeo.' });
+    }
+
+    const googleToken = resolveGoogleOAuthTokenForOwner(req, ownerId);
+    if (!googleToken) {
+      return res.status(401).json({
+        error: 'Sessão do Google Drive expirada. Reconecte sua conta Google.',
+      });
+    }
+
+    const rawRange = req.header('range');
+    const safeRange = rawRange ? sanitizeHttpRangeHeader(rawRange) : null;
+    if (rawRange && !safeRange) {
+      return res.status(400).json({ error: 'Cabeçalho Range inválido.' });
+    }
+
+    const upstreamUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(rawFileId)}?alt=media`;
+    const upstreamHeaders: Record<string, string> = {
+      Authorization: `Bearer ${googleToken}`,
+    };
+    if (safeRange) {
+      upstreamHeaders.Range = safeRange;
+    }
+
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
+    try {
+      const upstream = await fetch(upstreamUrl, {
+        method: isHead ? 'HEAD' : 'GET',
+        headers: upstreamHeaders,
+        signal: abortController.signal,
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        upstream.body?.cancel().catch(() => {});
+        if (upstream.status === 416) {
+          const contentRange = upstream.headers.get('content-range');
+          if (contentRange) res.setHeader('Content-Range', contentRange);
+          res.setHeader('Accept-Ranges', 'bytes');
+          return res.status(416).end();
+        }
+        if (upstream.status === 401) {
+          googleOAuthMemoryCache.delete(ownerId);
+          return res.status(401).json({
+            error: 'Sessão do Google Drive expirada. Reconecte sua conta Google.',
+          });
+        }
+        if (upstream.status === 403) {
+          return res.status(403).json({
+            error: 'Sem permissão para acessar este vídeo no Google Drive.',
+          });
+        }
+        if (upstream.status === 404) {
+          return res.status(404).json({
+            error: 'Vídeo não encontrado no Google Drive.',
+          });
+        }
+        return res.status(502).json({
+          error: `Falha ao transmitir vídeo do Google Drive (HTTP ${upstream.status}).`,
+        });
+      }
+
+      const mimeHint = typeof req.query.mime === 'string' ? req.query.mime : null;
+      const safeContentType = resolveSafeMediaContentType(
+        upstream.headers.get('content-type'),
+        mimeHint,
+      );
+
+      res.status(upstream.status === 206 ? 206 : 200);
+      res.setHeader('Content-Type', safeContentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Vary', 'Range, Cookie');
+
+      const forwardHeaders = ['content-length', 'content-range', 'etag', 'last-modified'] as const;
+      for (const headerName of forwardHeaders) {
+        const val = upstream.headers.get(headerName);
+        if (val) {
+          res.setHeader(headerName, val);
+        }
+      }
+
+      if (req.query.download === '1') {
+        const rawFileName =
+          typeof req.query.filename === 'string' ? req.query.filename : 'video.mp4';
+        res.setHeader(
+          'Content-Disposition',
+          buildContentDispositionAttachment(sanitizeDownloadFilename(rawFileName)),
+        );
+      }
+
+      if (isHead || !upstream.body) {
+        upstream.body?.cancel().catch(() => {});
+        return res.end();
+      }
+
+      const nodeStream = Readable.fromWeb(
+        upstream.body as unknown as NodeWebReadableStream,
+      );
+      nodeStream.on('error', (streamErr) => {
+        if (!abortController.signal.aborted && !res.writableEnded) {
+          console.warn(
+            '[drive-stream] erro ao transmitir stream:',
+            streamErr instanceof Error ? streamErr.message : String(streamErr),
+          );
+          res.destroy();
+        }
+      });
+      res.on('close', () => {
+        if (!nodeStream.destroyed) {
+          nodeStream.destroy();
+        }
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        return;
+      }
+      if (!res.headersSent) {
+        return res.status(502).json({
+          error:
+            err instanceof Error
+              ? `Erro de conexão ao transmitir vídeo: ${err.message}`
+              : 'Erro de conexão ao transmitir vídeo do Google Drive.',
+        });
+      }
+      res.destroy();
+    }
+  };
+
+  app.get('/api/drive/stream/:fileId', (req: Request, res: Response) => {
+    void handleDriveStream(req, res, false);
+  });
+
+  app.head('/api/drive/stream/:fileId', (req: Request, res: Response) => {
+    void handleDriveStream(req, res, true);
   });
 
   app.get('/api/config', (req: Request, res: Response) => {

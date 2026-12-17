@@ -24,12 +24,11 @@ import type {
   OutputCodec,
 } from '../types/interpolation';
 import { GoogleSignInButton } from './GoogleSignInButton';
-import { fetchDriveFileBlobUrl } from '../utils/googleDrive';
 import {
-  getCachedDriveVideoBlob,
-  getCachedDriveVideoBlobSync,
-  hasCachedDriveVideo,
-} from '../utils/driveVideoCache';
+  invalidateDriveStreamTicket,
+  probeDriveStreamError,
+  resolveDriveStreamUrl,
+} from '../utils/driveStream';
 import {
   captureAndCacheFirstFrameFromVideoUrl,
   captureFirstFrameFromVideoElement,
@@ -131,6 +130,7 @@ interface SingleMediaPlayerProps {
   durationSec?: number;
   fpsLabel?: string;
   fpsTone?: 'source' | 'result';
+  onMediaError?: (mediaUrl: string) => void;
 }
 
 async function captureAndCacheNonBlackVideoFrame(
@@ -181,6 +181,7 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   durationSec = 0,
   fpsLabel,
   fpsTone = 'result',
+  onMediaError,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const capturedKeyRef = useRef<string | null>(null);
@@ -385,6 +386,7 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
           src={mediaUrl}
           alt={title}
           onLoad={handleCaptureGifFirstFrame}
+          onError={() => onMediaError?.(mediaUrl)}
           className="aspect-video w-full bg-black object-contain"
         />
         {fpsLabel && (
@@ -424,8 +426,9 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
             controls
             loop={loopEnabled}
             playsInline
-            preload="auto"
+            preload="metadata"
             disablePictureInPicture
+            onError={() => onMediaError?.(mediaUrl)}
             onLoadedMetadata={(e) => {
               const d = e.currentTarget.duration;
               if (Number.isFinite(d) && d > 0) {
@@ -1484,20 +1487,22 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   const effectiveResultDriveFileId = isInterpolating ? undefined : resultDriveFileId;
 
   const [compareMode, setCompareMode] = useState(false);
-  const [driveSourceBlobUrl, setDriveSourceBlobUrl] = useState<string | null>(null);
-  const [driveResultBlobUrl, setDriveResultBlobUrl] = useState<string | null>(null);
+  const [driveSourceStreamUrl, setDriveSourceStreamUrl] = useState<string | null>(null);
+  const [driveResultStreamUrl, setDriveResultStreamUrl] = useState<string | null>(null);
+  const [driveResultDownloadUrl, setDriveResultDownloadUrl] = useState<string | null>(null);
   const [driveResultLoading, setDriveResultLoading] = useState(false);
   const [driveSourceLoading, setDriveSourceLoading] = useState(false);
-  const [sourceCachedLocally, setSourceCachedLocally] = useState(false);
   const [driveMediaError, setDriveMediaError] = useState<string | null>(null);
   const [driveReloadTick, setDriveReloadTick] = useState(0);
   const lastResultReloadTickRef = useRef(0);
   const lastSourceReloadTickRef = useRef(0);
+  const autoRetriedStreamUrlRef = useRef<string | null>(null);
 
   // Reset compare state when switching jobs
   useEffect(() => {
     setCompareMode(false);
     setDriveMediaError(null);
+    autoRetriedStreamUrlRef.current = null;
   }, [jobId]);
 
   useEffect(() => {
@@ -1538,11 +1543,18 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   );
   const sourceMimeFallback = useMemo(() => inferVideoMimeType(fileName), [fileName]);
 
-  // Fetch output video from persistent local cache first, falling back to Google Drive once and saving locally
+  const driveDownloadName =
+    resultFileName ||
+    buildOutputFileNameWithFps(fileName, targetFps, codec, seamlessLoop, {
+      durationSec,
+      trimStartSec,
+      trimEndSec,
+    });
+
+  // Resolve on-demand HTTP Range streaming URL for output video stored in Google Drive (0 MB browser cache)
   useEffect(() => {
     let active = true;
-    let createdResultUrl: string | null = null;
-    const bypassCache = driveReloadTick !== lastResultReloadTickRef.current;
+    const forceRefresh = driveReloadTick !== lastResultReloadTickRef.current;
     lastResultReloadTickRef.current = driveReloadTick;
 
     const needsResultDrive = Boolean(
@@ -1552,70 +1564,47 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
         !securedResultUrl
     );
 
-    if (!needsResultDrive || !effectiveResultDriveFileId) {
-      setDriveResultBlobUrl(null);
+    if (!needsResultDrive || !effectiveResultDriveFileId || !googleAccessToken) {
+      setDriveResultStreamUrl(null);
+      setDriveResultDownloadUrl(null);
       setDriveResultLoading(false);
       return () => {};
     }
 
-    if (!bypassCache) {
-      const syncBlob = getCachedDriveVideoBlobSync(effectiveResultDriveFileId, resultMimeFallback);
-      if (syncBlob) {
-        createdResultUrl = URL.createObjectURL(syncBlob);
-        setDriveResultBlobUrl(createdResultUrl);
-        setDriveResultLoading(false);
-        setDriveMediaError(null);
-        return () => {
-          active = false;
-          if (createdResultUrl) URL.revokeObjectURL(createdResultUrl);
-        };
-      }
-    }
-
-    setDriveResultBlobUrl(null);
     setDriveMediaError(null);
+    setDriveResultLoading(true);
 
     (async () => {
       try {
-        if (!bypassCache) {
-          const cachedBlob = await getCachedDriveVideoBlob(
-            effectiveResultDriveFileId,
-            resultMimeFallback
-          );
-          if (!active) return;
-          if (cachedBlob) {
-            createdResultUrl = URL.createObjectURL(cachedBlob);
-            setDriveResultBlobUrl(createdResultUrl);
-            setDriveResultLoading(false);
-            return;
-          }
-        }
-
-        if (!googleAccessToken) {
-          if (active) setDriveResultLoading(false);
-          return;
-        }
-
-        setDriveResultLoading(true);
-        const resUrl = await fetchDriveFileBlobUrl(
+        const streamUrl = await resolveDriveStreamUrl(
           effectiveResultDriveFileId,
           googleAccessToken,
-          resultMimeFallback,
-          { bypassCache }
+          {
+            mimeType: resultMimeFallback,
+            reloadTick: driveReloadTick,
+            forceRefresh,
+          }
         );
-        if (!active) {
-          URL.revokeObjectURL(resUrl);
-          return;
-        }
-        createdResultUrl = resUrl;
-        setDriveResultBlobUrl(resUrl);
+        const dlUrl = await resolveDriveStreamUrl(
+          effectiveResultDriveFileId,
+          googleAccessToken,
+          {
+            mimeType: resultMimeFallback,
+            download: true,
+            fileName: driveDownloadName,
+          }
+        );
+        if (!active) return;
+        setDriveResultStreamUrl(streamUrl);
+        setDriveResultDownloadUrl(dlUrl);
       } catch (err) {
         if (active) {
           const msg =
-            err instanceof Error ? err.message : 'Erro ao carregar vídeo do Google Drive.';
+            err instanceof Error ? err.message : 'Erro ao preparar streaming do Google Drive.';
           setDriveMediaError(msg);
           onReportError?.(`Google Drive: ${msg}`, jobId);
-          setDriveResultBlobUrl(null);
+          setDriveResultStreamUrl(null);
+          setDriveResultDownloadUrl(null);
         }
       } finally {
         if (active) {
@@ -1626,7 +1615,6 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
     return () => {
       active = false;
-      if (createdResultUrl) URL.revokeObjectURL(createdResultUrl);
     };
   }, [
     isInterpolating,
@@ -1635,13 +1623,13 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     effectiveHasUploadedResult,
     securedResultUrl,
     resultMimeFallback,
+    driveDownloadName,
     driveReloadTick,
     jobId,
     onReportError,
   ]);
 
-  // Lazy-load original Drive video ONLY when there is no output yet (or interpolating) OR user opens Compare Mode
-  // Checks persistent local cache first so previously loaded or uploaded originals play instantly.
+  // Lazy-resolve original Drive video streaming URL ONLY when no output exists yet (or interpolating) OR Compare Mode is open
   const shouldFetchDriveSource = Boolean(
     sourceDriveFileId &&
       !securedSourceUrl &&
@@ -1650,71 +1638,36 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
   useEffect(() => {
     let active = true;
-    let createdSourceUrl: string | null = null;
-    const bypassCache = driveReloadTick !== lastSourceReloadTickRef.current;
+    const forceRefresh = driveReloadTick !== lastSourceReloadTickRef.current;
     lastSourceReloadTickRef.current = driveReloadTick;
 
-    if (!shouldFetchDriveSource || !sourceDriveFileId) {
-      setDriveSourceBlobUrl(null);
+    if (!shouldFetchDriveSource || !sourceDriveFileId || !googleAccessToken) {
+      setDriveSourceStreamUrl(null);
       setDriveSourceLoading(false);
       return () => {};
     }
 
-    if (!bypassCache) {
-      const syncBlob = getCachedDriveVideoBlobSync(sourceDriveFileId, sourceMimeFallback);
-      if (syncBlob) {
-        createdSourceUrl = URL.createObjectURL(syncBlob);
-        setDriveSourceBlobUrl(createdSourceUrl);
-        setDriveSourceLoading(false);
-        setDriveMediaError(null);
-        return () => {
-          active = false;
-          if (createdSourceUrl) URL.revokeObjectURL(createdSourceUrl);
-        };
-      }
-    }
-
-    setDriveSourceBlobUrl(null);
     setDriveMediaError(null);
+    setDriveSourceLoading(true);
 
     (async () => {
       try {
-        if (!bypassCache) {
-          const cachedBlob = await getCachedDriveVideoBlob(sourceDriveFileId, sourceMimeFallback);
-          if (!active) return;
-          if (cachedBlob) {
-            createdSourceUrl = URL.createObjectURL(cachedBlob);
-            setDriveSourceBlobUrl(createdSourceUrl);
-            setDriveSourceLoading(false);
-            return;
-          }
-        }
-
-        if (!googleAccessToken) {
-          if (active) setDriveSourceLoading(false);
-          return;
-        }
-
-        setDriveSourceLoading(true);
-        const srcUrl = await fetchDriveFileBlobUrl(
-          sourceDriveFileId,
-          googleAccessToken,
-          sourceMimeFallback,
-          { bypassCache }
-        );
-        if (!active) {
-          URL.revokeObjectURL(srcUrl);
-          return;
-        }
-        createdSourceUrl = srcUrl;
-        setDriveSourceBlobUrl(srcUrl);
+        const srcUrl = await resolveDriveStreamUrl(sourceDriveFileId, googleAccessToken, {
+          mimeType: sourceMimeFallback,
+          reloadTick: driveReloadTick,
+          forceRefresh,
+        });
+        if (!active) return;
+        setDriveSourceStreamUrl(srcUrl);
       } catch (err) {
         if (active) {
           const msg =
-            err instanceof Error ? err.message : 'Erro ao carregar vídeo original do Google Drive.';
+            err instanceof Error
+              ? err.message
+              : 'Erro ao preparar streaming do vídeo original no Google Drive.';
           setDriveMediaError(msg);
           onReportError?.(`Google Drive: ${msg}`, jobId);
-          setDriveSourceBlobUrl(null);
+          setDriveSourceStreamUrl(null);
         }
       } finally {
         if (active) {
@@ -1725,7 +1678,6 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
     return () => {
       active = false;
-      if (createdSourceUrl) URL.revokeObjectURL(createdSourceUrl);
     };
   }, [
     shouldFetchDriveSource,
@@ -1737,24 +1689,25 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
     onReportError,
   ]);
 
-  useEffect(() => {
-    let active = true;
-    if (!sourceDriveFileId || securedSourceUrl || googleAccessToken) {
-      setSourceCachedLocally(false);
-      return () => {
-        active = false;
-      };
-    }
-    void hasCachedDriveVideo(sourceDriveFileId).then((cached) => {
-      if (active) setSourceCachedLocally(cached);
-    });
-    return () => {
-      active = false;
-    };
-  }, [sourceDriveFileId, securedSourceUrl, googleAccessToken]);
+  const handleDriveMediaError = useCallback(
+    (failedUrl: string) => {
+      if (!failedUrl.includes('/api/drive/stream/')) return;
+      if (autoRetriedStreamUrlRef.current !== failedUrl) {
+        autoRetriedStreamUrlRef.current = failedUrl;
+        invalidateDriveStreamTicket();
+        setDriveReloadTick((t) => t + 1);
+        return;
+      }
+      void probeDriveStreamError(failedUrl).then((probe) => {
+        setDriveMediaError(probe.message);
+        onReportError?.(`Google Drive: ${probe.message}`, jobId);
+      });
+    },
+    [jobId, onReportError]
+  );
 
-  const effectiveResultUrl = isInterpolating ? undefined : (securedResultUrl ?? driveResultBlobUrl ?? undefined);
-  const effectiveSourceUrl = securedSourceUrl ?? driveSourceBlobUrl ?? undefined;
+  const effectiveResultUrl = isInterpolating ? undefined : (securedResultUrl ?? driveResultStreamUrl ?? undefined);
+  const effectiveSourceUrl = securedSourceUrl ?? driveSourceStreamUrl ?? undefined;
   const driveMediaLoading =
     (!isInterpolating && driveResultLoading) ||
     (driveSourceLoading && (compareMode || !effectiveHasUploadedResult));
@@ -1767,17 +1720,10 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
       ((effectiveHasUploadedResult && effectiveResultDriveFileId && !effectiveResultUrl) ||
         (hasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !effectiveHasUploadedResult))
   );
-  const driveDownloadName =
-    resultFileName ||
-    buildOutputFileNameWithFps(fileName, targetFps, codec, seamlessLoop, {
-      durationSec,
-      trimStartSec,
-      trimEndSec,
-    });
   const sourceIsGif = isGifFileName(fileName);
   const resultIsGif = codec === 'gif';
   const hasAvailableSource = Boolean(
-    effectiveSourceUrl || (sourceDriveFileId && (googleAccessToken || sourceCachedLocally))
+    effectiveSourceUrl || (sourceDriveFileId && googleAccessToken)
   );
   const canCompareVideos = Boolean(
     hasRealResult && hasUploadedSource && hasAvailableSource && !sourceIsGif && !resultIsGif
@@ -1835,7 +1781,11 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
 
             {hasRealResult && effectiveResultUrl && (
               <a
-                href={effectiveResultDriveFileId ? effectiveResultUrl : `${resultUrl}?download=1&${authQuery}`}
+                href={
+                  effectiveResultDriveFileId
+                    ? driveResultDownloadUrl || effectiveResultUrl
+                    : `${resultUrl}?download=1&${authQuery}`
+                }
                 download={effectiveResultDriveFileId ? driveDownloadName : undefined}
                 className="btn-emerald-glow inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold text-white transition-all whitespace-nowrap shrink-0"
               >
@@ -1882,10 +1832,10 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
                 <Cloud className="h-5 w-5" />
               </div>
               <p className="mt-3.5 font-display text-sm font-semibold text-white">
-                Carregando vídeo original para comparação...
+                Preparando streaming do vídeo original...
               </p>
               <p className="mt-1 max-w-xs text-xs text-slate-400 leading-relaxed">
-                O vídeo original é baixado sob demanda apenas ao abrir a comparação.
+                Streaming sob demanda (HTTP Range): baixa apenas os trechos assistidos.
               </p>
             </div>
           ) : driveMediaError ? (
@@ -1898,7 +1848,11 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setDriveReloadTick((t) => t + 1)}
+                  onClick={() => {
+                    autoRetriedStreamUrlRef.current = null;
+                    invalidateDriveStreamTicket();
+                    setDriveReloadTick((t) => t + 1);
+                  }}
                   className="rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-white hover:border-sky-400/60"
                 >
                   Tentar carregar novamente
@@ -1916,9 +1870,10 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               durationSec={trimInfo.effectiveDurationSec}
               fpsLabel={resultIsGif ? `GIF Interpolado · ${Math.min(50, targetFps)} fps` : undefined}
               fpsTone="result"
+              onMediaError={handleDriveMediaError}
             />
           )
-        ) : hasRealResult && effectiveResultUrl ? (
+        ) : hasRealResult && effectiveResultUrl && !driveMediaError ? (
           <SingleMediaPlayer
             jobId={jobId}
             mediaUrl={effectiveResultUrl}
@@ -1929,6 +1884,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             durationSec={trimInfo.effectiveDurationSec}
             fpsLabel={resultIsGif ? `GIF Interpolado · ${Math.min(50, targetFps)} fps` : undefined}
             fpsTone="result"
+            onMediaError={handleDriveMediaError}
           />
         ) : driveMediaLoading ? (
           <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
@@ -1936,10 +1892,10 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               <Cloud className="h-5 w-5" />
             </div>
             <p className="mt-3.5 font-display text-sm font-semibold text-white">
-              Carregando vídeo direto do seu Google Drive...
+              Conectando streaming sob demanda do Google Drive...
             </p>
             <p className="mt-1 max-w-xs text-xs text-slate-400 leading-relaxed">
-              Transferência direta navegador ↔ Google Drive sem passar pelo servidor.
+              Reprodução por partes (HTTP Range) sem baixar o vídeo inteiro nem encher o cache.
             </p>
           </div>
         ) : driveMediaError ? (
@@ -1952,7 +1908,11 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => setDriveReloadTick((t) => t + 1)}
+                onClick={() => {
+                  autoRetriedStreamUrlRef.current = null;
+                  invalidateDriveStreamTicket();
+                  setDriveReloadTick((t) => t + 1);
+                }}
                 className="rounded-xl border border-indigo-300/[0.18] bg-[#101833] px-3.5 py-2 text-xs font-semibold text-white hover:border-sky-400/60"
               >
                 Tentar carregar novamente
@@ -1977,7 +1937,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               {hasUploadedResult ? 'Vídeo salvo no seu Google Drive' : 'Vídeo de entrada no Google Drive'}
             </p>
             <p className="mt-1 max-w-xs text-xs text-slate-300 leading-relaxed">
-              Conecte sua conta Google para assistir e baixar direto do Drive (0 MB no servidor).
+              Conecte sua conta Google para assistir por streaming e baixar direto do Drive.
             </p>
             {onGoogleConnect && (
               <div className="mt-4">
@@ -2001,6 +1961,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             durationSec={durationSec}
             fpsLabel={`Original · ${sourceFps} fps${sourceIsGif ? ' (GIF)' : ''}`}
             fpsTone="source"
+            onMediaError={handleDriveMediaError}
           />
         ) : (
           <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
