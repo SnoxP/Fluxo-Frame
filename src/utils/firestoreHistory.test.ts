@@ -5,6 +5,9 @@ import {
   buildFirestoreUpdatePatch,
   formatErrorForColabLog,
   fromFirestoreJobDoc,
+  hasMeaningfulFirestorePatchChange,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
   isHistoryVisibleJob,
   isValidFirestoreJobId,
   sanitizeJobForFirestore,
@@ -322,5 +325,67 @@ test('shouldSkipCompletedDowngrade blocks stale completed->false result overwrit
     false
   );
 });
+
+test('hasMeaningfulFirestorePatchChange skips identical patches and detects real changes or deletes', () => {
+  const sentinel = { __del: true };
+  const isDel = (v: unknown) => v === sentinel;
+  const existing = {
+    title: 'Video 1',
+    progressPercent: 100,
+    logs: [{ id: 'log_1', timestamp: '2026-12-01T10:00:00Z', level: 'info', message: 'ok' }],
+    trimStartSec: 2,
+    updatedAt: { seconds: 100 },
+  };
+  assert.equal(
+    hasMeaningfulFirestorePatchChange(
+      existing,
+      {
+        title: 'Video 1',
+        progressPercent: 100,
+        logs: [{ id: 'log_1', timestamp: '2026-12-01T10:00:00Z', level: 'info', message: 'ok' }],
+        trimStartSec: 2,
+        errorMessage: sentinel,
+        updatedAt: { seconds: 999 },
+      },
+      isDel
+    ),
+    false
+  );
+  assert.equal(
+    hasMeaningfulFirestorePatchChange(
+      existing,
+      {
+        title: 'Video 1',
+        trimStartSec: sentinel,
+        updatedAt: { seconds: 999 },
+      },
+      isDel
+    ),
+    true
+  );
+  assert.equal(
+    hasMeaningfulFirestorePatchChange(
+      existing,
+      {
+        title: 'Video 2',
+        updatedAt: { seconds: 999 },
+      },
+      isDel
+    ),
+    true
+  );
+});
+
+test('isFirestoreQuotaError and isFirestoreOfflineError classify transient Firestore errors accurately', () => {
+  assert.equal(isFirestoreQuotaError(new Error('Quota exceeded.')), true);
+  assert.equal(isFirestoreQuotaError(new Error("Quota exceeded for quota metric 'Free daily write units per project'")), true);
+  assert.equal(isFirestoreQuotaError(new Error('7 RESOURCE_EXHAUSTED')), true);
+  assert.equal(isFirestoreQuotaError(new Error('Missing or insufficient permissions.')), false);
+
+  assert.equal(isFirestoreOfflineError(new Error('Failed to get document because the client is offline.')), true);
+  assert.equal(isFirestoreOfflineError(new Error('UNAVAILABLE')), true);
+  assert.equal(isFirestoreOfflineError(new Error('Missing or insufficient permissions.')), false);
+});
+
 
 

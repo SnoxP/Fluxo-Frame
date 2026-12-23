@@ -91,6 +91,8 @@ import {
   createJobInFirestore,
   deleteJobFromFirestore,
   formatErrorForColabLog,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
   isHistoryVisibleJob,
   isJobEffectivelyCompleted,
   isValidFirestoreJobId,
@@ -214,6 +216,8 @@ export default function App() {
   const sessionJobIdsRef = useRef<Set<string>>(new Set());
   const syncedCloudIdsRef = useRef<Set<string>>(new Set());
   const cleanedCloudIdsRef = useRef<Set<string>>(new Set());
+  const firestoreHydratedRef = useRef<boolean>(false);
+  const lastFirestoreUiWarnRef = useRef<number>(0);
   const uploadingJobIdsRef = useRef<Set<string>>(new Set());
   const hydratedServerIdsRef = useRef<Set<string>>(new Set());
   const sessionColabStartedIdsRef = useRef<Set<string>>(new Set());
@@ -553,11 +557,19 @@ export default function App() {
       const activeUid = googleUserRef.current?.uid;
       if (!activeUid) return;
       void updateJobInFirestore(activeUid, job).catch((err) => {
-        console.error('Erro ao sincronizar histórico com Firestore:', err);
-        appendErrorToLogsRef.current(job.id, err, {
-          context: 'Erro ao sincronizar histórico no Firestore',
-          syncCloud: false,
-        });
+        if (isFirestoreQuotaError(err) || isFirestoreOfflineError(err)) {
+          const nowMs = Date.now();
+          if (nowMs - lastFirestoreUiWarnRef.current > 60000) {
+            lastFirestoreUiWarnRef.current = nowMs;
+            const friendly = isFirestoreQuotaError(err)
+              ? 'Cota diária do Firestore atingida — alterações continuam salvas nesta sessão até a cota reiniciar.'
+              : 'Firestore temporariamente offline — alterações continuam salvas nesta sessão.';
+            console.warn(friendly);
+            setError((prev) => prev ?? friendly);
+          }
+          return;
+        }
+        console.warn('Falha ao sincronizar histórico com Firestore:', formatErrorForColabLog(err));
       });
     };
     if (immediate || job.status !== 'running') {
@@ -662,9 +674,7 @@ export default function App() {
     []
   );
 
-  useEffect(() => {
-    void testFirestoreConnection();
-  }, []);
+  // Firestore healthcheck runs inside the signed-in subscription effect to avoid unauthenticated 403s.
 
   useEffect(() => {
     return initGoogleAuth(
@@ -694,6 +704,7 @@ export default function App() {
         sessionJobIdsRef.current.clear();
         syncedCloudIdsRef.current.clear();
         cleanedCloudIdsRef.current.clear();
+        firestoreHydratedRef.current = false;
         recentlyCreatedIdsRef.current.clear();
         hydratedServerIdsRef.current.clear();
         sessionColabStartedIdsRef.current.clear();
@@ -738,13 +749,16 @@ export default function App() {
   useEffect(() => {
     const uid = googleUser?.uid;
     if (!uid) {
+      firestoreHydratedRef.current = false;
       setJobs([]);
       setActiveJobId(null);
       return;
     }
+    void testFirestoreConnection(uid);
     const unsub = subscribeUserJobs(
       uid,
       (cloudJobs) => {
+        firestoreHydratedRef.current = true;
         const visibleCloudJobs: VideoJob[] = [];
         for (const cloudJob of cloudJobs) {
           if (isHistoryVisibleJob(cloudJob)) {
@@ -787,11 +801,20 @@ export default function App() {
         });
       },
       (err) => {
-        console.error('Erro na assinatura do Firestore:', err);
-        appendErrorToLogsRef.current(activeJobIdRef.current, err, {
-          context: 'Erro na assinatura do Firestore',
-          syncCloud: false,
-        });
+        const nowMs = Date.now();
+        if (nowMs - lastFirestoreUiWarnRef.current > 60000) {
+          lastFirestoreUiWarnRef.current = nowMs;
+          if (isFirestoreQuotaError(err)) {
+            console.warn('Cota diária do Firestore atingida.');
+            setError(
+              (prev) =>
+                prev ??
+                'Cota diária do Firestore atingida — o app continua funcionando localmente até a cota reiniciar.'
+            );
+          } else if (!isFirestoreOfflineError(err)) {
+            console.warn('Assinatura do Firestore:', formatErrorForColabLog(err));
+          }
+        }
       }
     );
     return () => {
@@ -825,7 +848,7 @@ export default function App() {
           const existing = byId.get(sJob.id);
           if (!existing) {
             byId.set(sJob.id, sJob);
-            if (isVisible) {
+            if (isVisible && firestoreHydratedRef.current && !syncedCloudIdsRef.current.has(sJob.id)) {
               syncedCloudIdsRef.current.add(sJob.id);
               void createJobInFirestore(uid, sJob).catch(() => {});
             }

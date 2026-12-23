@@ -95,6 +95,71 @@ export function shouldSkipCompletedDowngrade(
   );
 }
 
+export function isFirestoreQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return /quota exceeded|resource-exhausted|resource_exhausted|free daily/i.test(msg);
+}
+
+export function isFirestoreOfflineError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return /client is offline|unavailable|network-request-failed/i.test(msg);
+}
+
+function valuesEqualForFirestore(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (!valuesEqualForFirestore(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  // Treat Firestore Timestamps / FieldValues conservatively as changed
+  if (
+    Object.getPrototypeOf(a) !== Object.prototype ||
+    Object.getPrototypeOf(b) !== Object.prototype
+  ) {
+    return false;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!valuesEqualForFirestore(objA[key], objB[key])) return false;
+  }
+  return true;
+}
+
+export function hasMeaningfulFirestorePatchChange(
+  existingCloud: Record<string, unknown> | null | undefined,
+  patch: Record<string, unknown>,
+  isDeleteSentinel: (value: unknown) => boolean
+): boolean {
+  if (!existingCloud) return true;
+  for (const key of Object.keys(patch)) {
+    if (key === 'updatedAt') continue;
+    const nextVal = patch[key];
+    if (isDeleteSentinel(nextVal)) {
+      if (key in existingCloud && existingCloud[key] !== undefined) {
+        return true;
+      }
+      continue;
+    }
+    if (!valuesEqualForFirestore(existingCloud[key], nextVal)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isJobEffectivelyCompleted(
   job:
     | Pick<VideoJob, 'status' | 'stage' | 'hasUploadedResult' | 'resultDriveFileId' | 'resultUrl'>

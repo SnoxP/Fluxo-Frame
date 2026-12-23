@@ -25,6 +25,9 @@ import {
   buildFirestoreUpdatePatch,
   formatErrorForColabLog,
   fromFirestoreJobDoc,
+  hasMeaningfulFirestorePatchChange,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
   isHistoryVisibleJob,
   isJobEffectivelyCompleted,
   isValidFirestoreJobId,
@@ -38,6 +41,9 @@ export {
   buildFirestoreUpdatePatch,
   formatErrorForColabLog,
   fromFirestoreJobDoc,
+  hasMeaningfulFirestorePatchChange,
+  isFirestoreOfflineError,
+  isFirestoreQuotaError,
   isHistoryVisibleJob,
   isJobEffectivelyCompleted,
   isValidFirestoreJobId,
@@ -73,15 +79,32 @@ export interface FirestoreErrorInfo {
   };
 }
 
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+let quotaCooldownUntil = 0;
+let lastLoggedErrorSignature = '';
+let lastLoggedErrorAt = 0;
+
+export function isFirestoreQuotaPaused(): boolean {
+  return Date.now() < quotaCooldownUntil;
+}
+
+function recordFirestoreErrorCooldown(error: unknown): void {
+  if (isFirestoreQuotaError(error)) {
+    quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+  }
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  recordFirestoreErrorCooldown(error);
   const auth = getSharedFirebaseAuth();
   const currentUser = auth?.currentUser;
+  const rawMessage = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: rawMessage,
     authInfo: {
       userId: currentUser?.uid ?? null,
       email: currentUser?.email ?? null,
@@ -97,7 +120,13 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  const signature = `${operationType}:${path ?? ''}:${rawMessage}`;
+  const now = Date.now();
+  if (signature !== lastLoggedErrorSignature || now - lastLoggedErrorAt > 30000) {
+    lastLoggedErrorSignature = signature;
+    lastLoggedErrorAt = now;
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+  }
   throw new Error(JSON.stringify(errInfo));
 }
 
@@ -112,16 +141,22 @@ export function getFirestoreDb(): Firestore | null {
   return cachedDb;
 }
 
-let testedConnection = false;
+let testedConnectionForUid: string | null = null;
 
-export async function testFirestoreConnection(): Promise<void> {
-  if (testedConnection) return;
-  testedConnection = true;
+export async function testFirestoreConnection(uid?: string): Promise<void> {
   const db = getFirestoreDb();
-  if (!db) return;
+  const auth = getSharedFirebaseAuth();
+  const activeUid = uid ?? auth?.currentUser?.uid ?? null;
+  if (!db || !activeUid || !auth?.currentUser || auth.currentUser.uid !== activeUid) {
+    return;
+  }
+  if (testedConnectionForUid === activeUid) return;
+  testedConnectionForUid = activeUid;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    // Probe a rule-allowed job path (resource == null returns 200 not-found with zero 403 logs)
+    await getDocFromServer(doc(db, 'jobs', 'job_connection_check'));
   } catch (error) {
+    recordFirestoreErrorCooldown(error);
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
     }
@@ -185,8 +220,10 @@ export async function createJobInFirestore(uid: string, job: VideoJob): Promise<
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
   if (!isValidFirestoreJobId(job.id)) return;
+  if (isFirestoreQuotaPaused()) return;
   const path = `jobs/${job.id}`;
   return enqueueJobWrite(job.id, async () => {
+    if (isFirestoreQuotaPaused()) return;
     try {
       const jobRef = doc(db, 'jobs', job.id);
       const snap = await getDoc(jobRef);
@@ -209,8 +246,10 @@ export async function updateJobInFirestore(uid: string, job: VideoJob): Promise<
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
   if (!isValidFirestoreJobId(job.id)) return;
+  if (isFirestoreQuotaPaused()) return;
   const path = `jobs/${job.id}`;
   return enqueueJobWrite(job.id, async () => {
+    if (isFirestoreQuotaPaused()) return;
     const jobRef = doc(db, 'jobs', job.id);
     let existingData: Record<string, unknown> | null = null;
     try {
@@ -239,8 +278,12 @@ export async function updateJobInFirestore(uid: string, job: VideoJob): Promise<
       return;
     }
 
-    const patch = buildFirestoreUpdatePatch(uid, job, serverTimestamp(), deleteField());
+    const deleteSentinel = deleteField();
+    const patch = buildFirestoreUpdatePatch(uid, job, serverTimestamp(), deleteSentinel);
     if (shouldSkipCompletedDowngrade(existingData, patch)) {
+      return;
+    }
+    if (!hasMeaningfulFirestorePatchChange(existingData, patch, (v) => v === deleteSentinel)) {
       return;
     }
 
@@ -270,8 +313,10 @@ export async function deleteJobFromFirestore(uid: string, jobId: string): Promis
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
   if (!isValidFirestoreJobId(jobId)) return;
+  if (isFirestoreQuotaPaused()) return;
   const path = `jobs/${jobId}`;
   return enqueueJobWrite(jobId, async () => {
+    if (isFirestoreQuotaPaused()) return;
     const jobRef = doc(db, 'jobs', jobId);
     try {
       // Avoid Firestore delete rule evaluation error (resource == null) on missing docs
