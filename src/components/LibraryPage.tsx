@@ -11,6 +11,8 @@ import {
   LayoutGrid,
   Loader2,
   Lock,
+  Maximize2,
+  Minimize2,
   Play,
   Plus,
   RefreshCw,
@@ -58,8 +60,11 @@ import {
   extractFirstFrameFromUrl,
   fetchDriveFileThumbMeta,
   getCachedJobThumbnailBlob,
+  getLibraryThumbStorageKey,
+  matchesLibraryThumbUpdateKey,
   onThumbnailCacheUpdated,
   saveJobThumbnailBlob,
+  shouldUseJobIdThumbFallback,
 } from '../utils/videoThumbnails';
 import { shouldUseSmoothFramePlayer } from '../utils/smoothFramePlayer';
 import { SmoothVideoCanvas } from './SmoothVideoCanvas';
@@ -94,10 +99,7 @@ interface CachedThumbEntry {
   revocable: boolean;
 }
 
-function getThumbStorageKey(item: LibraryVideoItem): string {
-  if (item.driveFileId) return `drive_${item.driveFileId}`;
-  return item.id;
-}
+const getThumbStorageKey = getLibraryThumbStorageKey;
 
 function formatLibraryDate(iso: string, ts: number): string {
   const effectiveMs = ts > 0 ? ts : Date.parse(iso);
@@ -196,14 +198,17 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   const [previewStalled, setPreviewStalled] = useState(false);
   const [previewSmoothFailed, setPreviewSmoothFailed] = useState(false);
   const [previewNativePlaying, setPreviewNativePlaying] = useState(false);
+  const gifPreviewContainerRef = useRef<HTMLDivElement>(null);
+  const [gifFullscreenNative, setGifFullscreenNative] = useState(false);
+  const [gifFullscreenOverlay, setGifFullscreenOverlay] = useState(false);
+  const isGifFullscreen = gifFullscreenNative || gifFullscreenOverlay;
 
   // Thumbnails
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
-  const [fallbackTick, setFallbackTick] = useState(0);
   const thumbEntriesRef = useRef<Map<string, CachedThumbEntry>>(new Map());
   const attemptedResolveRef = useRef<Set<string>>(new Set());
   const failedExternalUrlsRef = useRef<Set<string>>(new Set());
-  const needsDirectExtractionRef = useRef<Set<string>>(new Set());
+  const inFlightFallbackIdsRef = useRef<Set<string>>(new Set());
 
   const catalogItems = useMemo(
     () => (isLoggedIn ? buildLibraryCatalog({ jobs, driveFiles }) : []),
@@ -301,46 +306,93 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     };
   }, []);
 
-  // Listen to IndexedDB thumbnail cache updates
+  // Listen to IndexedDB thumbnail cache updates (match ALL exact non-colliding items)
   useEffect(() => {
     return onThumbnailCacheUpdated((updatedKey) => {
+      const matchedItems = itemsRef.current.filter((item) =>
+        matchesLibraryThumbUpdateKey(item, updatedKey)
+      );
+      if (matchedItems.length === 0) return;
       void (async () => {
-        const matchingItem = itemsRef.current.find(
-          (item) => getThumbStorageKey(item) === updatedKey || item.jobId === updatedKey
-        );
-        if (!matchingItem) return;
         const blob = await getCachedJobThumbnailBlob(updatedKey);
         if (!blob) return;
-        const prev = thumbEntriesRef.current.get(matchingItem.id);
-        const nextUrl = URL.createObjectURL(blob);
-        thumbEntriesRef.current.set(matchingItem.id, { url: nextUrl, revocable: true });
-        setThumbMap((curr) => ({ ...curr, [matchingItem.id]: nextUrl }));
-        if (prev?.revocable) {
-          scheduleRevokeUrl(prev.url);
+        for (const matchingItem of matchedItems) {
+          const prev = thumbEntriesRef.current.get(matchingItem.id);
+          const nextUrl = URL.createObjectURL(blob);
+          thumbEntriesRef.current.set(matchingItem.id, { url: nextUrl, revocable: true });
+          setThumbMap((curr) => ({ ...curr, [matchingItem.id]: nextUrl }));
+          if (prev?.revocable) {
+            scheduleRevokeUrl(prev.url);
+          }
         }
       })();
     });
   }, []);
 
-  const handleThumbImgError = useCallback((itemId: string, failedUrl: string) => {
-    if (!failedUrl || failedUrl.startsWith('blob:') || failedUrl.startsWith('data:')) {
-      return;
-    }
-    failedExternalUrlsRef.current.add(failedUrl);
-    needsDirectExtractionRef.current.add(itemId);
+  // Resolve a single failed thumbnail inline without cancelling the entire batch
+  const handleThumbImgError = useCallback(
+    (itemId: string, failedUrl: string) => {
+      if (!failedUrl || failedUrl.startsWith('blob:') || failedUrl.startsWith('data:')) {
+        return;
+      }
+      failedExternalUrlsRef.current.add(failedUrl);
 
-    const existing = thumbEntriesRef.current.get(itemId);
-    if (existing && existing.url === failedUrl) {
-      thumbEntriesRef.current.delete(itemId);
-    }
-    setThumbMap((curr) => {
-      if (curr[itemId] !== failedUrl) return curr;
-      const next = { ...curr };
-      delete next[itemId];
-      return next;
-    });
-    setFallbackTick((t) => t + 1);
-  }, []);
+      const existing = thumbEntriesRef.current.get(itemId);
+      if (existing && existing.url === failedUrl) {
+        thumbEntriesRef.current.delete(itemId);
+      }
+      setThumbMap((curr) => {
+        if (curr[itemId] !== failedUrl) return curr;
+        const next = { ...curr };
+        delete next[itemId];
+        return next;
+      });
+
+      if (inFlightFallbackIdsRef.current.has(itemId)) return;
+      const item = itemsRef.current.find((i) => i.id === itemId);
+      if (!item) return;
+      inFlightFallbackIdsRef.current.add(itemId);
+
+      void (async () => {
+        try {
+          const storageKey = getThumbStorageKey(item);
+          const cached = await getCachedJobThumbnailBlob(storageKey);
+          if (cached) {
+            await saveJobThumbnailBlob(storageKey, cached, true);
+            return;
+          }
+          if (item.driveFileId && googleAccessToken) {
+            const extractedBlob = await extractFirstFrameFromDriveFile(
+              item.driveFileId,
+              googleAccessToken,
+              {
+                sizeBytes: item.sizeBytes > 0 ? item.sizeBytes : null,
+                mimeType: item.mimeType || null,
+                isGif: item.isGif,
+              }
+            );
+            if (extractedBlob) {
+              await saveJobThumbnailBlob(storageKey, extractedBlob, true);
+              return;
+            }
+          }
+          if (item.serverUrl) {
+            const sep = item.serverUrl.includes('?') ? '&' : '?';
+            const authedUrl = item.jobToken
+              ? `${item.serverUrl}${sep}token=${encodeURIComponent(item.jobToken)}`
+              : item.serverUrl;
+            const extractedBlob = await extractFirstFrameFromUrl(authedUrl, item.isGif);
+            if (extractedBlob) {
+              await saveJobThumbnailBlob(storageKey, extractedBlob, true);
+            }
+          }
+        } finally {
+          inFlightFallbackIdsRef.current.delete(itemId);
+        }
+      })();
+    },
+    [googleAccessToken]
+  );
 
   const mediaSignature = useMemo(
     () =>
@@ -381,7 +433,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
         const storageKey = getThumbStorageKey(item);
         let blob = await getCachedJobThumbnailBlob(storageKey);
-        if (!blob && item.jobId) {
+        if (!blob && shouldUseJobIdThumbFallback(item) && item.jobId) {
           blob = await getCachedJobThumbnailBlob(item.jobId);
         }
         if (cancelled) return;
@@ -389,11 +441,9 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           const objUrl = URL.createObjectURL(blob);
           thumbEntriesRef.current.set(item.id, { url: objUrl, revocable: true });
           setThumbMap((curr) => ({ ...curr, [item.id]: objUrl }));
-          needsDirectExtractionRef.current.delete(item.id);
-        } else if (!existingEntry || needsDirectExtractionRef.current.has(item.id)) {
+        } else if (!existingEntry) {
           if (
             item.thumbnailLink &&
-            !needsDirectExtractionRef.current.has(item.id) &&
             !failedExternalUrlsRef.current.has(item.thumbnailLink)
           ) {
             thumbEntriesRef.current.set(item.id, { url: item.thumbnailLink, revocable: false });
@@ -408,9 +458,8 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
 
       for (const item of uncached) {
         if (cancelled) return;
-        const forceDirect = needsDirectExtractionRef.current.has(item.id);
         const attemptKey = `${item.id}:${googleAccessToken ? '1' : '0'}:${item.driveFileId || ''}:${item.serverUrl || ''}`;
-        if (!forceDirect && attemptedResolveRef.current.has(attemptKey)) continue;
+        if (attemptedResolveRef.current.has(attemptKey)) continue;
 
         let resolved = false;
         const storageKey = getThumbStorageKey(item);
@@ -420,7 +469,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           let sizeBytes: number | null = item.sizeBytes > 0 ? item.sizeBytes : null;
           let mimeType: string | null = item.mimeType || null;
 
-          if (!thumbUrl && !forceDirect) {
+          if (!thumbUrl) {
             const meta = await fetchDriveFileThumbMeta(item.driveFileId, googleAccessToken);
             if (cancelled) return;
             thumbUrl = meta?.thumbnailLink ?? null;
@@ -428,7 +477,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             mimeType = meta?.mimeType ?? mimeType;
           }
 
-          if (!forceDirect && thumbUrl && !failedExternalUrlsRef.current.has(thumbUrl)) {
+          if (thumbUrl && !failedExternalUrlsRef.current.has(thumbUrl)) {
             thumbEntriesRef.current.set(item.id, { url: thumbUrl, revocable: false });
             setThumbMap((curr) => (curr[item.id] ? curr : { ...curr, [item.id]: thumbUrl! }));
             resolved = true;
@@ -441,7 +490,6 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
             if (cancelled) return;
             if (extractedBlob) {
               await saveJobThumbnailBlob(storageKey, extractedBlob, true);
-              needsDirectExtractionRef.current.delete(item.id);
               resolved = true;
             }
           }
@@ -456,14 +504,12 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
           if (cancelled) return;
           if (extractedBlob) {
             await saveJobThumbnailBlob(storageKey, extractedBlob, true);
-            needsDirectExtractionRef.current.delete(item.id);
             resolved = true;
           }
         }
 
         if (!cancelled) {
           attemptedResolveRef.current.add(attemptKey);
-          needsDirectExtractionRef.current.delete(item.id);
           if (uncached.length > 1) {
             await new Promise<void>((r) => setTimeout(r, 120));
           }
@@ -475,7 +521,7 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [mediaSignature, googleAccessToken, fallbackTick]);
+  }, [mediaSignature, googleAccessToken]);
 
   // Load media URL for Preview Modal (on-demand HTTP Range streaming for Drive files)
   const previewAutoRetriedUrlRef = useRef<string | null>(null);
@@ -632,15 +678,73 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
   }, [previewItem, usePreviewSmooth, previewSmoothFailed, previewNativePlaying, effectivePreviewDuration]);
 
   useEffect(() => {
+    const onFullscreenChange = () => {
+      setGifFullscreenNative(
+        Boolean(
+          gifPreviewContainerRef.current &&
+            document.fullscreenElement === gifPreviewContainerRef.current
+        )
+      );
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewItem) {
+      setGifFullscreenOverlay(false);
+      if (
+        document.fullscreenElement &&
+        document.fullscreenElement === gifPreviewContainerRef.current
+      ) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    }
+  }, [previewItem]);
+
+  const toggleGifPreviewFullscreen = useCallback(async () => {
+    const el = gifPreviewContainerRef.current;
+    if (!el) return;
+    if (gifFullscreenNative || gifFullscreenOverlay) {
+      setGifFullscreenOverlay(false);
+      if (document.fullscreenElement === el) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    try {
+      if (typeof el.requestFullscreen === 'function') {
+        await el.requestFullscreen();
+        return;
+      }
+    } catch {
+      // Fallback to viewport overlay when native fullscreen is blocked (e.g., iframe)
+    }
+    setGifFullscreenOverlay(true);
+  }, [gifFullscreenNative, gifFullscreenOverlay]);
+
+  useEffect(() => {
     if (!previewItem || pendingDeleteItem) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (gifFullscreenOverlay || gifFullscreenNative) {
+          setGifFullscreenOverlay(false);
+          if (
+            document.fullscreenElement &&
+            document.fullscreenElement === gifPreviewContainerRef.current
+          ) {
+            void document.exitFullscreen().catch(() => {});
+          }
+          return;
+        }
         setPreviewItem(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [previewItem, pendingDeleteItem]);
+  }, [previewItem, pendingDeleteItem, gifFullscreenOverlay, gifFullscreenNative]);
 
   useEffect(() => {
     if (!pendingDeleteItem) return;
@@ -1368,12 +1472,47 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                 </div>
               ) : previewMediaUrl ? (
                 previewItem.isGif ? (
-                  <img
-                    src={previewMediaUrl}
-                    alt={previewItem.title}
-                    onError={handlePreviewStreamError}
-                    className="aspect-video w-full bg-black object-contain"
-                  />
+                  <div
+                    ref={gifPreviewContainerRef}
+                    data-testid="library-gif-fullscreen-container"
+                    className={
+                      isGifFullscreen
+                        ? 'fixed inset-0 z-[70] flex h-screen w-screen flex-col items-center justify-center bg-[#040712]'
+                        : 'relative bg-black'
+                    }
+                  >
+                    <img
+                      src={previewMediaUrl}
+                      alt={previewItem.title}
+                      onError={handlePreviewStreamError}
+                      className={
+                        isGifFullscreen
+                          ? 'h-full w-full bg-black object-contain'
+                          : 'aspect-video w-full bg-black object-contain'
+                      }
+                    />
+                    <button
+                      type="button"
+                      data-testid="library-gif-fullscreen-btn"
+                      onClick={() => void toggleGifPreviewFullscreen()}
+                      aria-label={
+                        isGifFullscreen ? 'Sair da tela cheia' : 'Abrir GIF em tela cheia'
+                      }
+                      className="absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-lg border border-indigo-300/30 bg-black/80 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 backdrop-blur-sm transition-colors hover:border-sky-400/70 hover:text-white"
+                    >
+                      {isGifFullscreen ? (
+                        <>
+                          <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
+                          Sair da tela cheia
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="h-3.5 w-3.5 text-sky-400" />
+                          Tela cheia
+                        </>
+                      )}
+                    </button>
+                  </div>
                 ) : usePreviewSmooth ? (
                   <SmoothVideoCanvas
                     key={`${previewItem.id}:${previewMediaUrl}:smooth`}
@@ -1483,7 +1622,30 @@ export const LibraryPage: React.FC<LibraryPageProps> = ({
                   </label>
                 </div>
               ) : (
-                <span className="text-xs text-slate-400">GIF animado</span>
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs text-slate-400">GIF animado</span>
+                  <button
+                    type="button"
+                    disabled={!previewMediaUrl}
+                    onClick={() => void toggleGifPreviewFullscreen()}
+                    aria-label={
+                      isGifFullscreen ? 'Sair da tela cheia' : 'Abrir GIF em tela cheia'
+                    }
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-indigo-300/[0.16] bg-[#101833] px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/60 hover:text-white disabled:opacity-45 whitespace-nowrap"
+                  >
+                    {isGifFullscreen ? (
+                      <>
+                        <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
+                        Sair da tela cheia
+                      </>
+                    ) : (
+                      <>
+                        <Maximize2 className="h-3.5 w-3.5 text-sky-400" />
+                        Tela cheia
+                      </>
+                    )}
+                  </button>
+                </div>
               )}
 
               <div className="flex flex-wrap items-center gap-2">

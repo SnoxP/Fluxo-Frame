@@ -15,6 +15,7 @@ import {
   Pause,
   Play,
   Repeat,
+  RotateCcw,
   Scissors,
   ShieldCheck,
 } from 'lucide-react';
@@ -34,6 +35,7 @@ import {
   captureFirstFrameFromVideoElement,
   getCachedJobThumbnailBlob,
   getSettledThumbnailStatus,
+  isGifResultMedia,
   isImageBlobNearBlack,
   saveJobThumbnailBlob,
   shouldAttemptPlayerThumbCapture,
@@ -41,6 +43,7 @@ import {
 import {
   PLAYBACK_SPEED_OPTIONS,
   buildOutputFileNameWithFps,
+  canCompareJobMedia,
   clampPlaybackSpeed,
   evaluateComparePlaybackSync,
   formatMultiplierLabel,
@@ -52,6 +55,7 @@ import {
   isInterpolationInProgress,
   normalizeTrimRange,
   resolveCompareEndAction,
+  resolveCompareLayoutMode,
 } from '../utils/interpolation';
 import {
   type SmoothFrameCache,
@@ -184,6 +188,7 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   onMediaError,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const gifContainerRef = useRef<HTMLDivElement>(null);
   const capturedKeyRef = useRef<string | null>(null);
   const capturingRef = useRef(false);
   const rafTimerRef = useRef<number | null>(null);
@@ -196,6 +201,9 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
   const [stalledDetected, setStalledDetected] = useState(false);
   const [smoothFallbackFailed, setSmoothFallbackFailed] = useState(false);
   const [isNativePlaying, setIsNativePlaying] = useState(false);
+  const [isGifNativeFullscreen, setIsGifNativeFullscreen] = useState(false);
+  const [isGifOverlayFullscreen, setIsGifOverlayFullscreen] = useState(false);
+  const isGifFullscreen = isGifNativeFullscreen || isGifOverlayFullscreen;
 
   const captureKey = `${jobId}:${mediaUrl}`;
 
@@ -379,15 +387,71 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
     }
   }, []);
 
+  useEffect(() => {
+    if (!isGif) return;
+    const onFullscreenChange = () => {
+      setIsGifNativeFullscreen(
+        Boolean(gifContainerRef.current && document.fullscreenElement === gifContainerRef.current)
+      );
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsGifOverlayFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onKeyDown);
+      if (document.fullscreenElement && document.fullscreenElement === gifContainerRef.current) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    };
+  }, [isGif]);
+
+  const toggleGifFullscreen = useCallback(async () => {
+    const el = gifContainerRef.current;
+    if (!el) return;
+    if (isGifFullscreen) {
+      setIsGifOverlayFullscreen(false);
+      if (document.fullscreenElement === el) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    try {
+      if (typeof el.requestFullscreen === 'function') {
+        await el.requestFullscreen();
+        return;
+      }
+    } catch {
+      // Fallback to full-viewport overlay when native fullscreen is blocked (e.g., iframe)
+    }
+    setIsGifOverlayFullscreen(true);
+  }, [isGifFullscreen]);
+
   if (isGif) {
     return (
-      <div className="relative bg-black">
+      <div
+        ref={gifContainerRef}
+        data-testid="gif-player-container"
+        className={
+          isGifFullscreen
+            ? 'fixed inset-0 z-50 flex h-screen w-screen flex-col items-center justify-center bg-[#040712]'
+            : 'relative bg-black'
+        }
+      >
         <img
           src={mediaUrl}
           alt={title}
           onLoad={handleCaptureGifFirstFrame}
           onError={() => onMediaError?.(mediaUrl)}
-          className="aspect-video w-full bg-black object-contain"
+          className={
+            isGifFullscreen
+              ? 'h-full w-full bg-black object-contain'
+              : 'aspect-video w-full bg-black object-contain'
+          }
         />
         {fpsLabel && (
           <span
@@ -398,6 +462,25 @@ const SingleMediaPlayer = memo<SingleMediaPlayerProps>(({
             {fpsLabel}
           </span>
         )}
+        <button
+          type="button"
+          data-testid="gif-fullscreen-btn"
+          onClick={() => void toggleGifFullscreen()}
+          aria-label={isGifFullscreen ? 'Sair da tela cheia' : 'Abrir GIF em tela cheia'}
+          className="absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-md border border-indigo-300/30 bg-black/80 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 backdrop-blur-sm transition-colors hover:border-sky-400/70 hover:text-white"
+        >
+          {isGifFullscreen ? (
+            <>
+              <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
+              Sair da tela cheia
+            </>
+          ) : (
+            <>
+              <Maximize2 className="h-3.5 w-3.5 text-sky-400" />
+              Tela cheia
+            </>
+          )}
+        </button>
       </div>
     );
   }
@@ -554,6 +637,7 @@ interface CompareVideoLayersProps {
   onWaiting: () => void;
   onPlaying: () => void;
   onMasterEnded: () => void;
+  onMediaError?: (mediaUrl: string) => void;
 }
 
 const CompareVideoLayers = memo<CompareVideoLayersProps>(({
@@ -569,6 +653,7 @@ const CompareVideoLayers = memo<CompareVideoLayersProps>(({
   onWaiting,
   onPlaying,
   onMasterEnded,
+  onMediaError,
 }) => (
   <>
     <video
@@ -576,14 +661,17 @@ const CompareVideoLayers = memo<CompareVideoLayersProps>(({
       src={effectiveResultUrl}
       muted
       playsInline
-      preload="metadata"
+      preload="auto"
       disablePictureInPicture
       onCanPlay={onCanPlay}
+      onCanPlayThrough={onCanPlay}
       onLoadedMetadata={onCanPlay}
       onSeeked={onCanPlay}
       onWaiting={onWaiting}
+      onStalled={onWaiting}
       onPlaying={onPlaying}
       onEnded={onMasterEnded}
+      onError={() => onMediaError?.(effectiveResultUrl)}
       className="h-full w-full object-contain pointer-events-none"
     />
     <div
@@ -595,13 +683,16 @@ const CompareVideoLayers = memo<CompareVideoLayersProps>(({
         src={effectiveSourceUrl}
         muted
         playsInline
-        preload="metadata"
+        preload="auto"
         disablePictureInPicture
         onCanPlay={onCanPlay}
+        onCanPlayThrough={onCanPlay}
         onLoadedMetadata={onCanPlay}
         onSeeked={onCanPlay}
         onWaiting={onWaiting}
+        onStalled={onWaiting}
         onPlaying={onPlaying}
+        onError={() => onMediaError?.(effectiveSourceUrl)}
         className="h-full w-full object-contain"
       />
     </div>
@@ -631,6 +722,7 @@ interface CompareMonitorPlayerProps {
   targetFps: number;
   effectiveResultUrl: string;
   effectiveSourceUrl: string;
+  onMediaError?: (mediaUrl: string) => void;
 }
 
 const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
@@ -640,6 +732,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   targetFps,
   effectiveResultUrl,
   effectiveSourceUrl,
+  onMediaError,
 }) => {
   const origVideoRef = useRef<HTMLVideoElement>(null);
   const interpVideoRef = useRef<HTMLVideoElement>(null);
@@ -654,6 +747,8 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
   const compareTimeRef = useRef(0);
   const splitPctRef = useRef(50);
   const playingRef = useRef(false);
+  const syncSeqRef = useRef(0);
+  const pausedForBufferRef = useRef(false);
 
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [isOverlayFullscreen, setIsOverlayFullscreen] = useState(false);
@@ -910,14 +1005,63 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     setIsOverlayFullscreen(true);
   };
 
+  const waitForBothVideosReady = useCallback(
+    (v1: HTMLVideoElement, v2: HTMLVideoElement, seq: number, timeoutMs = 600): Promise<boolean> => {
+      const isReady = () =>
+        !v1.seeking && !v2.seeking && v1.readyState >= 3 && v2.readyState >= 3;
+      if (isReady()) {
+        return Promise.resolve(true);
+      }
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          for (const ev of ['seeked', 'canplay', 'canplaythrough', 'loadeddata'] as const) {
+            v1.removeEventListener(ev, check);
+            v2.removeEventListener(ev, check);
+          }
+        };
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(ok);
+        };
+        const check = () => {
+          if (syncSeqRef.current !== seq) {
+            finish(false);
+            return;
+          }
+          if (isReady()) {
+            finish(true);
+          }
+        };
+        const timer = setTimeout(() => {
+          if (syncSeqRef.current !== seq) {
+            finish(false);
+            return;
+          }
+          finish(!v1.seeking && !v2.seeking && v1.readyState >= 2 && v2.readyState >= 2);
+        }, timeoutMs);
+        for (const ev of ['seeked', 'canplay', 'canplaythrough', 'loadeddata'] as const) {
+          v1.addEventListener(ev, check);
+          v2.addEventListener(ev, check);
+        }
+      });
+    },
+    []
+  );
+
   const syncPlayState = useCallback(async (shouldPlay: boolean) => {
     if (useSmoothCompare) return;
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (!v1 || !v2) return;
     const rate = playbackSpeedRef.current;
+    const mySeq = ++syncSeqRef.current;
 
     if (!shouldPlay) {
+      pausedForBufferRef.current = false;
       clearWaitingTimer();
       setIsBuffering(false);
       v1.pause();
@@ -927,7 +1071,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       v1.playbackRate = rate;
       v2.playbackRate = rate;
       if (Number.isFinite(v2.currentTime)) {
-        if (Math.abs(v1.currentTime - v2.currentTime) > 0.04) {
+        if (Math.abs(v1.currentTime - v2.currentTime) > 0.02) {
           v1.currentTime = v2.currentTime;
         }
         compareTimeRef.current = v2.currentTime;
@@ -937,23 +1081,47 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       return;
     }
 
-    if (v1.readyState < 2 || v2.readyState < 2) {
-      setIsBuffering(true);
-      v1.load();
-      v2.load();
-      return;
+    if (v1.readyState === 0) v1.load();
+    if (v2.readyState === 0) v2.load();
+
+    const needsAlign =
+      Number.isFinite(v2.currentTime) && Math.abs(v1.currentTime - v2.currentTime) > 0.025;
+    const needsBarrier =
+      needsAlign || v1.seeking || v2.seeking || v1.readyState < 3 || v2.readyState < 3;
+
+    if (needsBarrier) {
+      // Pause both during alignment/buffering so neither decoder runs ahead of the other
+      if (!v1.paused) v1.pause();
+      if (!v2.paused) v2.pause();
+      if (v1.readyState < 3 || v2.readyState < 3) {
+        setIsBuffering(true);
+      }
+      if (needsAlign && Number.isFinite(v2.currentTime)) {
+        lastSyncSeekAtRef.current = performance.now();
+        v1.currentTime = v2.currentTime;
+      }
+      const ready = await waitForBothVideosReady(v1, v2, mySeq, 650);
+      if (syncSeqRef.current !== mySeq || !playingRef.current) return;
+      if (!ready || v1.readyState < 2 || v2.readyState < 2) {
+        pausedForBufferRef.current = true;
+        setIsBuffering(true);
+        return;
+      }
+      if (Number.isFinite(v2.currentTime) && Math.abs(v1.currentTime - v2.currentTime) > 0.025) {
+        lastSyncSeekAtRef.current = performance.now();
+        v1.currentTime = v2.currentTime;
+        await waitForBothVideosReady(v1, v2, mySeq, 350);
+        if (syncSeqRef.current !== mySeq || !playingRef.current) return;
+      }
     }
 
+    pausedForBufferRef.current = false;
     clearWaitingTimer();
     setIsBuffering(false);
     v1.defaultPlaybackRate = rate;
     v2.defaultPlaybackRate = rate;
     v1.playbackRate = rate;
     v2.playbackRate = rate;
-    if (Math.abs(v1.currentTime - v2.currentTime) > 0.25 && !v1.seeking && !v2.seeking) {
-      lastSyncSeekAtRef.current = performance.now();
-      v1.currentTime = v2.currentTime;
-    }
     lastInterpProgressRef.current = { time: v2.currentTime, wallMs: performance.now() };
     try {
       await Promise.all([
@@ -963,13 +1131,15 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     } catch {
       // Autoplay or transient seek interruption
     }
-  }, [clearWaitingTimer, useSmoothCompare]);
+  }, [clearWaitingTimer, useSmoothCompare, waitForBothVideosReady]);
 
   useEffect(() => {
     applySpeedToCompareVideos(playbackSpeed);
   }, [playbackSpeed, applySpeedToCompareVideos]);
 
   useEffect(() => {
+    syncSeqRef.current += 1;
+    pausedForBufferRef.current = false;
     compareTimeRef.current = 0;
     setCompareTime(0);
     setSyncDriftMs(0);
@@ -999,9 +1169,12 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     if (!v1 || !v2) return;
+    const mySeq = ++syncSeqRef.current;
     const rate = playbackSpeedRef.current;
     clearWaitingTimer();
-    setIsBuffering(false);
+    pausedForBufferRef.current = false;
+    v1.pause();
+    v2.pause();
     lastSyncSeekAtRef.current = performance.now();
     lastInterpProgressRef.current = { time: 0, wallMs: performance.now() };
     playingRef.current = true;
@@ -1015,21 +1188,38 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     compareTimeRef.current = 0;
     setCompareTime(0);
     setSyncDriftMs(0);
+
+    // Wait until BOTH decoders finish seeking back to keyframe 0 before starting playback together
+    const ready = await waitForBothVideosReady(v1, v2, mySeq, 500);
+    if (syncSeqRef.current !== mySeq || !playingRef.current) return;
+    if (!ready) {
+      pausedForBufferRef.current = true;
+      setIsBuffering(true);
+      return;
+    }
+    setIsBuffering(false);
+    lastInterpProgressRef.current = { time: 0, wallMs: performance.now() };
     try {
       await Promise.all([v2.play(), v1.play()]);
     } catch {
       // handleVideoCanPlay resumes if either decoder needs a moment after seeking to 0
     }
-  }, [clearWaitingTimer]);
+  }, [clearWaitingTimer, waitForBothVideosReady]);
 
-  // High-precision 60ms sync + stall watchdog when using native compare <video> elements
+  // 60Hz RAF sync + coupled buffer guard + stall watchdog for native compare <video> elements
   useEffect(() => {
     if (!playing || useSmoothCompare) return;
+    let rafId = 0;
+    let lastUiUpdateMs = 0;
 
-    const timerId = setInterval(() => {
+    const tick = () => {
+      if (!playingRef.current) return;
       const v1 = origVideoRef.current;
       const v2 = interpVideoRef.current;
-      if (!v1 || !v2) return;
+      if (!v1 || !v2) {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
 
       const endAction = resolveCompareEndAction({
         loopEnabled: loopEnabledRef.current,
@@ -1040,16 +1230,33 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       });
       if (endAction === 'restart') {
         void restartCompareLoop();
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      // Coupled buffer guard: if either stream starves while the other plays, pause both until ready
+      if ((v1.readyState < 3 || v2.readyState < 3) && !v1.ended && !v2.ended) {
+        if (!v1.paused) v1.pause();
+        if (!v2.paused) v2.pause();
+        pausedForBufferRef.current = true;
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      if (pausedForBufferRef.current) {
+        if (!v1.seeking && !v2.seeking && v1.readyState >= 3 && v2.readyState >= 3) {
+          pausedForBufferRef.current = false;
+          void syncPlayState(true);
+        }
+        rafId = requestAnimationFrame(tick);
         return;
       }
 
       if ((v2.paused || v1.paused) && !v2.ended && !v1.ended) {
-        if (!v1.seeking && !v2.seeking && v1.readyState >= 2 && v2.readyState >= 2) {
-          void Promise.all([
-            v2.paused ? v2.play() : Promise.resolve(),
-            v1.paused ? v1.play() : Promise.resolve(),
-          ]).catch(() => {});
+        if (!v1.seeking && !v2.seeking && v1.readyState >= 3 && v2.readyState >= 3) {
+          void syncPlayState(true);
         }
+        rafId = requestAnimationFrame(tick);
         return;
       }
 
@@ -1087,18 +1294,32 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       if (sync.action === 'seek' && sync.targetTime !== undefined) {
         lastSyncSeekAtRef.current = nowMs;
         v1.playbackRate = sync.playbackRate;
-        v1.currentTime = sync.targetTime;
+        const dur = Number.isFinite(v2.duration) && v2.duration > 0 ? v2.duration : compareDuration;
+        // Small 1-frame predictive lead compensates seek decode latency so v1 lands right on v2
+        const leadTarget =
+          dur > 0
+            ? Math.min(dur, sync.targetTime + 0.016 * baseRate)
+            : sync.targetTime + 0.016 * baseRate;
+        v1.currentTime = leadTarget;
       } else if (Math.abs(v1.playbackRate - sync.playbackRate) > 0.001) {
         v1.playbackRate = sync.playbackRate;
       }
 
       compareTimeRef.current = v2.currentTime;
-      setCompareTime(v2.currentTime);
-      setSyncDriftMs(Math.round(Math.abs(v1.currentTime - v2.currentTime) * 1000));
-    }, 60);
+      if (nowMs - lastUiUpdateMs >= 50) {
+        lastUiUpdateMs = nowMs;
+        setCompareTime(v2.currentTime);
+        setSyncDriftMs(Math.round(Math.abs(v1.currentTime - v2.currentTime) * 1000));
+      }
 
-    return () => clearInterval(timerId);
-  }, [playing, useSmoothCompare, compareDuration, restartCompareLoop]);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [playing, useSmoothCompare, compareDuration, restartCompareLoop, syncPlayState]);
 
   const compareThumbCapturedKeyRef = useRef<string | null>(null);
   const compareThumbCapturingRef = useRef(false);
@@ -1150,32 +1371,42 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     if (v2.readyState >= 2 && v2.paused && !playingRef.current) {
       tryCaptureCompareThumb();
     }
-    if (v1.readyState >= 2 && v2.readyState >= 2) {
+    if (v1.readyState >= 3 && v2.readyState >= 3 && !v1.seeking && !v2.seeking) {
       clearWaitingTimer();
       setIsBuffering(false);
-      if (playingRef.current && (v1.paused || v2.paused)) {
+      if (playingRef.current && (v1.paused || v2.paused || pausedForBufferRef.current)) {
+        pausedForBufferRef.current = false;
         void syncPlayState(true);
       }
     }
   }, [clearWaitingTimer, syncPlayState, tryCaptureCompareThumb]);
 
   const handleVideoWaiting = useCallback(() => {
-    if (!playingRef.current || waitingTimerRef.current) return;
+    if (!playingRef.current) return;
+    const v1 = origVideoRef.current;
+    const v2 = interpVideoRef.current;
+    if (v1 && v2 && (v1.readyState < 3 || v2.readyState < 3)) {
+      // Immediately pause the partner video so buffering on one stream never creates drift
+      if (!v1.paused) v1.pause();
+      if (!v2.paused) v2.pause();
+      pausedForBufferRef.current = true;
+    }
+    if (waitingTimerRef.current) return;
     waitingTimerRef.current = setTimeout(() => {
       waitingTimerRef.current = null;
-      const v1 = origVideoRef.current;
-      const v2 = interpVideoRef.current;
-      if (v1 && v2 && playingRef.current && (v1.readyState < 3 || v2.readyState < 3)) {
+      const cur1 = origVideoRef.current;
+      const cur2 = interpVideoRef.current;
+      if (cur1 && cur2 && playingRef.current && (cur1.readyState < 3 || cur2.readyState < 3)) {
         setIsBuffering(true);
       }
-    }, 400);
+    }, 150);
   }, []);
 
   const handleVideoPlaying = useCallback(() => {
     clearWaitingTimer();
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
-    if (v1 && v2 && v1.readyState >= 2 && v2.readyState >= 2) {
+    if (v1 && v2 && v1.readyState >= 3 && v2.readyState >= 3) {
       setIsBuffering(false);
     }
   }, [clearWaitingTimer]);
@@ -1195,6 +1426,8 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     const v1 = origVideoRef.current;
     const v2 = interpVideoRef.current;
     const rate = playbackSpeedRef.current;
+    syncSeqRef.current += 1;
+    pausedForBufferRef.current = false;
     clearWaitingTimer();
     playingRef.current = false;
     setPlaying(false);
@@ -1227,6 +1460,10 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
     const rate = playbackSpeedRef.current;
     lastSyncSeekAtRef.current = performance.now();
     lastInterpProgressRef.current = { time: nextTime, wallMs: performance.now() };
+    if (v1 && v2 && playingRef.current) {
+      v1.pause();
+      v2.pause();
+    }
     if (v2) {
       v2.playbackRate = rate;
       v2.currentTime = nextTime;
@@ -1235,7 +1472,10 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
       v1.playbackRate = rate;
       v1.currentTime = nextTime;
     }
-  }, [useSmoothCompare, drawSmoothCompareFrame]);
+    if (playingRef.current) {
+      void syncPlayState(true);
+    }
+  }, [useSmoothCompare, drawSmoothCompareFrame, syncPlayState]);
 
   const updateSplitFromPointer = (clientX: number) => {
     const box = compareBoxRef.current;
@@ -1312,6 +1552,7 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
             onWaiting={handleVideoWaiting}
             onPlaying={handleVideoPlaying}
             onMasterEnded={handleMasterEnded}
+            onMediaError={onMediaError}
           />
         )}
       </div>
@@ -1447,6 +1688,318 @@ const CompareMonitorPlayer = memo<CompareMonitorPlayerProps>(({
 });
 CompareMonitorPlayer.displayName = 'CompareMonitorPlayer';
 
+function appendRestartTick(url: string, tick: number): string {
+  if (tick <= 0) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}gr=${tick}`;
+}
+
+interface SideBySideComparePlayerProps {
+  title: string;
+  sourceFps: number;
+  targetFps: number;
+  sourceIsGif: boolean;
+  resultIsGif: boolean;
+  effectiveSourceUrl: string;
+  effectiveResultUrl: string;
+  seamlessLoop?: boolean;
+  onMediaError?: (mediaUrl: string) => void;
+}
+
+const SideBySideComparePlayer = memo<SideBySideComparePlayerProps>(({
+  title,
+  sourceFps,
+  targetFps,
+  sourceIsGif,
+  resultIsGif,
+  effectiveSourceUrl,
+  effectiveResultUrl,
+  seamlessLoop = true,
+  onMediaError,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const origVideoRef = useRef<HTMLVideoElement>(null);
+  const interpVideoRef = useRef<HTMLVideoElement>(null);
+
+  const hasVideoPane = !sourceIsGif || !resultIsGif;
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isOverlayFullscreen, setIsOverlayFullscreen] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [loopEnabled, setLoopEnabled] = useState(() => Boolean(seamlessLoop || sourceIsGif || resultIsGif));
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [gifRestartTick, setGifRestartTick] = useState(0);
+  const isFullscreen = isNativeFullscreen || isOverlayFullscreen;
+
+  const sourceRenderUrl = useMemo(
+    () => (sourceIsGif ? appendRestartTick(effectiveSourceUrl, gifRestartTick) : effectiveSourceUrl),
+    [sourceIsGif, effectiveSourceUrl, gifRestartTick]
+  );
+  const resultRenderUrl = useMemo(
+    () => (resultIsGif ? appendRestartTick(effectiveResultUrl, gifRestartTick) : effectiveResultUrl),
+    [resultIsGif, effectiveResultUrl, gifRestartTick]
+  );
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsNativeFullscreen(
+        Boolean(containerRef.current && document.fullscreenElement === containerRef.current)
+      );
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOverlayFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onKeyDown);
+      origVideoRef.current?.pause();
+      interpVideoRef.current?.pause();
+      if (document.fullscreenElement && document.fullscreenElement === containerRef.current) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const rate = clampPlaybackSpeed(playbackSpeed);
+    if (origVideoRef.current) {
+      origVideoRef.current.defaultPlaybackRate = rate;
+      origVideoRef.current.playbackRate = rate;
+    }
+    if (interpVideoRef.current) {
+      interpVideoRef.current.defaultPlaybackRate = rate;
+      interpVideoRef.current.playbackRate = rate;
+    }
+  }, [playbackSpeed, sourceRenderUrl, resultRenderUrl]);
+
+  const toggleFullscreen = useCallback(async () => {
+    const el = containerRef.current;
+    if (!el) return;
+    if (isFullscreen) {
+      setIsOverlayFullscreen(false);
+      if (document.fullscreenElement === el) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+    try {
+      if (typeof el.requestFullscreen === 'function') {
+        await el.requestFullscreen();
+        return;
+      }
+    } catch {
+      // Fallback to viewport overlay when native fullscreen is blocked (e.g., iframe)
+    }
+    setIsOverlayFullscreen(true);
+  }, [isFullscreen]);
+
+  const togglePlayAll = useCallback(async () => {
+    const videos = [origVideoRef.current, interpVideoRef.current].filter(
+      (v): v is HTMLVideoElement => Boolean(v)
+    );
+    if (videos.length === 0) return;
+    const nextPlay = !playing;
+    setPlaying(nextPlay);
+    if (!nextPlay) {
+      for (const v of videos) v.pause();
+      return;
+    }
+    const rate = clampPlaybackSpeed(playbackSpeed);
+    for (const v of videos) {
+      v.defaultPlaybackRate = rate;
+      v.playbackRate = rate;
+      if (v.ended) v.currentTime = 0;
+    }
+    await Promise.all(videos.map((v) => v.play().catch(() => {})));
+  }, [playing, playbackSpeed]);
+
+  const restartBoth = useCallback(async () => {
+    if (sourceIsGif || resultIsGif) {
+      setGifRestartTick((t) => t + 1);
+    }
+    const videos = [origVideoRef.current, interpVideoRef.current].filter(
+      (v): v is HTMLVideoElement => Boolean(v)
+    );
+    if (videos.length > 0) {
+      const rate = clampPlaybackSpeed(playbackSpeed);
+      for (const v of videos) {
+        v.playbackRate = rate;
+        v.currentTime = 0;
+      }
+      setPlaying(true);
+      await Promise.all(videos.map((v) => v.play().catch(() => {})));
+    }
+  }, [sourceIsGif, resultIsGif, playbackSpeed]);
+
+  return (
+    <div
+      ref={containerRef}
+      data-testid="video-side-by-side-compare"
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-50 flex h-screen w-screen flex-col bg-[#040712]'
+          : 'flex flex-col bg-black'
+      }
+    >
+      <div
+        className={`grid grid-cols-1 gap-1 bg-indigo-950/35 md:grid-cols-2 ${
+          isFullscreen ? 'flex-1 min-h-0' : ''
+        }`}
+      >
+        <div
+          className={`relative bg-black flex items-center justify-center overflow-hidden ${
+            isFullscreen ? 'h-full min-h-0' : 'aspect-video'
+          }`}
+        >
+          {sourceIsGif ? (
+            <img
+              src={sourceRenderUrl}
+              alt={`Original: ${title}`}
+              onError={() => onMediaError?.(effectiveSourceUrl)}
+              className="h-full w-full bg-black object-contain"
+            />
+          ) : (
+            <video
+              ref={origVideoRef}
+              src={sourceRenderUrl}
+              muted
+              loop={loopEnabled}
+              playsInline
+              preload="auto"
+              onPlay={() => setPlaying(true)}
+              onPause={() => {
+                if (!interpVideoRef.current || interpVideoRef.current.paused) {
+                  setPlaying(false);
+                }
+              }}
+              onError={() => onMediaError?.(effectiveSourceUrl)}
+              className="h-full w-full bg-black object-contain"
+            />
+          )}
+          <span className="pointer-events-none absolute left-2.5 top-2.5 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+            Original · {sourceFps} fps{sourceIsGif ? ' (GIF)' : ''}
+          </span>
+        </div>
+
+        <div
+          className={`relative bg-black flex items-center justify-center overflow-hidden ${
+            isFullscreen ? 'h-full min-h-0' : 'aspect-video'
+          }`}
+        >
+          {resultIsGif ? (
+            <img
+              src={resultRenderUrl}
+              alt={`Interpolado: ${title}`}
+              onError={() => onMediaError?.(effectiveResultUrl)}
+              className="h-full w-full bg-black object-contain"
+            />
+          ) : (
+            <video
+              ref={interpVideoRef}
+              src={resultRenderUrl}
+              muted
+              loop={loopEnabled}
+              playsInline
+              preload="auto"
+              onPlay={() => setPlaying(true)}
+              onPause={() => {
+                if (!origVideoRef.current || origVideoRef.current.paused) {
+                  setPlaying(false);
+                }
+              }}
+              onError={() => onMediaError?.(effectiveResultUrl)}
+              className="h-full w-full bg-black object-contain"
+            />
+          )}
+          <span className="pointer-events-none absolute right-2.5 top-2.5 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+            Interpolado · {resultIsGif ? Math.min(50, targetFps) : targetFps} fps{resultIsGif ? ' (GIF)' : ''}
+          </span>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-white/[0.06] bg-[#0D131F] px-4 py-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
+          {hasVideoPane && (
+            <button
+              type="button"
+              onClick={() => void togglePlayAll()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#141B29] px-3 py-1.5 text-xs text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white"
+            >
+              {playing ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+              {playing ? 'Pausar' : 'Reproduzir'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void restartBoth()}
+            className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#141B29] px-2.5 py-1.5 text-[11px] text-slate-300 transition-colors hover:border-sky-400/60 hover:text-white"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Reiniciar
+          </button>
+          {hasVideoPane && (
+            <>
+              <button
+                type="button"
+                aria-pressed={loopEnabled}
+                onClick={() => setLoopEnabled((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  loopEnabled
+                    ? 'border-sky-400/60 bg-sky-500/15 text-sky-200 hover:border-sky-300/80 hover:text-white'
+                    : 'border-white/[0.08] bg-[#141B29] text-slate-400 hover:border-white/[0.2] hover:text-white'
+                }`}
+              >
+                <Repeat className={`h-3 w-3 ${loopEnabled ? 'text-sky-300' : 'text-slate-400'}`} />
+                Loop
+              </button>
+              <label className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#141B29] px-2 py-1 text-[11px] text-slate-300">
+                <Gauge className="h-3 w-3 text-sky-400 shrink-0" aria-hidden="true" />
+                <span className="sr-only">Velocidade da comparação</span>
+                <select
+                  aria-label="Velocidade da comparação"
+                  value={playbackSpeed}
+                  onChange={(e) => setPlaybackSpeed(clampPlaybackSpeed(Number(e.target.value)))}
+                  className="bg-transparent font-mono text-[11px] font-semibold text-white tabular-nums focus:outline-none cursor-pointer"
+                >
+                  {PLAYBACK_SPEED_OPTIONS.map((spd) => (
+                    <option key={spd} value={spd} className="bg-[#0D131F] text-white">
+                      {formatPlaybackSpeedLabel(spd)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </>
+          )}
+        </div>
+
+        <button
+          type="button"
+          data-testid="side-by-side-fullscreen-btn"
+          onClick={() => void toggleFullscreen()}
+          aria-label={isFullscreen ? 'Sair da tela cheia' : 'Abrir comparação em tela cheia'}
+          className="inline-flex items-center gap-1.5 rounded-md border border-indigo-300/[0.18] bg-[#141B29] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white whitespace-nowrap"
+        >
+          {isFullscreen ? (
+            <>
+              <Minimize2 className="h-3.5 w-3.5 text-sky-400" />
+              Sair da tela cheia
+            </>
+          ) : (
+            <>
+              <Maximize2 className="h-3.5 w-3.5 text-sky-400" />
+              Tela cheia
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+});
+SideBySideComparePlayer.displayName = 'SideBySideComparePlayer';
+
 export const VideoMonitor = memo<VideoMonitorProps>(({
   jobId,
   title,
@@ -1483,6 +2036,9 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   onReportError,
 }) => {
   const isInterpolating = isInterpolationInProgress(status, queuedForWorker);
+  const effectiveHasUploadedSource = Boolean(
+    hasUploadedSource || sourceDriveFileId || sourceUrl
+  );
   const effectiveHasUploadedResult = isInterpolating ? false : hasUploadedResult;
   const effectiveResultDriveFileId = isInterpolating ? undefined : resultDriveFileId;
 
@@ -1492,17 +2048,21 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   const [driveResultDownloadUrl, setDriveResultDownloadUrl] = useState<string | null>(null);
   const [driveResultLoading, setDriveResultLoading] = useState(false);
   const [driveSourceLoading, setDriveSourceLoading] = useState(false);
-  const [driveMediaError, setDriveMediaError] = useState<string | null>(null);
+  const [driveResultError, setDriveResultError] = useState<string | null>(null);
+  const [driveSourceError, setDriveSourceError] = useState<string | null>(null);
   const [driveReloadTick, setDriveReloadTick] = useState(0);
   const lastResultReloadTickRef = useRef(0);
   const lastSourceReloadTickRef = useRef(0);
   const autoRetriedStreamUrlRef = useRef<string | null>(null);
+  const reportedErrorUrlsRef = useRef<Set<string>>(new Set());
 
-  // Reset compare state when switching jobs
+  // Reset compare and error state when switching jobs
   useEffect(() => {
     setCompareMode(false);
-    setDriveMediaError(null);
+    setDriveResultError(null);
+    setDriveSourceError(null);
     autoRetriedStreamUrlRef.current = null;
+    reportedErrorUrlsRef.current.clear();
   }, [jobId]);
 
   useEffect(() => {
@@ -1571,7 +2131,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
       return () => {};
     }
 
-    setDriveMediaError(null);
+    setDriveResultError(null);
     setDriveResultLoading(true);
 
     (async () => {
@@ -1601,7 +2161,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
         if (active) {
           const msg =
             err instanceof Error ? err.message : 'Erro ao preparar streaming do Google Drive.';
-          setDriveMediaError(msg);
+          setDriveResultError(msg);
           onReportError?.(`Google Drive: ${msg}`, jobId);
           setDriveResultStreamUrl(null);
           setDriveResultDownloadUrl(null);
@@ -1647,7 +2207,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
       return () => {};
     }
 
-    setDriveMediaError(null);
+    setDriveSourceError(null);
     setDriveSourceLoading(true);
 
     (async () => {
@@ -1665,7 +2225,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
             err instanceof Error
               ? err.message
               : 'Erro ao preparar streaming do vídeo original no Google Drive.';
-          setDriveMediaError(msg);
+          setDriveSourceError(msg);
           onReportError?.(`Google Drive: ${msg}`, jobId);
           setDriveSourceStreamUrl(null);
         }
@@ -1692,18 +2252,25 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   const handleDriveMediaError = useCallback(
     (failedUrl: string) => {
       if (!failedUrl.includes('/api/drive/stream/')) return;
+      const isSourceFailure = Boolean(sourceDriveFileId && failedUrl.includes(sourceDriveFileId));
       if (autoRetriedStreamUrlRef.current !== failedUrl) {
         autoRetriedStreamUrlRef.current = failedUrl;
         invalidateDriveStreamTicket();
         setDriveReloadTick((t) => t + 1);
         return;
       }
+      if (reportedErrorUrlsRef.current.has(failedUrl)) return;
+      reportedErrorUrlsRef.current.add(failedUrl);
       void probeDriveStreamError(failedUrl).then((probe) => {
-        setDriveMediaError(probe.message);
+        if (isSourceFailure) {
+          setDriveSourceError(probe.message);
+        } else {
+          setDriveResultError(probe.message);
+        }
         onReportError?.(`Google Drive: ${probe.message}`, jobId);
       });
     },
-    [jobId, onReportError]
+    [jobId, onReportError, sourceDriveFileId]
   );
 
   const effectiveResultUrl = isInterpolating ? undefined : (securedResultUrl ?? driveResultStreamUrl ?? undefined);
@@ -1711,6 +2278,8 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
   const driveMediaLoading =
     (!isInterpolating && driveResultLoading) ||
     (driveSourceLoading && (compareMode || !effectiveHasUploadedResult));
+  const activeSingleMediaError =
+    !isInterpolating && effectiveHasUploadedResult ? driveResultError : driveSourceError;
 
   const hasRealResult = Boolean(!isInterpolating && effectiveHasUploadedResult && effectiveResultUrl);
   const hasPendingDriveAuth = Boolean(
@@ -1718,16 +2287,19 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
       !driveResultLoading &&
       !driveSourceLoading &&
       ((effectiveHasUploadedResult && effectiveResultDriveFileId && !effectiveResultUrl) ||
-        (hasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !effectiveHasUploadedResult))
+        (effectiveHasUploadedSource && sourceDriveFileId && !effectiveSourceUrl && !effectiveHasUploadedResult))
   );
   const sourceIsGif = isGifFileName(fileName);
-  const resultIsGif = codec === 'gif';
+  const resultIsGif = isGifResultMedia(codec, resultFileName);
   const hasAvailableSource = Boolean(
     effectiveSourceUrl || (sourceDriveFileId && googleAccessToken)
   );
-  const canCompareVideos = Boolean(
-    hasRealResult && hasUploadedSource && hasAvailableSource && !sourceIsGif && !resultIsGif
-  );
+  const canCompareVideos = canCompareJobMedia({
+    hasRealResult,
+    hasUploadedSource: effectiveHasUploadedSource,
+    hasAvailableSource,
+  });
+  const compareLayoutMode = resolveCompareLayoutMode(sourceIsGif, resultIsGif);
   const qa = useMemo(
     () =>
       getQualityAssuranceRecommendation({
@@ -1767,15 +2339,20 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
           </div>
         </div>
 
-        {(hasRealResult || (hasUploadedSource && effectiveSourceUrl) || effectiveResultDriveFileId) && (
+        {(hasRealResult || (effectiveHasUploadedSource && effectiveSourceUrl) || effectiveResultDriveFileId) && (
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {canCompareVideos && (
               <button
                 type="button"
+                data-testid="compare-toggle-btn"
                 onClick={() => setCompareMode((v) => !v)}
                 className="rounded-xl border border-indigo-300/[0.16] bg-[#101833]/90 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-sky-400/70 hover:text-white whitespace-nowrap"
               >
-                {compareMode ? 'Mostrar Só Saída' : 'Comparar Antes / Depois'}
+                {compareMode
+                  ? 'Mostrar Só Saída'
+                  : compareLayoutMode === 'side_by_side'
+                    ? 'Comparar Lado a Lado'
+                    : 'Comparar Antes / Depois'}
               </button>
             )}
 
@@ -1818,14 +2395,29 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
       >
         {compareMode && hasRealResult && effectiveResultUrl && canCompareVideos ? (
           effectiveSourceUrl ? (
-            <CompareMonitorPlayer
-              jobId={jobId}
-              durationSec={durationSec}
-              sourceFps={sourceFps}
-              targetFps={targetFps}
-              effectiveResultUrl={effectiveResultUrl}
-              effectiveSourceUrl={effectiveSourceUrl}
-            />
+            compareLayoutMode === 'side_by_side' ? (
+              <SideBySideComparePlayer
+                title={title}
+                sourceFps={sourceFps}
+                targetFps={targetFps}
+                sourceIsGif={sourceIsGif}
+                resultIsGif={resultIsGif}
+                effectiveSourceUrl={effectiveSourceUrl}
+                effectiveResultUrl={effectiveResultUrl}
+                seamlessLoop={seamlessLoop}
+                onMediaError={handleDriveMediaError}
+              />
+            ) : (
+              <CompareMonitorPlayer
+                jobId={jobId}
+                durationSec={durationSec}
+                sourceFps={sourceFps}
+                targetFps={targetFps}
+                effectiveResultUrl={effectiveResultUrl}
+                effectiveSourceUrl={effectiveSourceUrl}
+                onMediaError={handleDriveMediaError}
+              />
+            )
           ) : driveSourceLoading ? (
             <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-sky-400/30 bg-sky-500/12 text-sky-300">
@@ -1838,18 +2430,20 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
                 Streaming sob demanda (HTTP Range): baixa apenas os trechos assistidos.
               </p>
             </div>
-          ) : driveMediaError ? (
+          ) : driveSourceError ? (
             <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
               <AlertCircle className="h-8 w-8 text-rose-400" />
               <p className="mt-3 font-display text-sm font-semibold text-white">
                 Não foi possível ler o vídeo original do Google Drive
               </p>
-              <p className="mt-1 max-w-xs text-xs text-rose-300 leading-relaxed">{driveMediaError}</p>
+              <p className="mt-1 max-w-xs text-xs text-rose-300 leading-relaxed">{driveSourceError}</p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
                     autoRetriedStreamUrlRef.current = null;
+                    reportedErrorUrlsRef.current.clear();
+                    setDriveSourceError(null);
                     invalidateDriveStreamTicket();
                     setDriveReloadTick((t) => t + 1);
                   }}
@@ -1873,7 +2467,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               onMediaError={handleDriveMediaError}
             />
           )
-        ) : hasRealResult && effectiveResultUrl && !driveMediaError ? (
+        ) : hasRealResult && effectiveResultUrl && !driveResultError ? (
           <SingleMediaPlayer
             jobId={jobId}
             mediaUrl={effectiveResultUrl}
@@ -1898,18 +2492,21 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               Reprodução por partes (HTTP Range) sem baixar o vídeo inteiro nem encher o cache.
             </p>
           </div>
-        ) : driveMediaError ? (
+        ) : activeSingleMediaError ? (
           <div className="monitor-grid-bg flex aspect-video flex-col items-center justify-center px-6 py-8 text-center">
             <AlertCircle className="h-8 w-8 text-rose-400" />
             <p className="mt-3 font-display text-sm font-semibold text-white">
               Não foi possível ler o vídeo do Google Drive
             </p>
-            <p className="mt-1 max-w-xs text-xs text-rose-300 leading-relaxed">{driveMediaError}</p>
+            <p className="mt-1 max-w-xs text-xs text-rose-300 leading-relaxed">{activeSingleMediaError}</p>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
                 onClick={() => {
                   autoRetriedStreamUrlRef.current = null;
+                  reportedErrorUrlsRef.current.clear();
+                  setDriveResultError(null);
+                  setDriveSourceError(null);
                   invalidateDriveStreamTicket();
                   setDriveReloadTick((t) => t + 1);
                 }}
@@ -1951,7 +2548,7 @@ export const VideoMonitor = memo<VideoMonitorProps>(({
               </div>
             )}
           </div>
-        ) : hasUploadedSource && effectiveSourceUrl ? (
+        ) : effectiveHasUploadedSource && effectiveSourceUrl ? (
           <SingleMediaPlayer
             jobId={jobId}
             mediaUrl={effectiveSourceUrl}

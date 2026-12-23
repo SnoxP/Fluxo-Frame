@@ -41,7 +41,7 @@ export class ColabMcpError extends Error {
   }
 }
 
-export function isAiStudioOrPrivateUrl(rawUrl: string): boolean {
+export function isPrivateOrPreviewUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {

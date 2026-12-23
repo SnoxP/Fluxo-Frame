@@ -7,5 +7,9 @@ coverage/
 .env*
 !.env.example
 .data/
+.aistudio/
 firebase-applet-config.json
-
+firebase-blueprint.json
+metadata.json
+security_spec.md
+public/assets/aistudio/

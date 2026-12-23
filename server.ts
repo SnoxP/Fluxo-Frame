@@ -50,7 +50,7 @@ import {
   buildColabProcessCheckPython,
   buildDetachedColabLauncher,
   evaluateColabSilentWatchdog,
-  isAiStudioOrPrivateUrl,
+  isPrivateOrPreviewUrl,
   isReusableDeadlineOrTransientError,
   parseColabGpuInspectOutput,
   parseColabProcessCheckOutput,
@@ -1120,12 +1120,26 @@ async function startServer() {
       fileName?: string;
       fileSizeBytes?: number;
       reusedExistingDrive?: boolean;
+      onlyIfMissingSource?: boolean;
       importedToHistory?: boolean;
     };
 
     if (!isValidDriveId(body.driveFileId)) {
       return res.status(400).json({ error: 'ID do arquivo no Google Drive inválido.' });
     }
+
+    if (
+      body.onlyIfMissingSource &&
+      (job.status === 'completed' ||
+        job.hasUploadedResult ||
+        Boolean(job.resultDriveFileId) ||
+        Boolean(job.resultUrl) ||
+        Boolean(job.sourceDriveFileId) ||
+        Boolean(job.sourceUrl))
+    ) {
+      return res.json(job);
+    }
+
     const driveFileId = body.driveFileId.trim();
     const driveFolderId =
       typeof body.driveFolderId === 'string' && body.driveFolderId.trim()
@@ -2906,9 +2920,9 @@ async function startServer() {
     const customPublicUrl = typeof body.publicUrl === 'string' ? body.publicUrl.trim().replace(/\/+$/, '') : '';
     const serverPublicBase = resolvePublicBaseUrl(req);
     const resolvedApiBase =
-      customPublicUrl && !isAiStudioOrPrivateUrl(customPublicUrl)
+      customPublicUrl && !isPrivateOrPreviewUrl(customPublicUrl)
         ? customPublicUrl
-        : isAiStudioOrPrivateUrl(serverPublicBase)
+        : isPrivateOrPreviewUrl(serverPublicBase)
           ? DEFAULT_PRODUCTION_URL
           : serverPublicBase;
 
@@ -3060,6 +3074,11 @@ async function startServer() {
       trimEndSec: hydrateTrim.enabled ? hydrateTrim.endSec : undefined,
     });
 
+    const hydratedSourceDriveId = isValidDriveId(raw.sourceDriveFileId)
+      ? raw.sourceDriveFileId.trim()
+      : undefined;
+    const hydratedSourceUrl =
+      typeof raw.sourceUrl === 'string' && raw.sourceUrl.trim() ? raw.sourceUrl.trim() : undefined;
     const hydratedResultDriveId = isValidDriveId(raw.resultDriveFileId)
       ? raw.resultDriveFileId.trim()
       : undefined;
@@ -3078,15 +3097,15 @@ async function startServer() {
       title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 200) : 'Vídeo Salvo',
       fileName: typeof raw.fileName === 'string' && raw.fileName.trim() ? raw.fileName.trim().slice(0, 300) : 'video.mp4',
       fileSizeBytes: Math.max(0, Number(raw.fileSizeBytes) || 0),
-      hasUploadedSource: Boolean(raw.hasUploadedSource),
+      hasUploadedSource: Boolean(raw.hasUploadedSource) || Boolean(hydratedSourceDriveId) || Boolean(hydratedSourceUrl),
       hasUploadedResult: hydratedCompleted || Boolean(raw.hasUploadedResult),
       storageMode: raw.storageMode === 'google_drive' ? 'google_drive' : raw.storageMode === 'server' ? 'server' : undefined,
       driveFolderId: isValidDriveId(raw.driveFolderId) ? raw.driveFolderId.trim() : undefined,
-      sourceDriveFileId: isValidDriveId(raw.sourceDriveFileId) ? raw.sourceDriveFileId.trim() : undefined,
+      sourceDriveFileId: hydratedSourceDriveId,
       resultDriveFileId: hydratedResultDriveId,
       resultFileName: typeof raw.resultFileName === 'string' ? raw.resultFileName.slice(0, 300) : undefined,
       resultSizeBytes: typeof raw.resultSizeBytes === 'number' && raw.resultSizeBytes >= 0 ? raw.resultSizeBytes : undefined,
-      sourceUrl: typeof raw.sourceUrl === 'string' ? raw.sourceUrl : undefined,
+      sourceUrl: hydratedSourceUrl,
       resultUrl: hydratedResultUrl,
       isDemo: false,
       width,

@@ -32,7 +32,7 @@ import {
   buildColabWorkerSnippet,
   formatEta,
   getStageLabel,
-  isAiStudioUrl,
+  isEphemeralPreviewUrl,
   normalizeWorkerBaseUrls,
 } from '../utils/interpolation';
 import { buildColabSiteUrl } from '../utils/colabMcp';
@@ -142,9 +142,9 @@ export const ColabConnectModal: React.FC<ColabConnectModalProps> = ({
   );
 
   const effectiveAutoTargetUrl = useMemo(() => {
-    const customPublic = extraUrls.find((u) => !isAiStudioUrl(u));
+    const customPublic = extraUrls.find((u) => !isEphemeralPreviewUrl(u));
     if (customPublic) return customPublic;
-    return isAiStudioUrl(publicBaseUrl) ? DEFAULT_PRODUCTION_URL : publicBaseUrl;
+    return isEphemeralPreviewUrl(publicBaseUrl) ? DEFAULT_PRODUCTION_URL : publicBaseUrl;
   }, [extraUrls, publicBaseUrl]);
 
   if (!open) return null;

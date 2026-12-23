@@ -132,6 +132,51 @@ export function pickDriveThumbnailCandidates(
   return out;
 }
 
+export function isGifResultMedia(
+  codec?: string | null,
+  resultFileName?: string | null
+): boolean {
+  if (codec === 'gif') return true;
+  if (resultFileName && isGifFileName(resultFileName)) return true;
+  return false;
+}
+
+export function getLibraryThumbStorageKey(item: {
+  id: string;
+  driveFileId?: string;
+}): string {
+  if (item.driveFileId && item.driveFileId.trim()) {
+    return `drive_${item.driveFileId.trim()}`;
+  }
+  return item.id;
+}
+
+export function shouldUseJobIdThumbFallback(item: {
+  kind: 'uploaded' | 'interpolated';
+  driveFileId?: string;
+  jobId?: string;
+}): boolean {
+  if (!item.jobId) return false;
+  if (!item.driveFileId) return true;
+  return item.kind === 'interpolated';
+}
+
+export function matchesLibraryThumbUpdateKey(
+  item: {
+    id: string;
+    kind: 'uploaded' | 'interpolated';
+    driveFileId?: string;
+    jobId?: string;
+  },
+  updatedKey: string
+): boolean {
+  if (!updatedKey) return false;
+  if (getLibraryThumbStorageKey(item) === updatedKey) return true;
+  if (item.id === updatedKey) return true;
+  if (shouldUseJobIdThumbFallback(item) && item.jobId === updatedKey) return true;
+  return false;
+}
+
 const THUMB_DB_NAME = 'fluxoframe_thumbs_v1';
 const THUMB_DB_VERSION = 2;
 const THUMB_STORE_NAME = 'thumbnails';
@@ -539,37 +584,84 @@ export interface DriveFileThumbMeta {
   mimeType: string | null;
 }
 
+const inFlightDriveMetaRequests = new Map<string, Promise<DriveFileThumbMeta | null>>();
+const inFlightDriveExtractRequests = new Map<string, Promise<Blob | null>>();
+const failedDriveExtractCooldown = new Map<string, number>();
+const DRIVE_EXTRACT_FAILURE_COOLDOWN_MS = 2 * 60 * 1000;
+const DRIVE_THUMB_MAX_CONCURRENCY = 2;
+let activeDriveThumbExtractions = 0;
+const driveThumbQueue: Array<() => void> = [];
+
+function runWithDriveThumbSlot<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeDriveThumbExtractions += 1;
+      void task()
+        .then(resolve, reject)
+        .finally(() => {
+          activeDriveThumbExtractions = Math.max(0, activeDriveThumbExtractions - 1);
+          const next = driveThumbQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activeDriveThumbExtractions < DRIVE_THUMB_MAX_CONCURRENCY) {
+      start();
+    } else {
+      driveThumbQueue.push(start);
+    }
+  });
+}
+
+export function clearDriveThumbnailCooldown(fileId?: string): void {
+  if (fileId) {
+    failedDriveExtractCooldown.delete(fileId);
+  } else {
+    failedDriveExtractCooldown.clear();
+  }
+}
+
 export async function fetchDriveFileThumbMeta(
   fileId: string,
   accessToken: string
 ): Promise<DriveFileThumbMeta | null> {
   if (!fileId || !accessToken) return null;
-  try {
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=thumbnailLink,hasThumbnail,size,mimeType`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      }
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      thumbnailLink?: string;
-      hasThumbnail?: boolean;
-      size?: string;
-      mimeType?: string;
-    };
-    const parsedSize = data.size ? Number(data.size) : NaN;
-    return {
-      thumbnailLink:
-        data.thumbnailLink && typeof data.thumbnailLink === 'string'
-          ? data.thumbnailLink
-          : null,
-      sizeBytes: Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : null,
-      mimeType: typeof data.mimeType === 'string' ? data.mimeType : null,
-    };
-  } catch {
-    return null;
-  }
+  const cacheKey = fileId.trim();
+  const existing = inFlightDriveMetaRequests.get(cacheKey);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    try {
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cacheKey)}?fields=thumbnailLink,hasThumbnail,size,mimeType`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        thumbnailLink?: string;
+        hasThumbnail?: boolean;
+        size?: string;
+        mimeType?: string;
+      };
+      const parsedSize = data.size ? Number(data.size) : NaN;
+      return {
+        thumbnailLink:
+          data.thumbnailLink && typeof data.thumbnailLink === 'string'
+            ? data.thumbnailLink
+            : null,
+        sizeBytes: Number.isFinite(parsedSize) && parsedSize > 0 ? parsedSize : null,
+        mimeType: typeof data.mimeType === 'string' ? data.mimeType : null,
+      };
+    } catch {
+      return null;
+    } finally {
+      inFlightDriveMetaRequests.delete(cacheKey);
+    }
+  })();
+
+  inFlightDriveMetaRequests.set(cacheKey, promise);
+  return promise;
 }
 
 export async function fetchDriveThumbnailUrl(
@@ -581,6 +673,7 @@ export async function fetchDriveThumbnailUrl(
 }
 
 const MAX_FULL_DRIVE_THUMB_DOWNLOAD_BYTES = 30 * 1024 * 1024;
+const MAX_FULL_DRIVE_GIF_THUMB_BYTES = 25 * 1024 * 1024;
 const PARTIAL_DRIVE_THUMB_BYTES = 8 * 1024 * 1024;
 
 export async function extractFirstFrameFromDriveFile(
@@ -589,40 +682,86 @@ export async function extractFirstFrameFromDriveFile(
   opts?: { sizeBytes?: number | null; mimeType?: string | null; isGif?: boolean }
 ): Promise<Blob | null> {
   if (typeof URL === 'undefined' || !fileId || !accessToken) return null;
+  const cleanId = fileId.trim();
+  const isGif = Boolean(opts?.isGif);
+
+  // Skip downloading huge GIFs solely for a tiny card thumbnail
+  if (
+    isGif &&
+    typeof opts?.sizeBytes === 'number' &&
+    opts.sizeBytes > MAX_FULL_DRIVE_GIF_THUMB_BYTES
+  ) {
+    return null;
+  }
+
+  const failedAt = failedDriveExtractCooldown.get(cleanId);
+  if (failedAt && Date.now() - failedAt < DRIVE_EXTRACT_FAILURE_COOLDOWN_MS) {
+    return null;
+  }
+
+  const existingInFlight = inFlightDriveExtractRequests.get(cleanId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
   const usePartial =
     typeof opts?.sizeBytes === 'number' &&
     opts.sizeBytes > MAX_FULL_DRIVE_THUMB_DOWNLOAD_BYTES &&
-    !opts?.isGif;
+    !isGif;
 
-  try {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${accessToken}`,
-    };
-    if (usePartial) {
-      headers.Range = `bytes=0-${PARTIAL_DRIVE_THUMB_BYTES - 1}`;
-    }
-
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
-      { headers }
-    );
-    if (!res.ok) return null;
-
-    const rawBlob = await res.blob();
-    if (!rawBlob || rawBlob.size <= 0) return null;
-
-    const typedBlob =
-      opts?.mimeType && rawBlob.type !== opts.mimeType
-        ? new Blob([rawBlob], { type: opts.mimeType })
-        : rawBlob;
-
-    const objUrl = URL.createObjectURL(typedBlob);
+  const taskPromise = runWithDriveThumbSlot<Blob | null>(async () => {
     try {
-      return await extractFirstFrameFromUrl(objUrl, Boolean(opts?.isGif));
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+      };
+      if (usePartial) {
+        headers.Range = `bytes=0-${PARTIAL_DRIVE_THUMB_BYTES - 1}`;
+      }
+
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}?alt=media`,
+        { headers }
+      );
+      if (!res.ok) {
+        failedDriveExtractCooldown.set(cleanId, Date.now());
+        return null;
+      }
+
+      const rawBlob = await res.blob();
+      if (!rawBlob || rawBlob.size <= 0) {
+        failedDriveExtractCooldown.set(cleanId, Date.now());
+        return null;
+      }
+
+      const effectiveMime = opts?.mimeType || rawBlob.type || '';
+      const effectiveIsGif = isGif || effectiveMime === 'image/gif';
+      const typedBlob =
+        opts?.mimeType && rawBlob.type !== opts.mimeType
+          ? new Blob([rawBlob], { type: opts.mimeType })
+          : rawBlob;
+
+      const objUrl = URL.createObjectURL(typedBlob);
+      try {
+        const frameBlob = await extractFirstFrameFromUrl(objUrl, effectiveIsGif);
+        if (frameBlob) {
+          failedDriveExtractCooldown.delete(cleanId);
+          // Share the extracted thumbnail across History and Library under the canonical Drive key
+          await saveJobThumbnailBlob(`drive_${cleanId}`, frameBlob, true);
+        } else {
+          failedDriveExtractCooldown.set(cleanId, Date.now());
+        }
+        return frameBlob;
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    } catch {
+      failedDriveExtractCooldown.set(cleanId, Date.now());
+      return null;
     } finally {
-      URL.revokeObjectURL(objUrl);
+      inFlightDriveExtractRequests.delete(cleanId);
     }
-  } catch {
-    return null;
-  }
+  });
+
+  inFlightDriveExtractRequests.set(cleanId, taskPromise);
+  return taskPromise;
 }

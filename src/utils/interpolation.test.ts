@@ -17,6 +17,7 @@ import {
   calculateChunkPlan,
   calculateInterpolationSteps,
   calculateTargetSpecs,
+  canCompareJobMedia,
   clampPlaybackSpeed,
   cleanVideoTitleBase,
   computeRifeExpForMultiplier,
@@ -49,6 +50,7 @@ import {
   normalizeWorkerBaseUrls,
   parseInterpolationTargetInput,
   resolveCompareEndAction,
+  resolveCompareLayoutMode,
 } from './interpolation';
 import {
   buildDriveDuplicateLookupQuery,
@@ -241,44 +243,46 @@ test('computeVideoSyncAction returns none, nudge, and seek thresholds accurately
   });
 });
 
-test('evaluateComparePlaybackSync respects seeking state, seek cooldown, and calm thresholds', () => {
+test('evaluateComparePlaybackSync respects seeking state, seek cooldown, and tight proportional sync', () => {
+  // Within 25ms deadband: no-op
   assert.deepEqual(
     evaluateComparePlaybackSync({
       masterTime: 5.0,
-      slaveTime: 5.05,
+      slaveTime: 5.02,
       nowMs: 3000,
       lastSeekAtMs: 0,
     }),
     { action: 'none', playbackRate: 1 }
   );
 
+  // Small drift (80ms): proportional slow-down (0.08 * 1.6 = 0.128 -> 0.872)
   assert.deepEqual(
     evaluateComparePlaybackSync({
       masterTime: 5.0,
-      slaveTime: 5.15,
+      slaveTime: 5.08,
       nowMs: 3000,
       lastSeekAtMs: 0,
     }),
-    { action: 'nudge', playbackRate: 0.96 }
+    { action: 'nudge', playbackRate: 0.872 }
   );
 
-  // Within cooldown: nudges instead of thrashing with overlapping seeks
+  // Within cooldown (450ms): nudges at max proportional cap (±25%) instead of thrashing seeks
   assert.deepEqual(
     evaluateComparePlaybackSync({
       masterTime: 5.0,
-      slaveTime: 5.5,
-      nowMs: 2000,
+      slaveTime: 5.3,
+      nowMs: 1400,
       lastSeekAtMs: 1200,
     }),
-    { action: 'nudge', playbackRate: 0.96 }
+    { action: 'nudge', playbackRate: 0.75 }
   );
 
-  // Past cooldown: issues single hard seek
+  // Past cooldown (> 160ms drift): issues single hard seek
   assert.deepEqual(
     evaluateComparePlaybackSync({
       masterTime: 5.0,
-      slaveTime: 5.5,
-      nowMs: 3000,
+      slaveTime: 5.3,
+      nowMs: 1800,
       lastSeekAtMs: 1200,
     }),
     { action: 'seek', targetTime: 5.0, playbackRate: 1 }
@@ -1215,42 +1219,42 @@ test('playback speed helpers clamp to 0.25x-4x and evaluateComparePlaybackSync s
   assert.equal(formatPlaybackSpeedLabel(1), '1x');
   assert.equal(formatPlaybackSpeedLabel(4), '4x');
 
-  // At 0.25x within drift tolerance, playbackRate stays locked at 0.25
+  // At 0.25x within tight 25ms drift tolerance, playbackRate stays locked at 0.25
   const slowInSync = evaluateComparePlaybackSync({
     masterTime: 2.0,
-    slaveTime: 2.04,
+    slaveTime: 2.02,
     nowMs: 5000,
     lastSeekAtMs: 0,
     basePlaybackRate: 0.25,
   });
   assert.deepEqual(slowInSync, { action: 'none', playbackRate: 0.25 });
 
-  // At 2x with slight drift, nudges proportionally around 2x
+  // At 2x with 0.1s drift, nudges proportionally around 2x (0.1 * 1.6 = 0.16 -> 2 * 0.84 = 1.68)
   const fastNudge = evaluateComparePlaybackSync({
     masterTime: 2.0,
-    slaveTime: 2.2,
+    slaveTime: 2.1,
     nowMs: 5000,
     lastSeekAtMs: 0,
     basePlaybackRate: 2,
   });
   assert.equal(fastNudge.action, 'nudge');
-  assert.equal(fastNudge.playbackRate, 1.92);
+  assert.equal(fastNudge.playbackRate, 1.68);
 
-  // At 4x, effectiveHardDrift scales up (0.35 * 2 = 0.7s) so 0.55s drift nudges rather than thrashing seeks
+  // At 4x, effectiveHardDrift scales up (0.16 * 2 = 0.32s) so 0.25s drift nudges rather than thrashing seeks
   const superFastNudge = evaluateComparePlaybackSync({
     masterTime: 5.0,
-    slaveTime: 5.55,
+    slaveTime: 5.25,
     nowMs: 5000,
     lastSeekAtMs: 0,
     basePlaybackRate: 4,
   });
   assert.equal(superFastNudge.action, 'nudge');
-  assert.equal(superFastNudge.playbackRate, 3.84);
+  assert.equal(superFastNudge.playbackRate, 3);
 
-  // Above 0.7s at 4x triggers seek back to masterTime at basePlaybackRate=4
+  // Above 0.32s at 4x triggers seek back to masterTime at basePlaybackRate=4
   const superFastSeek = evaluateComparePlaybackSync({
     masterTime: 5.0,
-    slaveTime: 5.85,
+    slaveTime: 5.4,
     nowMs: 5000,
     lastSeekAtMs: 0,
     basePlaybackRate: 4,
@@ -1757,4 +1761,44 @@ test('buildColabSnippet and buildColabWorkerSnippet emit valid Python with FLUXO
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
+});
+
+test('canCompareJobMedia and resolveCompareLayoutMode enable side-by-side comparison for GIF-derived media', () => {
+  assert.equal(
+    canCompareJobMedia({
+      hasRealResult: true,
+      hasUploadedSource: true,
+      hasAvailableSource: true,
+    }),
+    true
+  );
+  assert.equal(
+    canCompareJobMedia({
+      hasRealResult: false,
+      hasUploadedSource: true,
+      hasAvailableSource: true,
+    }),
+    false
+  );
+  assert.equal(
+    canCompareJobMedia({
+      hasRealResult: true,
+      hasUploadedSource: false,
+      hasAvailableSource: true,
+    }),
+    false
+  );
+  assert.equal(
+    canCompareJobMedia({
+      hasRealResult: true,
+      hasUploadedSource: true,
+      hasAvailableSource: false,
+    }),
+    false
+  );
+
+  assert.equal(resolveCompareLayoutMode(true, false), 'side_by_side');
+  assert.equal(resolveCompareLayoutMode(true, true), 'side_by_side');
+  assert.equal(resolveCompareLayoutMode(false, true), 'side_by_side');
+  assert.equal(resolveCompareLayoutMode(false, false), 'split');
 });

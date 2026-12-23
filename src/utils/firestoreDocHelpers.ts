@@ -73,6 +73,28 @@ function sanitizeLogsForFirestore(logs: LogEntry[] | undefined): LogEntry[] {
   return out;
 }
 
+export function isValidFirestoreJobId(id: string | null | undefined): id is string {
+  return (
+    typeof id === 'string' &&
+    id.length >= 5 &&
+    id.length <= 64 &&
+    /^job_[a-zA-Z0-9_-]+$/.test(id)
+  );
+}
+
+export function shouldSkipCompletedDowngrade(
+  existingCloud: Record<string, unknown> | null | undefined,
+  incomingPatch: Record<string, unknown>
+): boolean {
+  if (!existingCloud) return false;
+  return (
+    existingCloud.status === 'completed' &&
+    existingCloud.hasUploadedResult === true &&
+    incomingPatch.status === 'completed' &&
+    incomingPatch.hasUploadedResult === false
+  );
+}
+
 export function isJobEffectivelyCompleted(
   job:
     | Pick<VideoJob, 'status' | 'stage' | 'hasUploadedResult' | 'resultDriveFileId' | 'resultUrl'>
@@ -90,11 +112,18 @@ export function isJobEffectivelyCompleted(
 }
 
 export function normalizeJobCompletionState(job: VideoJob): VideoJob {
+  const hasSourceAsset =
+    Boolean(job.hasUploadedSource) ||
+    Boolean(typeof job.sourceDriveFileId === 'string' && job.sourceDriveFileId.trim()) ||
+    Boolean(typeof job.sourceUrl === 'string' && job.sourceUrl.trim());
+  const needsSourceFlag = hasSourceAsset && !job.hasUploadedSource;
+
   if (!isJobEffectivelyCompleted(job)) {
-    return job;
+    return needsSourceFlag ? { ...job, hasUploadedSource: true } : job;
   }
   const totalFrames = Math.max(1, job.totalTargetFrames || 1);
   const needsUpdate =
+    needsSourceFlag ||
     job.status !== 'completed' ||
     job.stage !== 'completed' ||
     !job.hasUploadedResult ||
@@ -107,6 +136,7 @@ export function normalizeJobCompletionState(job: VideoJob): VideoJob {
   }
   return {
     ...job,
+    hasUploadedSource: hasSourceAsset,
     hasUploadedResult: true,
     status: 'completed',
     stage: 'completed',
@@ -131,6 +161,8 @@ export function sanitizeJobForFirestore(
   const rawStage = VALID_STAGES.has(job.stage) ? job.stage : 'idle';
   const audioMode = job.audioMode === 'mute' ? 'mute' : 'copy';
 
+  const sourceDriveFileId = clampOptionalStr(job.sourceDriveFileId, 200);
+  const sourceUrl = clampOptionalStr(job.sourceUrl, 500);
   const resultDriveFileId = clampOptionalStr(job.resultDriveFileId, 200);
   const resultUrl = clampOptionalStr(job.resultUrl, 500);
   const effectiveCompleted =
@@ -142,7 +174,10 @@ export function sanitizeJobForFirestore(
 
   const status = effectiveCompleted ? 'completed' : rawStatus;
   const stage = effectiveCompleted ? 'completed' : rawStage;
-  const hasUploadedResult = Boolean(job.hasUploadedResult) || Boolean(resultDriveFileId) || Boolean(resultUrl);
+  const hasUploadedSource =
+    Boolean(job.hasUploadedSource) || Boolean(sourceDriveFileId) || Boolean(sourceUrl);
+  const hasUploadedResult =
+    Boolean(job.hasUploadedResult) || Boolean(resultDriveFileId) || Boolean(resultUrl);
   const totalTargetFrames =
     typeof job.totalTargetFrames === 'number' && Number.isFinite(job.totalTargetFrames)
       ? Math.max(1, Math.round(job.totalTargetFrames))
@@ -168,7 +203,7 @@ export function sanitizeJobForFirestore(
       typeof job.fileSizeBytes === 'number' && Number.isFinite(job.fileSizeBytes)
         ? Math.max(0, Math.min(1099511627776, Math.round(job.fileSizeBytes)))
         : 0,
-    hasUploadedSource: Boolean(job.hasUploadedSource),
+    hasUploadedSource,
     hasUploadedResult,
     width:
       typeof job.width === 'number' && Number.isFinite(job.width)
@@ -230,7 +265,6 @@ export function sanitizeJobForFirestore(
   }
   const driveFolderId = clampOptionalStr(job.driveFolderId, 200);
   if (driveFolderId) docData.driveFolderId = driveFolderId;
-  const sourceDriveFileId = clampOptionalStr(job.sourceDriveFileId, 200);
   if (sourceDriveFileId) docData.sourceDriveFileId = sourceDriveFileId;
   if (resultDriveFileId) docData.resultDriveFileId = resultDriveFileId;
   const resultFileName = clampOptionalStr(job.resultFileName, 300);
@@ -238,7 +272,6 @@ export function sanitizeJobForFirestore(
   if (typeof job.resultSizeBytes === 'number' && Number.isFinite(job.resultSizeBytes)) {
     docData.resultSizeBytes = Math.max(0, Math.min(1099511627776, Math.round(job.resultSizeBytes)));
   }
-  const sourceUrl = clampOptionalStr(job.sourceUrl, 500);
   if (sourceUrl) docData.sourceUrl = sourceUrl;
   if (resultUrl) docData.resultUrl = resultUrl;
   if (job.targetMode === 'fps' || job.targetMode === 'multiplier') {
@@ -363,6 +396,12 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
       ? (raw.stage as VideoJob['stage'])
       : 'idle';
 
+  const sourceDriveFileId =
+    typeof raw.sourceDriveFileId === 'string' && raw.sourceDriveFileId.trim()
+      ? raw.sourceDriveFileId.trim()
+      : undefined;
+  const sourceUrl =
+    typeof raw.sourceUrl === 'string' && raw.sourceUrl.trim() ? raw.sourceUrl.trim() : undefined;
   const resultDriveFileId =
     typeof raw.resultDriveFileId === 'string' && raw.resultDriveFileId.trim()
       ? raw.resultDriveFileId.trim()
@@ -377,18 +416,18 @@ export function fromFirestoreJobDoc(raw: Record<string, unknown>, docId: string)
     title: typeof raw.title === 'string' ? raw.title : 'Sem título',
     fileName: typeof raw.fileName === 'string' ? raw.fileName : 'video.mp4',
     fileSizeBytes: typeof raw.fileSizeBytes === 'number' ? raw.fileSizeBytes : 0,
-    hasUploadedSource: Boolean(raw.hasUploadedSource),
+    hasUploadedSource: Boolean(raw.hasUploadedSource) || Boolean(sourceDriveFileId) || Boolean(sourceUrl),
     hasUploadedResult: Boolean(raw.hasUploadedResult) || Boolean(resultDriveFileId) || Boolean(resultUrl),
     storageMode:
       raw.storageMode === 'google_drive' || raw.storageMode === 'server'
         ? raw.storageMode
         : undefined,
     driveFolderId: typeof raw.driveFolderId === 'string' ? raw.driveFolderId : undefined,
-    sourceDriveFileId: typeof raw.sourceDriveFileId === 'string' ? raw.sourceDriveFileId : undefined,
+    sourceDriveFileId,
     resultDriveFileId,
     resultFileName: typeof raw.resultFileName === 'string' ? raw.resultFileName : undefined,
     resultSizeBytes: typeof raw.resultSizeBytes === 'number' ? raw.resultSizeBytes : undefined,
-    sourceUrl: typeof raw.sourceUrl === 'string' ? raw.sourceUrl : undefined,
+    sourceUrl,
     resultUrl,
     isDemo: false,
     width: typeof raw.width === 'number' ? raw.width : 1920,

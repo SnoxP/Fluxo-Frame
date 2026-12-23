@@ -31,7 +31,7 @@ import {
   getOutputExtensionForCodec,
   getStatusLabel,
   inferVideoMimeType,
-  isAiStudioUrl,
+  isEphemeralPreviewUrl,
   isGenericOrAutoVideoTitle,
   normalizePickedVideoFileName,
   normalizeTrimRange,
@@ -71,9 +71,10 @@ import {
 import { purgeLegacyDriveVideoCache } from './utils/driveVideoCache';
 import { setDriveStreamAuthContext } from './utils/driveStream';
 import {
-  AI_STUDIO_RUNNING_RECONCILE_MS,
+  PREVIEW_RUNNING_RECONCILE_MS,
   buildAutoDriveReconcileKey,
   findInterpolatedMatchFromDriveCache,
+  findMissingDriveSourceMatch,
   inferMultiplierForTargetFps,
   isDriveMatchFreshForActiveRun,
   isTimestampCompatibleAlternateMatch,
@@ -92,6 +93,7 @@ import {
   formatErrorForColabLog,
   isHistoryVisibleJob,
   isJobEffectivelyCompleted,
+  isValidFirestoreJobId,
   normalizeJobCompletionState,
   sortJobsNewestFirst,
   subscribeUserJobs,
@@ -250,6 +252,7 @@ export default function App() {
   const [driveLibraryError, setDriveLibraryError] = useState<string | null>(null);
   const [driveLibraryScopeLimited, setDriveLibraryScopeLimited] = useState(false);
   const driveLibraryLastFetchedRef = useRef<number>(0);
+  const autoDriveSourceHealRef = useRef<Set<string>>(new Set());
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferences>(() => loadNotificationPreferences());
   const notifPrefsRef = useRef(notifPrefs);
   notifPrefsRef.current = notifPrefs;
@@ -532,7 +535,7 @@ export default function App() {
 
   const scheduleFirestoreSync = useCallback((job: VideoJob, immediate = false) => {
     const uid = googleUserRef.current?.uid;
-    if (!uid || job.isDemo) return;
+    if (!uid || job.isDemo || !isValidFirestoreJobId(job.id)) return;
     const prevTimer = firestoreSyncTimersRef.current.get(job.id);
     if (prevTimer) {
       clearTimeout(prevTimer);
@@ -586,13 +589,16 @@ export default function App() {
         setJobs((prev) =>
           prev.map((j) => {
             if (j.id !== targetId) return j;
-            const last = j.logs[j.logs.length - 1];
-            if (
-              last &&
-              last.level === 'error' &&
-              last.message === message &&
-              Date.now() - Date.parse(last.timestamp) < 3000
-            ) {
+            const nowMs = Date.now();
+            const isRecentDuplicate = j.logs
+              .slice(-5)
+              .some(
+                (entryLog) =>
+                  entryLog.level === 'error' &&
+                  entryLog.message === message &&
+                  nowMs - Date.parse(entryLog.timestamp) < 15000
+              );
+            if (isRecentDuplicate) {
               return j;
             }
             const nextJob: VideoJob = {
@@ -611,13 +617,16 @@ export default function App() {
       }
 
       setDraftLogs((prev) => {
-        const last = prev[prev.length - 1];
-        if (
-          last &&
-          last.level === 'error' &&
-          last.message === message &&
-          Date.now() - Date.parse(last.timestamp) < 3000
-        ) {
+        const nowMs = Date.now();
+        const isRecentDuplicate = prev
+          .slice(-5)
+          .some(
+            (entryLog) =>
+              entryLog.level === 'error' &&
+              entryLog.message === message &&
+              nowMs - Date.parse(entryLog.timestamp) < 15000
+          );
+        if (isRecentDuplicate) {
           return prev;
         }
         return [...prev.slice(-59), entry];
@@ -1156,7 +1165,33 @@ export default function App() {
     };
   }, [draftConfig, draftLogs]);
 
-  const displayedJob = activeJob ?? draftJob;
+  const resolvedActiveJob = useMemo(() => {
+    if (!activeJob) return null;
+    if (
+      activeJob.sourceUrl ||
+      (activeJob.hasUploadedSource && activeJob.sourceDriveFileId) ||
+      !googleAccessToken ||
+      driveLibraryFiles.length === 0
+    ) {
+      return activeJob;
+    }
+    const matchedSource = findMissingDriveSourceMatch({
+      job: activeJob,
+      driveFiles: driveLibraryFiles,
+    });
+    if (!matchedSource) return activeJob;
+    return {
+      ...activeJob,
+      hasUploadedSource: true,
+      storageMode: activeJob.storageMode ?? 'google_drive',
+      sourceDriveFileId: matchedSource.id,
+      driveFolderId: activeJob.driveFolderId ?? matchedSource.folderId,
+      fileSizeBytes:
+        activeJob.fileSizeBytes > 0 ? activeJob.fileSizeBytes : matchedSource.sizeBytes,
+    };
+  }, [activeJob, driveLibraryFiles, googleAccessToken]);
+
+  const displayedJob = resolvedActiveJob ?? draftJob;
   const isDraftJob = !activeJob;
 
   const isColabActive =
@@ -2258,7 +2293,7 @@ export default function App() {
       setDriveDuplicateWarning((prev) => (prev?.jobId === jobId ? null : prev));
       await ensureJobHydratedOnServer(jobId);
 
-      const jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
+      let jobSnapshot = jobsRef.current.find((j) => j.id === jobId);
       const isReinterpolate = Boolean(
         jobSnapshot && (jobSnapshot.hasUploadedResult || isJobEffectivelyCompleted(jobSnapshot))
       );
@@ -2266,6 +2301,38 @@ export default function App() {
         const excluded = excludedReconcileDriveIdsRef.current.get(jobId) ?? new Set<string>();
         excluded.add(jobSnapshot.resultDriveFileId);
         excludedReconcileDriveIdsRef.current.set(jobId, excluded);
+      }
+
+      if (
+        jobSnapshot &&
+        (!jobSnapshot.hasUploadedSource || !jobSnapshot.sourceDriveFileId) &&
+        !jobSnapshot.sourceUrl &&
+        driveLibraryFiles.length > 0
+      ) {
+        const recoveredSource = findMissingDriveSourceMatch({
+          job: jobSnapshot,
+          driveFiles: driveLibraryFiles,
+        });
+        if (recoveredSource) {
+          const linkRes = await fetch(`/api/jobs/${jobId}/drive-source`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders() },
+            body: JSON.stringify({
+              driveFileId: recoveredSource.id,
+              driveFolderId: recoveredSource.folderId ?? jobSnapshot.driveFolderId,
+              fileName: recoveredSource.name || jobSnapshot.fileName,
+              fileSizeBytes:
+                recoveredSource.sizeBytes > 0 ? recoveredSource.sizeBytes : jobSnapshot.fileSizeBytes,
+              reusedExistingDrive: true,
+              importedToHistory: jobSnapshot.importedToHistory,
+            }),
+          });
+          if (linkRes.ok) {
+            const linkedJob = (await linkRes.json()) as VideoJob;
+            applyUpdatedJobState(linkedJob);
+            jobSnapshot = linkedJob;
+          }
+        }
       }
 
       if (googleAccessToken && jobSnapshot && !isReinterpolate) {
@@ -2352,7 +2419,7 @@ export default function App() {
       }
 
       if (googleAccessToken && !workerStatus.connected) {
-        const customPublicUrl = extraColabUrls.find((u) => !isAiStudioUrl(u));
+        const customPublicUrl = extraColabUrls.find((u) => !isEphemeralPreviewUrl(u));
         const runColab = () =>
           fetch('/api/colab/run', {
             method: 'POST',
@@ -2696,7 +2763,7 @@ export default function App() {
   useEffect(() => {
     if (restoringGoogleOAuth || !googleAccessToken || driveLibraryFiles.length === 0) return;
 
-    const isAiStudioHost = isAiStudioUrl(window.location.origin);
+    const isPreviewHost = isEphemeralPreviewUrl(window.location.origin);
     const eligibleMatches: Array<{ job: VideoJob; hit: NonNullable<ReturnType<typeof findInterpolatedMatchFromDriveCache>> }> = [];
 
     for (const job of jobs) {
@@ -2707,7 +2774,7 @@ export default function App() {
           job,
           workerConnected: workerStatus.connected,
           runningLocallyInSession,
-          isAiStudioHost,
+          isPreviewHost,
         })
       ) {
         continue;
@@ -2775,6 +2842,90 @@ export default function App() {
     workerStatus.connected,
   ]);
 
+  // Self-heal non-completed jobs whose original Drive source link was missing or lost
+  useEffect(() => {
+    if (restoringGoogleOAuth || !googleAccessToken || driveLibraryFiles.length === 0 || jobs.length === 0) {
+      return;
+    }
+
+    const toHeal: Array<{ job: VideoJob; match: NonNullable<ReturnType<typeof findMissingDriveSourceMatch>> }> = [];
+    for (const job of jobs) {
+      if (job.isDemo || isJobEffectivelyCompleted(job) || job.status === 'running') continue;
+      if (uploadingJobIdsRef.current.has(job.id) || autoDriveInFlightIdsRef.current.has(job.id)) continue;
+      if (job.sourceUrl || (job.hasUploadedSource && job.sourceDriveFileId)) continue;
+      const match = findMissingDriveSourceMatch({ job, driveFiles: driveLibraryFiles });
+      if (!match) continue;
+      const attemptKey = `${job.id}|${match.id}`;
+      if (autoDriveSourceHealRef.current.has(attemptKey)) continue;
+      autoDriveSourceHealRef.current.add(attemptKey);
+      toHeal.push({ job, match });
+    }
+
+    if (toHeal.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const { job, match } of toHeal) {
+        if (cancelled) break;
+        if (autoDriveInFlightIdsRef.current.has(job.id)) continue;
+        const latest = jobsRef.current.find((j) => j.id === job.id);
+        if (
+          !latest ||
+          isJobEffectivelyCompleted(latest) ||
+          latest.status === 'running' ||
+          latest.sourceUrl ||
+          (latest.hasUploadedSource && latest.sourceDriveFileId)
+        ) {
+          continue;
+        }
+        autoDriveInFlightIdsRef.current.add(job.id);
+        try {
+          await ensureJobHydratedOnServer(job.id);
+          const sendLink = () =>
+            fetch(`/api/jobs/${job.id}/drive-source`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
+              body: JSON.stringify({
+                driveFileId: match.id,
+                driveFolderId: match.folderId ?? latest.driveFolderId,
+                fileName: match.name || latest.fileName,
+                fileSizeBytes: match.sizeBytes > 0 ? match.sizeBytes : latest.fileSizeBytes,
+                reusedExistingDrive: true,
+                onlyIfMissingSource: true,
+                importedToHistory: latest.importedToHistory,
+              }),
+            });
+          let res = await sendLink();
+          if (res.status === 404) {
+            hydratedServerIdsRef.current.delete(job.id);
+            await ensureJobHydratedOnServer(job.id);
+            res = await sendLink();
+          }
+          if (res.ok && !cancelled) {
+            const updated = (await res.json()) as VideoJob;
+            applyUpdatedJobState(updated);
+          }
+        } catch {
+          // Non-critical self-heal; user can still re-upload or retry manually
+        } finally {
+          autoDriveInFlightIdsRef.current.delete(job.id);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    applyUpdatedJobState,
+    authHeaders,
+    driveLibraryFiles,
+    ensureJobHydratedOnServer,
+    googleAccessToken,
+    jobs,
+    restoringGoogleOAuth,
+  ]);
+
   // Automatically reconcile all eligible non-completed jobs (active + stuck 2% jobs in Histórico) with Drive API
   const hasRunningJobs = useMemo(
     () => jobs.some((j) => j.status === 'running' && !isJobEffectivelyCompleted(j)),
@@ -2784,7 +2935,7 @@ export default function App() {
   useEffect(() => {
     if (restoringGoogleOAuth || !googleAccessToken || jobs.length === 0) return;
 
-    const isAiStudioHost = isAiStudioUrl(window.location.origin);
+    const isPreviewHost = isEphemeralPreviewUrl(window.location.origin);
     let cancelled = false;
 
     const runBatchCheck = async () => {
@@ -2809,13 +2960,13 @@ export default function App() {
             nowMs: now,
             workerConnected: workerStatus.connected,
             runningLocallyInSession,
-            isAiStudioHost,
+            isPreviewHost,
           })
         ) {
           continue;
         }
         const key = buildAutoDriveReconcileKey(candidate);
-        const cooldownMs = candidate.status === 'running' ? AI_STUDIO_RUNNING_RECONCILE_MS : 120_000;
+        const cooldownMs = candidate.status === 'running' ? PREVIEW_RUNNING_RECONCILE_MS : 120_000;
         const lastCheckedAt = autoDriveCheckRef.current.get(key) ?? 0;
         if (now - lastCheckedAt < cooldownMs) continue;
         autoDriveCheckRef.current.set(key, now);
@@ -2832,7 +2983,7 @@ export default function App() {
     if (hasRunningJobs) {
       const timer = setInterval(() => {
         void runBatchCheck();
-      }, AI_STUDIO_RUNNING_RECONCILE_MS);
+      }, PREVIEW_RUNNING_RECONCILE_MS);
       return () => {
         cancelled = true;
         clearInterval(timer);
@@ -2970,6 +3121,43 @@ export default function App() {
         (item.kind === 'interpolated' || !existingHiddenJob.hasUploadedResult || !item.driveFileId)
       ) {
         await ensureJobHydratedOnServer(existingHiddenJob.id);
+        const needsDriveSourceLink =
+          item.kind === 'uploaded' &&
+          Boolean(item.driveFileId) &&
+          (!existingHiddenJob.hasUploadedSource || !existingHiddenJob.sourceDriveFileId);
+
+        if (needsDriveSourceLink && item.driveFileId) {
+          const sendDriveLink = () =>
+            fetch(`/api/jobs/${existingHiddenJob.id}/drive-source`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
+              body: JSON.stringify({
+                driveFileId: item.driveFileId,
+                driveFolderId: item.driveFolderId ?? existingHiddenJob.driveFolderId,
+                fileName: item.fileName,
+                fileSizeBytes: item.sizeBytes,
+                reusedExistingDrive: true,
+                importedToHistory: true,
+              }),
+            });
+          let linkRes = await sendDriveLink();
+          if (linkRes.status === 404) {
+            hydratedServerIdsRef.current.delete(existingHiddenJob.id);
+            await ensureJobHydratedOnServer(existingHiddenJob.id);
+            linkRes = await sendDriveLink();
+          }
+          if (!linkRes.ok) {
+            const errBody = (await linkRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(
+              errBody.error || 'Não foi possível vincular o vídeo do Google Drive ao Histórico.'
+            );
+          }
+          const updated = (await linkRes.json()) as VideoJob;
+          applyUpdatedJobState(updated);
+          void syncImportedJobThumbnail(updated.id, item);
+          return updated;
+        }
+
         const sendPatch = () =>
           fetch(`/api/jobs/${existingHiddenJob.id}`, {
             method: 'PATCH',
@@ -3011,6 +3199,8 @@ export default function App() {
               : 30;
       const multiplier: number = item.multiplier ?? 2;
 
+      // Defer importedToHistory until the Drive source/result link succeeds so SSE/Firestore
+      // never persists an incomplete `hasUploadedSource: false` shell.
       const createPayload: CreateJobPayload = {
         ...DEFAULT_DRAFT_CONFIG,
         title: item.title,
@@ -3026,7 +3216,6 @@ export default function App() {
         multiplier,
         codec: inferredCodec,
         seamlessLoop: Boolean(item.seamlessLoop),
-        importedToHistory: true,
       };
 
       const res = await fetch('/api/jobs', {
@@ -3146,8 +3335,15 @@ export default function App() {
       const existingJob = item.jobId
         ? jobsRef.current.find((j) => j.id === item.jobId)
         : undefined;
+      const existingNeedsSourceLink = Boolean(
+        existingJob &&
+          item.kind === 'uploaded' &&
+          item.driveFileId &&
+          (!existingJob.hasUploadedSource || !existingJob.sourceDriveFileId)
+      );
       if (
         existingJob &&
+        !existingNeedsSourceLink &&
         (item.kind === 'interpolated' || !existingJob.hasUploadedResult || !item.driveFileId)
       ) {
         setActiveJobId(existingJob.id);

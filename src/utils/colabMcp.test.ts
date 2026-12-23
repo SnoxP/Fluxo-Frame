@@ -9,7 +9,7 @@ import {
   buildColabSiteUrl,
   buildDetachedColabLauncher,
   evaluateColabSilentWatchdog,
-  isAiStudioOrPrivateUrl,
+  isPrivateOrPreviewUrl,
   isReusableDeadlineOrTransientError,
   normalizeRuntimeSpecs,
   normalizeRuntimes,
@@ -128,9 +128,9 @@ test('ColabMcpClient sends required Bearer, X-Goog-User-Project, and Mcp-Session
 });
 
 test('URL validation and error translation helpers behave safely', () => {
-  assert.equal(isAiStudioOrPrivateUrl('https://ais-dev-abc.us-west1.run.app'), true);
-  assert.equal(isAiStudioOrPrivateUrl('http://127.0.0.1:3000'), true);
-  assert.equal(isAiStudioOrPrivateUrl('https://fluxo-frame.onrender.com'), false);
+  assert.equal(isPrivateOrPreviewUrl('https://ais-dev-abc.us-west1.run.app'), true);
+  assert.equal(isPrivateOrPreviewUrl('http://127.0.0.1:3000'), true);
+  assert.equal(isPrivateOrPreviewUrl('https://fluxo-frame.onrender.com'), false);
   assert.equal(isReusableDeadlineOrTransientError('DEADLINE_EXCEEDED waiting for kernel'), true);
   assert.match(translateColabErrorToPortuguese('FAILED_PRECONDITION: no capacity'), /GPU T4/i);
   assert.match(

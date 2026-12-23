@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocFromServer,
   getFirestore,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -26,8 +27,10 @@ import {
   fromFirestoreJobDoc,
   isHistoryVisibleJob,
   isJobEffectivelyCompleted,
+  isValidFirestoreJobId,
   normalizeJobCompletionState,
   sanitizeJobForFirestore,
+  shouldSkipCompletedDowngrade,
   sortJobsNewestFirst,
 } from './firestoreDocHelpers';
 
@@ -37,8 +40,10 @@ export {
   fromFirestoreJobDoc,
   isHistoryVisibleJob,
   isJobEffectivelyCompleted,
+  isValidFirestoreJobId,
   normalizeJobCompletionState,
   sanitizeJobForFirestore,
+  shouldSkipCompletedDowngrade,
   sortJobsNewestFirst,
 };
 
@@ -149,7 +154,7 @@ export function subscribeUserJobs(
     return () => {};
   }
 
-  const jobsQuery = query(collection(db, 'jobs'), where('ownerUid', '==', uid));
+  const jobsQuery = query(collection(db, 'jobs'), where('ownerUid', '==', uid), limit(250));
   return onSnapshot(
     jobsQuery,
     (snapshot) => {
@@ -159,6 +164,11 @@ export function subscribeUserJobs(
       onJobs(sortJobsNewestFirst(parsed));
     },
     (error) => {
+      // Ignore transient permission errors triggered mid sign-out or account switch
+      const activeUser = getSharedFirebaseAuth()?.currentUser;
+      if (!activeUser || activeUser.uid !== uid) {
+        return;
+      }
       try {
         handleFirestoreError(error, OperationType.LIST, 'jobs');
       } catch (wrappedErr) {
@@ -174,6 +184,7 @@ export async function createJobInFirestore(uid: string, job: VideoJob): Promise<
   const db = getFirestoreDb();
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
+  if (!isValidFirestoreJobId(job.id)) return;
   const path = `jobs/${job.id}`;
   return enqueueJobWrite(job.id, async () => {
     try {
@@ -197,18 +208,21 @@ export async function updateJobInFirestore(uid: string, job: VideoJob): Promise<
   const db = getFirestoreDb();
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
+  if (!isValidFirestoreJobId(job.id)) return;
   const path = `jobs/${job.id}`;
   return enqueueJobWrite(job.id, async () => {
     const jobRef = doc(db, 'jobs', job.id);
-    let existsInCloud = false;
+    let existingData: Record<string, unknown> | null = null;
     try {
       const snap = await getDoc(jobRef);
-      existsInCloud = snap.exists();
+      if (snap.exists()) {
+        existingData = snap.data() as Record<string, unknown>;
+      }
     } catch (readErr) {
       handleFirestoreError(readErr, OperationType.GET, path);
     }
 
-    if (!existsInCloud) {
+    if (!existingData) {
       try {
         const payload = sanitizeJobForFirestore(uid, job, {
           createdAt: serverTimestamp(),
@@ -221,8 +235,16 @@ export async function updateJobInFirestore(uid: string, job: VideoJob): Promise<
       }
     }
 
+    if (typeof existingData.ownerUid === 'string' && existingData.ownerUid !== uid) {
+      return;
+    }
+
+    const patch = buildFirestoreUpdatePatch(uid, job, serverTimestamp(), deleteField());
+    if (shouldSkipCompletedDowngrade(existingData, patch)) {
+      return;
+    }
+
     try {
-      const patch = buildFirestoreUpdatePatch(uid, job, serverTimestamp(), deleteField());
       await updateDoc(jobRef, patch);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -247,11 +269,26 @@ export async function deleteJobFromFirestore(uid: string, jobId: string): Promis
   const db = getFirestoreDb();
   const auth = getSharedFirebaseAuth();
   if (!db || !auth?.currentUser || auth.currentUser.uid !== uid) return;
+  if (!isValidFirestoreJobId(jobId)) return;
   const path = `jobs/${jobId}`;
   return enqueueJobWrite(jobId, async () => {
+    const jobRef = doc(db, 'jobs', jobId);
     try {
-      await deleteDoc(doc(db, 'jobs', jobId));
+      // Avoid Firestore delete rule evaluation error (resource == null) on missing docs
+      const snap = await getDoc(jobRef);
+      if (!snap.exists()) {
+        return;
+      }
+      const existingData = snap.data() as Record<string, unknown>;
+      if (typeof existingData.ownerUid === 'string' && existingData.ownerUid !== uid) {
+        return;
+      }
+      await deleteDoc(jobRef);
     } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('not-found') || msg.includes('No document to update')) {
+        return;
+      }
       handleFirestoreError(error, OperationType.DELETE, path);
     }
   });

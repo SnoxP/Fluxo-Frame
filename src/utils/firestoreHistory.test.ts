@@ -6,7 +6,9 @@ import {
   formatErrorForColabLog,
   fromFirestoreJobDoc,
   isHistoryVisibleJob,
+  isValidFirestoreJobId,
   sanitizeJobForFirestore,
+  shouldSkipCompletedDowngrade,
   sortJobsNewestFirst,
 } from './firestoreDocHelpers';
 
@@ -249,3 +251,76 @@ test('sanitizeJobForFirestore and buildFirestoreUpdatePatch persist custom decim
   const patchCleared = buildFirestoreUpdatePatch('uid_firebase_1', baseJob, 'TS3', sentinel);
   assert.deepEqual(patchCleared.targetMode, sentinel);
 });
+
+test('Firestore doc helpers infer hasUploadedSource when sourceDriveFileId or sourceUrl is present', () => {
+  const fromCloud = fromFirestoreJobDoc(
+    {
+      id: 'job_src_infer',
+      ownerUid: 'uid_1',
+      title: 'GIF Original',
+      fileName: 'clip.gif',
+      hasUploadedSource: false,
+      sourceDriveFileId: 'drv_gif_123456',
+      status: 'waiting_colab',
+      stage: 'idle',
+    },
+    'job_src_infer'
+  );
+  assert.equal(fromCloud.hasUploadedSource, true);
+  assert.equal(fromCloud.sourceDriveFileId, 'drv_gif_123456');
+
+  const sanitized = sanitizeJobForFirestore(
+    'uid_1',
+    {
+      ...fromCloud,
+      hasUploadedSource: false,
+      sourceDriveFileId: 'drv_gif_123456',
+    },
+    { createdAt: 'ts', updatedAt: 'ts' }
+  );
+  assert.equal(sanitized.hasUploadedSource, true);
+  assert.equal(sanitized.sourceDriveFileId, 'drv_gif_123456');
+});
+
+test('isValidFirestoreJobId rejects draft and malformed IDs while accepting job_* IDs', () => {
+  assert.equal(isValidFirestoreJobId('job_1a2b3c4d'), true);
+  assert.equal(isValidFirestoreJobId('job_a-b_c'), true);
+  assert.equal(isValidFirestoreJobId('__draft__'), false);
+  assert.equal(isValidFirestoreJobId('job_'), false);
+  assert.equal(isValidFirestoreJobId('other_1234'), false);
+  assert.equal(isValidFirestoreJobId(''), false);
+  assert.equal(isValidFirestoreJobId(null), false);
+});
+
+test('shouldSkipCompletedDowngrade blocks stale completed->false result overwrites only', () => {
+  assert.equal(
+    shouldSkipCompletedDowngrade(
+      { status: 'completed', hasUploadedResult: true },
+      { status: 'completed', hasUploadedResult: false }
+    ),
+    true
+  );
+  assert.equal(
+    shouldSkipCompletedDowngrade(
+      { status: 'completed', hasUploadedResult: true },
+      { status: 'completed', hasUploadedResult: true }
+    ),
+    false
+  );
+  assert.equal(
+    shouldSkipCompletedDowngrade(
+      { status: 'completed', hasUploadedResult: true },
+      { status: 'waiting_colab', hasUploadedResult: false }
+    ),
+    false
+  );
+  assert.equal(
+    shouldSkipCompletedDowngrade(
+      { status: 'completed', hasUploadedResult: false },
+      { status: 'completed', hasUploadedResult: true }
+    ),
+    false
+  );
+});
+
+

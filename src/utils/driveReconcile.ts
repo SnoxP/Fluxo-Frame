@@ -10,21 +10,21 @@ import {
 } from './googleDrive';
 
 export const STALLED_RUNNING_RECONCILE_MS = 12_000;
-export const AI_STUDIO_RUNNING_RECONCILE_MS = 15_000;
+export const PREVIEW_RUNNING_RECONCILE_MS = 15_000;
 
 export function shouldAutoReconcileJobFromDrive(params: {
   job: VideoJob | null | undefined;
   nowMs?: number;
   workerConnected?: boolean;
   runningLocallyInSession?: boolean;
-  isAiStudioHost?: boolean;
+  isPreviewHost?: boolean;
 }): boolean {
   const {
     job,
     nowMs = Date.now(),
     workerConnected = false,
     runningLocallyInSession = false,
-    isAiStudioHost = false,
+    isPreviewHost = false,
   } = params;
 
   if (!job || job.isDemo) return false;
@@ -38,7 +38,7 @@ export function shouldAutoReconcileJobFromDrive(params: {
       }
       const updatedMs = Date.parse(job.updatedAt);
       const elapsedMs = Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : 0;
-      return elapsedMs >= AI_STUDIO_RUNNING_RECONCILE_MS;
+      return elapsedMs >= PREVIEW_RUNNING_RECONCILE_MS;
     }
     return Boolean(job.hasUploadedSource);
   }
@@ -55,8 +55,8 @@ export function shouldAutoReconcileJobFromDrive(params: {
     }
     const updatedMs = Date.parse(job.updatedAt);
     const elapsedMs = Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : 0;
-    if (isAiStudioHost) {
-      return elapsedMs >= AI_STUDIO_RUNNING_RECONCILE_MS;
+    if (isPreviewHost) {
+      return elapsedMs >= PREVIEW_RUNNING_RECONCILE_MS;
     }
     if (!workerConnected) {
       return elapsedMs >= STALLED_RUNNING_RECONCILE_MS;
@@ -291,3 +291,39 @@ export function findInterpolatedMatchFromDriveCache(params: {
 
   return null;
 }
+
+/**
+ * Matches an existing original (non-interpolated) file in the cached Google Drive
+ * FluxoFrame folder for jobs whose `sourceDriveFileId` or `hasUploadedSource` is missing.
+ */
+export function findMissingDriveSourceMatch(params: {
+  job: Pick<
+    VideoJob,
+    'id' | 'isDemo' | 'fileName' | 'hasUploadedSource' | 'sourceDriveFileId' | 'sourceUrl' | 'resultDriveFileId'
+  > | null | undefined;
+  driveFiles: DriveLibraryFileEntry[];
+}): DriveExistingFileMatch | null {
+  const { job, driveFiles } = params;
+  if (!job || job.isDemo) return null;
+  if (!job.fileName || !job.fileName.trim()) return null;
+  if (job.sourceUrl && job.sourceUrl.trim()) return null;
+  if (job.hasUploadedSource && job.sourceDriveFileId && job.sourceDriveFileId.trim()) {
+    return null;
+  }
+  if (!Array.isArray(driveFiles) || driveFiles.length === 0) return null;
+
+  const rawEntries: DriveRawFileEntry[] = driveFiles
+    .filter((f) => Boolean(f.id) && f.id !== job.resultDriveFileId)
+    .map((f) => ({
+      id: f.id,
+      name: f.name,
+      size: f.sizeBytes,
+      mimeType: f.mimeType,
+      parents: f.folderId ? [f.folderId] : undefined,
+      createdTime: f.createdTime,
+      modifiedTime: f.modifiedTime,
+    }));
+
+  return pickBestDriveDuplicateMatch(rawEntries, job.fileName);
+}
+

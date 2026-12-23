@@ -812,9 +812,10 @@ export interface ComparePlaybackSyncInput {
 }
 
 /**
- * Calmer dual-video compare sync guard: prevents overlapping seeks while
- * either decoder is seeking, enforces a seek cooldown, and leaves playbackRate
- * locked at basePlaybackRate within drift tolerance so high-FPS hardware playback stays stutter-free.
+ * Tight dual-video compare sync guard: prevents overlapping seeks while
+ * either decoder is seeking, enforces a short seek cooldown, and uses smooth
+ * proportional speed nudges (on muted comparison videos) so drift closes rapidly
+ * without stutter.
  */
 export function evaluateComparePlaybackSync({
   masterTime,
@@ -825,9 +826,9 @@ export function evaluateComparePlaybackSync({
   slaveReadyState = 4,
   nowMs,
   lastSeekAtMs,
-  seekCooldownMs = 1500,
-  hardDriftSec = 0.35,
-  nudgeDriftSec = 0.09,
+  seekCooldownMs = 450,
+  hardDriftSec = 0.16,
+  nudgeDriftSec = 0.025,
   basePlaybackRate = 1,
 }: ComparePlaybackSyncInput): VideoSyncAction {
   const baseRate = clampPlaybackSpeed(basePlaybackRate);
@@ -847,7 +848,8 @@ export function evaluateComparePlaybackSync({
     return { action: 'seek', targetTime: masterTime, playbackRate: baseRate };
   }
   if (absDiff > effectiveNudgeDrift) {
-    const nudgeFactor = diff > 0 ? 0.96 : 1.04;
+    const proportionalDelta = Math.min(0.25, Math.max(0.05, absDiff * 1.6));
+    const nudgeFactor = diff > 0 ? 1 - proportionalDelta : 1 + proportionalDelta;
     return { action: 'nudge', playbackRate: Number((baseRate * nudgeFactor).toFixed(4)) };
   }
   return { action: 'none', playbackRate: baseRate };
@@ -877,6 +879,24 @@ export function resolveCompareEndAction(params: {
   return 'continue';
 }
 
+export type CompareLayoutMode = 'split' | 'side_by_side';
+
+export function canCompareJobMedia(params: {
+  hasRealResult: boolean;
+  hasUploadedSource: boolean;
+  hasAvailableSource: boolean;
+}): boolean {
+  return Boolean(
+    params.hasRealResult && params.hasUploadedSource && params.hasAvailableSource
+  );
+}
+
+export function resolveCompareLayoutMode(
+  sourceIsGif: boolean,
+  resultIsGif: boolean
+): CompareLayoutMode {
+  return sourceIsGif || resultIsGif ? 'side_by_side' : 'split';
+}
 
 function readAscii(view: DataView, offset: number, len: number): string {
   let out = '';
@@ -1307,7 +1327,7 @@ export async function inspectVideoFile(
 
 export const DEFAULT_PRODUCTION_URL = 'https://fluxo-frame.onrender.com';
 
-export function isAiStudioUrl(url: string): boolean {
+export function isEphemeralPreviewUrl(url: string): boolean {
   return /^https?:\/\/ais-(?:dev|pre)-[^/]+/i.test(url.trim());
 }
 
@@ -1317,7 +1337,7 @@ export function buildColabSnippet(
   options?: { driveAccessToken?: string }
 ): string {
   const rawBase = appBaseUrl.trim().replace(/\/+$/, '');
-  const cleanBase = !rawBase || isAiStudioUrl(rawBase) ? DEFAULT_PRODUCTION_URL : rawBase;
+  const cleanBase = !rawBase || isEphemeralPreviewUrl(rawBase) ? DEFAULT_PRODUCTION_URL : rawBase;
   const safeMult = normalizeInterpolationMultiplier(job.multiplier, 2);
   const exp = computeRifeExpForMultiplier(safeMult);
   const chunkSec = job.chunkDurationSec > 0 ? job.chunkDurationSec : 0;
@@ -3174,7 +3194,7 @@ export function normalizeWorkerBaseUrls(primaryBaseUrl: string, extraBaseUrls: s
     if (typeof raw !== 'string') continue;
     const clean = raw.trim().replace(/\/+$/, '');
     if (!/^https?:\/\/[^\s"']+$/i.test(clean)) continue;
-    if (isAiStudioUrl(clean)) continue;
+    if (isEphemeralPreviewUrl(clean)) continue;
     filtered.push(clean);
   }
   const unique = Array.from(new Set(filtered));

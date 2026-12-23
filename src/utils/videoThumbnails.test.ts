@@ -5,10 +5,14 @@ import {
   clearSettledThumbnailStatus,
   computeThumbnailDimensions,
   getHistoryGridConfig,
+  getLibraryThumbStorageKey,
   getSettledThumbnailStatus,
+  isGifResultMedia,
+  matchesLibraryThumbUpdateKey,
   normalizeHistoryGridMode,
   pickDriveThumbnailCandidates,
   shouldAttemptPlayerThumbCapture,
+  shouldUseJobIdThumbFallback,
 } from './videoThumbnails';
 
 test('computeThumbnailDimensions preserves aspect ratio with even pixel dimensions', () => {
@@ -73,6 +77,49 @@ test('pickDriveThumbnailCandidates orders result first and deduplicates identica
   assert.deepEqual(pickDriveThumbnailCandidates('same1', 'same1'), ['same1']);
   assert.deepEqual(pickDriveThumbnailCandidates(undefined, 'src1'), ['src1']);
   assert.deepEqual(pickDriveThumbnailCandidates('', undefined), []);
+});
+
+test('isGifResultMedia only treats result media as GIF when codec or resultFileName is GIF', () => {
+  assert.equal(isGifResultMedia('gif', 'clip_60fps.mp4'), true);
+  assert.equal(isGifResultMedia('h264', 'clip_60fps.gif'), true);
+  // GIF -> MP4 conversion must NOT be treated as GIF on the output side
+  assert.equal(isGifResultMedia('h264', 'clip_60fps.mp4'), false);
+  assert.equal(isGifResultMedia('hevc', undefined), false);
+});
+
+test('Library thumbnail keys isolate original and interpolated items sharing the same jobId', () => {
+  const original = {
+    id: 'drive:src_abc',
+    kind: 'uploaded' as const,
+    driveFileId: 'src_abc',
+    jobId: 'job_shared',
+  };
+  const interpolated = {
+    id: 'drive:res_xyz',
+    kind: 'interpolated' as const,
+    driveFileId: 'res_xyz',
+    jobId: 'job_shared',
+  };
+  const localOnly = {
+    id: 'job:job_local:uploaded',
+    kind: 'uploaded' as const,
+    jobId: 'job_local',
+  };
+
+  assert.equal(getLibraryThumbStorageKey(original), 'drive_src_abc');
+  assert.equal(getLibraryThumbStorageKey(interpolated), 'drive_res_xyz');
+  assert.equal(getLibraryThumbStorageKey(localOnly), 'job:job_local:uploaded');
+
+  assert.equal(shouldUseJobIdThumbFallback(original), false);
+  assert.equal(shouldUseJobIdThumbFallback(interpolated), true);
+  assert.equal(shouldUseJobIdThumbFallback(localOnly), true);
+
+  // Updating job_shared must NOT overwrite the original Drive card
+  assert.equal(matchesLibraryThumbUpdateKey(original, 'job_shared'), false);
+  assert.equal(matchesLibraryThumbUpdateKey(interpolated, 'job_shared'), true);
+  assert.equal(matchesLibraryThumbUpdateKey(original, 'drive_src_abc'), true);
+  assert.equal(matchesLibraryThumbUpdateKey(interpolated, 'drive_src_abc'), false);
+  assert.equal(matchesLibraryThumbUpdateKey(localOnly, 'job_local'), true);
 });
 
 test('shouldAttemptPlayerThumbCapture skips capture during active playback or settled thumbnails', () => {

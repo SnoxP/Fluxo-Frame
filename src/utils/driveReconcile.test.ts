@@ -4,6 +4,7 @@ import type { VideoJob } from '../types/interpolation';
 import {
   buildAutoDriveReconcileKey,
   findInterpolatedMatchFromDriveCache,
+  findMissingDriveSourceMatch,
   inferMultiplierForTargetFps,
   isDriveMatchFreshForActiveRun,
   shouldAutoReconcileJobFromDrive,
@@ -66,13 +67,13 @@ test('shouldAutoReconcileJobFromDrive reconciles stuck 2% running jobs restored 
       job: stuckJob,
       runningLocallyInSession: false,
       workerConnected: false,
-      isAiStudioHost: false,
+      isPreviewHost: false,
     }),
     true
   );
 });
 
-test('shouldAutoReconcileJobFromDrive waits before checking locally started running jobs unless AI Studio / stalled elapsed', () => {
+test('shouldAutoReconcileJobFromDrive waits before checking locally started running jobs unless preview / stalled elapsed', () => {
   const baseTime = Date.parse('2026-12-10T10:00:00.000Z');
   const localJob = makeJob({ status: 'running', progressPercent: 2, updatedAt: '2026-12-10T10:00:00.000Z' });
 
@@ -82,7 +83,7 @@ test('shouldAutoReconcileJobFromDrive waits before checking locally started runn
       nowMs: baseTime + 5_000,
       runningLocallyInSession: true,
       workerConnected: false,
-      isAiStudioHost: true,
+      isPreviewHost: true,
     }),
     false
   );
@@ -93,7 +94,7 @@ test('shouldAutoReconcileJobFromDrive waits before checking locally started runn
       nowMs: baseTime + 16_000,
       runningLocallyInSession: true,
       workerConnected: false,
-      isAiStudioHost: true,
+      isPreviewHost: true,
     }),
     true
   );
@@ -257,7 +258,7 @@ test('shouldAutoReconcileJobFromDrive waits before reconciling locally queued wo
       job: queuedJob,
       nowMs: baseTime + 2_000,
       runningLocallyInSession: true,
-      isAiStudioHost: true,
+      isPreviewHost: true,
     }),
     false
   );
@@ -267,7 +268,7 @@ test('shouldAutoReconcileJobFromDrive waits before reconciling locally queued wo
       job: queuedJob,
       nowMs: baseTime + 16_000,
       runningLocallyInSession: true,
-      isAiStudioHost: true,
+      isPreviewHost: true,
     }),
     true
   );
@@ -584,6 +585,60 @@ test('pickBestInterpolatedDriveMatch prefers newest output on duplicate names an
   });
   assert.equal(finished?.interpolatedMatch.id, 'drv_new_60');
 });
+
+test('findMissingDriveSourceMatch recovers missing original Drive source while ignoring interpolated outputs', () => {
+  const driveFiles: DriveLibraryFileEntry[] = [
+    {
+      id: 'drv_gif_orig',
+      name: '2de8ed701fe6e45287bf411afda40814.gif',
+      sizeBytes: 18_350_080,
+      mimeType: 'image/gif',
+      folderId: 'folder_ff',
+      createdTime: '2026-12-17T10:00:00.000Z',
+    },
+    {
+      id: 'drv_gif_60fps',
+      name: '2de8ed701fe6e45287bf411afda40814_60fps.gif',
+      sizeBytes: 24_000_000,
+      mimeType: 'image/gif',
+      folderId: 'folder_ff',
+      createdTime: '2026-12-17T10:05:00.000Z',
+    },
+  ];
+
+  const brokenJob = makeJob({
+    id: 'job_gif_unlinked',
+    fileName: '2de8ed701fe6e45287bf411afda40814.gif',
+    codec: 'gif',
+    hasUploadedSource: false,
+    sourceDriveFileId: undefined,
+    sourceUrl: undefined,
+    resultDriveFileId: undefined,
+  });
+
+  const recovered = findMissingDriveSourceMatch({ job: brokenJob, driveFiles });
+  assert.ok(recovered);
+  assert.equal(recovered.id, 'drv_gif_orig');
+
+  // Already-linked jobs return null (no redundant relink)
+  const linkedJob = makeJob({
+    ...brokenJob,
+    hasUploadedSource: true,
+    sourceDriveFileId: 'drv_gif_orig',
+  });
+  assert.equal(findMissingDriveSourceMatch({ job: linkedJob, driveFiles }), null);
+
+  // Completed job missing only sourceDriveFileId still finds original (never matches its own resultDriveFileId)
+  const completedNoSource = makeJob({
+    ...brokenJob,
+    status: 'completed',
+    hasUploadedResult: true,
+    resultDriveFileId: 'drv_gif_60fps',
+  });
+  const recoveredForCompleted = findMissingDriveSourceMatch({ job: completedNoSource, driveFiles });
+  assert.equal(recoveredForCompleted?.id, 'drv_gif_orig');
+});
+
 
 
 

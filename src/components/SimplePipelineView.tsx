@@ -548,8 +548,12 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
     }
   };
 
+  const effectiveHasUploadedSource = Boolean(
+    job.hasUploadedSource || job.sourceDriveFileId || job.sourceUrl
+  );
+
   const pipelineSteps = calculateInterpolationSteps({
-    hasUploadedSource: job.hasUploadedSource,
+    hasUploadedSource: effectiveHasUploadedSource,
     hasUploadedResult: job.hasUploadedResult,
     uploading,
     uploadPercent: uploadPct,
@@ -618,7 +622,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
               )}
               {uploading
                 ? `Enviando... ${uploadPct}%`
-                : job.hasUploadedSource
+                : effectiveHasUploadedSource
                   ? 'Trocar Vídeo'
                   : 'Enviar Vídeo'}
             </button>
@@ -749,7 +753,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 ? 'border-indigo-300/20 bg-[#060917]/65'
                 : dragOver
                   ? 'border-sky-400 bg-sky-500/[0.1] shadow-[0_0_28px_-8px_rgba(56,189,248,0.45)]'
-                  : job.hasUploadedSource
+                  : effectiveHasUploadedSource
                     ? 'border-emerald-400/35 bg-[#060917]/80'
                     : 'border-sky-400/30 bg-[#060917]/75 hover:border-sky-400/65'
             } px-5 py-6`}
@@ -771,14 +775,14 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                 className={`flex h-11 w-11 items-center justify-center rounded-xl border ${
                   !isLoggedIn
                     ? 'border-indigo-400/30 bg-indigo-500/12 text-indigo-300 shadow-[0_0_20px_-4px_rgba(99,102,241,0.45)]'
-                    : job.hasUploadedSource
+                    : effectiveHasUploadedSource
                       ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300 shadow-[0_0_20px_-4px_rgba(16,185,129,0.5)]'
                       : 'border-sky-400/30 bg-sky-500/12 text-sky-300 shadow-[0_0_20px_-4px_rgba(56,189,248,0.55)]'
                 }`}
               >
                 {!isLoggedIn ? (
                   <Lock className="h-5 w-5" />
-                ) : job.hasUploadedSource ? (
+                ) : effectiveHasUploadedSource ? (
                   <Film className="h-5 w-5" />
                 ) : (
                   <Upload className="h-5 w-5" />
@@ -818,14 +822,14 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   className={`mt-2 inline-block rounded-lg border px-3 py-1 text-[11px] font-medium ${
                     !isLoggedIn
                       ? 'border-indigo-400/25 bg-indigo-500/10 text-indigo-200'
-                      : job.hasUploadedSource
+                      : effectiveHasUploadedSource
                         ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-300'
                         : 'border-indigo-300/[0.12] bg-[#0B1022] text-slate-300'
                   }`}
                 >
                   {!isLoggedIn
                     ? 'Login Google necessário'
-                    : job.hasUploadedSource
+                    : effectiveHasUploadedSource
                       ? job.sourceDriveFileId
                         ? 'Arquivo no seu Google Drive (0 MB no servidor) · Pronto para o Colab'
                         : 'Arquivo pronto para o Colab processar'
@@ -932,13 +936,13 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   <button
                     type="button"
                     data-testid="interpolate-submit-btn"
-                    disabled={!isLoggedIn || starting || savingConfig || uploading || (isColabActive && !job.hasUploadedSource)}
+                    disabled={!isLoggedIn || starting || savingConfig || uploading || (isColabActive && !effectiveHasUploadedSource)}
                     title={
                       !isLoggedIn
                         ? 'Entre com sua conta Google antes de interpolar'
                         : !isColabActive
                           ? 'Conectar GPU no Colab Auto antes de interpolar'
-                          : !job.hasUploadedSource
+                          : !effectiveHasUploadedSource
                             ? alreadyInterpolated
                               ? 'Envie ou vincule o vídeo original para interpolar novamente'
                               : 'Envie um vídeo primeiro para iniciar'
@@ -1001,7 +1005,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
           </div>
 
           {/* Non-destructive Segment Trim Editor */}
-          {!isDraft && job.hasUploadedSource && (
+          {!isDraft && effectiveHasUploadedSource && (
             <div className="mt-4">
               <VideoTrimEditor
                 durationSec={job.durationSec}
@@ -1113,7 +1117,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
 
           {startErr && <p className="mt-3 text-xs font-medium text-rose-400">{startErr}</p>}
 
-          {!workerStatus.connected && job.hasUploadedSource && effectiveStatus === 'waiting_colab' && (
+          {!workerStatus.connected && effectiveHasUploadedSource && effectiveStatus === 'waiting_colab' && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-indigo-300/[0.08] pt-3.5 text-xs text-slate-300">
               {googleUser && googleAccessToken ? (
                 <>
@@ -1348,7 +1352,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
                   Avisar ao concluir
                 </button>
               )}
-              {onRecheckDrive && googleAccessToken && job.hasUploadedSource && !effectivelyCompleted && !isDraft && (
+              {onRecheckDrive && googleAccessToken && effectiveHasUploadedSource && !effectivelyCompleted && !isDraft && (
                 <button
                   type="button"
                   data-testid="recheck-drive-btn"
@@ -1604,7 +1608,7 @@ export const SimplePipelineView: React.FC<SimplePipelineViewProps> = ({
         chunkDurationSec={job.chunkDurationSec}
         status={effectiveStatus}
         queuedForWorker={effectiveQueuedForWorker}
-        hasUploadedSource={job.hasUploadedSource}
+        hasUploadedSource={effectiveHasUploadedSource}
         hasUploadedResult={job.hasUploadedResult || effectivelyCompleted}
         sourceUrl={job.sourceUrl}
         resultUrl={job.resultUrl}
